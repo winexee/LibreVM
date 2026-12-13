@@ -20,6 +20,8 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "librevm-core", version, about = "LibreVM Core CLI")]
 struct Cli {
+    #[arg(long = "json", global = true)]
+    _json: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -178,8 +180,6 @@ async fn main() -> Result<()> {
         .map(|b| QemuVersion::detect(b))
         .transpose()?;
 
-    let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;
-
     match cli.command {
         Commands::HostInfo => {
             let kvm_info = get_kvm_info()?;
@@ -241,6 +241,9 @@ async fn main() -> Result<()> {
             password_stdin,
             hostname,
         } => {
+            let qemu_img_binary = qemu_img_binary
+                .as_deref()
+                .context("qemu-img not found in PATH")?;
             let os_type = match os_type.to_lowercase().as_str() {
                 "linux" => OsType::Linux,
                 "windows" => OsType::Windows,
@@ -293,7 +296,7 @@ async fn main() -> Result<()> {
 
             // Rollback cleanup on failure
             let result = (|| -> Result<()> {
-                create_disk(&qemu_img_binary, &vm.disk_path(&storage), vm.disk_size_gb)?;
+                create_disk(qemu_img_binary, &vm.disk_path(&storage), vm.disk_size_gb)?;
 
                 let xorriso_path = which::which("xorriso").ok();
                 let genisoimage_path = which::which("genisoimage").ok();
@@ -359,18 +362,43 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
         Commands::Snapshot { id, action } => {
+            let qemu_img_binary = qemu_img_binary
+                .as_deref()
+                .context("qemu-img not found in PATH")?;
             let vm: VmConfig = VmConfig::load(&storage, &id)?;
-            handle_snapshot(&vm, &storage, &qemu_img_binary, action)?;
+            handle_snapshot(&vm, &storage, qemu_img_binary, action)?;
         }
         Commands::Telemetry { id } => {
+            let qemu_img_binary = qemu_img_binary
+                .as_deref()
+                .context("qemu-img not found in PATH")?;
             let vm: VmConfig = VmConfig::load(&storage, &id)?;
-            handle_telemetry(&vm, &storage, &qemu_img_binary).await?;
+            handle_telemetry(&vm, &storage, qemu_img_binary).await?;
         }
         Commands::DiskInfo { id } => {
+            let qemu_img_binary = qemu_img_binary
+                .as_deref()
+                .context("qemu-img not found in PATH")?;
             let vm: VmConfig = VmConfig::load(&storage, &id)?;
-            handle_disk_info(&vm, &storage, &qemu_img_binary)?;
+            handle_disk_info(&vm, &storage, qemu_img_binary)?;
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn accepts_global_json_flag_before_subcommand() {
+        Cli::try_parse_from(["librevm-core", "--json", "list"]).unwrap();
+    }
+
+    #[test]
+    fn accepts_global_json_flag_after_subcommand() {
+        Cli::try_parse_from(["librevm-core", "list", "--json"]).unwrap();
+    }
 }

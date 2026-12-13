@@ -123,7 +123,7 @@ jobs:
         run: cargo build --workspace --release
 
       - name: Verify binary
-        run: ./target/release/librevm-core --json host-info
+        run: ./target/release/librevm-core --json list
 
   docker:
     name: Docker Build Test
