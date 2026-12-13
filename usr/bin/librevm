@@ -80,7 +80,22 @@ run_cli() {
 }
 
 run_gui() {
-    export PYTHONPATH="$LIBREVM_SHARE_DIR:${PYTHONPATH:-}"
+    # Resolve script directory to support running from source tree
+    script_dir=$(cd "$(dirname "$0")" && pwd)
+    project_root=$(dirname "$(dirname "$script_dir")")
+
+    # Add local build directories to PATH for finding librevm-core
+    export PATH="$project_root/target/release:$project_root/target/debug:$PATH"
+
+    # Try local source tree first, then system install
+    gui_path=""
+    if [ -f "$project_root/usr/share/librevm/librevm_gui.py" ]; then
+        gui_path="$project_root/usr/share/librevm/librevm_gui.py"
+        export PYTHONPATH="$project_root/usr/share/librevm:${PYTHONPATH:-}"
+    elif [ -f "$LIBREVM_SHARE_DIR/librevm_gui.py" ]; then
+        gui_path="$LIBREVM_SHARE_DIR/librevm_gui.py"
+        export PYTHONPATH="$LIBREVM_SHARE_DIR:${PYTHONPATH:-}"
+    fi
 
     if ! python3 -c "import gi; gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1')" 2>/dev/null; then
         echo "Error: GTK4 and Libadwaita Python bindings not found" >&2
@@ -88,12 +103,10 @@ run_gui() {
         exit 1
     fi
 
-    if [ -f "$LIBREVM_SHARE_DIR/librevm_gui.py" ]; then
-        exec python3 -m librevm_gui "$@"
-    elif [ -f "$LIBREVM_SHARE_DIR/librevm_gui.py" ]; then
-        exec python3 "$LIBREVM_SHARE_DIR/librevm_gui.py" "$@"
+    if [ -n "$gui_path" ]; then
+        exec python3 "$gui_path" "$@"
     else
-        echo "Error: GUI module not found at $LIBREVM_SHARE_DIR/librevm_gui.py" >&2
+        echo "Error: GUI module not found at $project_root/usr/share/librevm/librevm_gui.py or $LIBREVM_SHARE_DIR/librevm_gui.py" >&2
         exit 1
     fi
 }

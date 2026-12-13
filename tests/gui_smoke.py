@@ -57,6 +57,18 @@ class TestGuiSmoke(unittest.TestCase):
         overview = self.window.content_stack.get_child_by_name("overview")
         self.assertIsNotNone(overview)
 
+    def test_update_overview(self):
+        from librevm_gui import LibreVMWindow
+        self.window = LibreVMWindow(self.app)
+        # Test that _update_overview runs without AttributeError
+        self.window._update_overview()
+
+    def test_update_ui(self):
+        from librevm_gui import LibreVMWindow
+        self.window = LibreVMWindow(self.app)
+        # Test that _update_ui runs without errors
+        self.window._update_ui()
+
     def test_wizard_page_exists(self):
         from librevm_gui import LibreVMWindow
         self.window = LibreVMWindow(self.app)

@@ -200,7 +200,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
         title_label.set_halign(Gtk.Align.CENTER)
         box.append(title_label)
 
-        return self._create_card(box)
+        card = self._create_card(box)
+        card.value_label = value_label  # Store reference for updates
+        return card
 
     def _create_resource_card(self, title: str, value: str, icon_name: str) -> Gtk.Box:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -225,7 +227,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
         title_label.set_halign(Gtk.Align.CENTER)
         box.append(title_label)
 
-        return self._create_card(box)
+        card = self._create_card(box)
+        card.value_label = value_label  # Store reference for updates
+        return card
 
     def _setup_vm_detail_page(self) -> None:
         self.detail_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -420,11 +424,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._update_stat_card(self.kvm_card, _("Yes" if hi.kvm_available else "No"))
 
     def _update_stat_card(self, card: Gtk.Box, value: str) -> None:
-        box = card.get_child()
-        if box:
-            value_label = box.get_first_child().get_next_sibling()
-            if value_label:
-                value_label.set_text(value)
+        value_label = getattr(card, "value_label", None)
+        if value_label:
+            value_label.set_text(value)
 
     def _update_vm_list(self) -> None:
         selected_row = self.vm_list_box.get_selected_row()
