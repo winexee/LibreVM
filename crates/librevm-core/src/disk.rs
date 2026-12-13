@@ -1,0 +1,228 @@
+use crate::hypervisor::get_vm_status;
+use crate::model::VmConfig;
+use crate::storage::StoragePaths;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::process::Command;
+
+fn path_to_str(path: &Path) -> Result<&str> {
+    path.to_str().context("Path contains invalid UTF-8")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskInfo {
+    pub path: String,
+    pub format: String,
+    pub virtual_size: u64,
+    pub actual_size: u64,
+    pub snapshots: Vec<SnapshotInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotInfo {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+    pub vm_state: String,
+    pub size: u64,
+}
+
+pub fn create_disk(qemu_img: &Path, path: &Path, size_gb: u64) -> Result<()> {
+    let size_str = format!("{}G", size_gb);
+    let path_str = path_to_str(path)?;
+    let status = Command::new(qemu_img)
+        .args(["create", "-f", "qcow2", path_str, &size_str])
+        .status()
+        .context("Failed to execute qemu-img create")?;
+
+    if !status.success() {
+        anyhow::bail!("qemu-img create failed with exit code: {:?}", status.code());
+    }
+    Ok(())
+}
+
+pub fn get_disk_info(qemu_img: &Path, path: &Path) -> Result<DiskInfo> {
+    let path_str = path_to_str(path)?;
+    let output = Command::new(qemu_img)
+        .args(["info", "--output=json", path_str])
+        .output()
+        .context("Failed to execute qemu-img info")?;
+
+    if !output.status.success() {
+        anyhow::bail!(
+            "qemu-img info failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let info: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("Failed to parse qemu-img info JSON")?;
+
+    let virtual_size = info["virtual-size"]
+        .as_u64()
+        .context("Missing virtual-size field")?;
+    let actual_size = info["actual-size"]
+        .as_u64()
+        .context("Missing actual-size field")?;
+    let format = info["format"].as_str().unwrap_or("qcow2").to_string();
+
+    let snapshots = info["snapshots"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let date_sec = s["date-sec"].as_u64()?;
+                    let date_nsec = s["date-nsec"].as_u64().unwrap_or(0);
+                    let created_at = format!("{}.{:09}", date_sec, date_nsec);
+                    let id = s["id"].as_str()?.to_string();
+                    let name = s["name"].as_str()?.to_string();
+                    let vm_state_size = s["vm-state-size"].as_u64().unwrap_or(0);
+                    Some(SnapshotInfo {
+                        id,
+                        name,
+                        created_at,
+                        vm_state: if vm_state_size > 0 {
+                            "running"
+                        } else {
+                            "shutdown"
+                        }
+                        .to_string(),
+                        size: vm_state_size,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(DiskInfo {
+        path: path.display().to_string(),
+        format,
+        virtual_size,
+        actual_size,
+        snapshots,
+    })
+}
+
+pub fn resize_disk(qemu_img: &Path, path: &Path, new_size_gb: u64) -> Result<()> {
+    let size_str = format!("{}G", new_size_gb);
+    let path_str = path_to_str(path)?;
+    let status = Command::new(qemu_img)
+        .args(["resize", path_str, &size_str])
+        .status()
+        .context("Failed to execute qemu-img resize")?;
+
+    if !status.success() {
+        anyhow::bail!("qemu-img resize failed with exit code: {:?}", status.code());
+    }
+    Ok(())
+}
+
+fn check_vm_not_running(vm: &VmConfig, storage: &StoragePaths) -> Result<()> {
+    let rt = tokio::runtime::Runtime::new().context("Failed to create tokio runtime")?;
+    let status = rt.block_on(get_vm_status(vm, storage))?;
+    match status {
+        crate::model::VmState::Running | crate::model::VmState::Paused => {
+            anyhow::bail!("Cannot perform snapshot operation on running or paused VM");
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn create_snapshot(
+    vm: &VmConfig,
+    storage: &StoragePaths,
+    qemu_img: &Path,
+    path: &Path,
+    snapshot_name: &str,
+) -> Result<()> {
+    check_vm_not_running(vm, storage)?;
+    let path_str = path_to_str(path)?;
+    let status = Command::new(qemu_img)
+        .args(["snapshot", "-c", snapshot_name, path_str])
+        .status()
+        .context("Failed to execute qemu-img snapshot create")?;
+
+    if !status.success() {
+        anyhow::bail!(
+            "qemu-img snapshot create failed with exit code: {:?}",
+            status.code()
+        );
+    }
+    Ok(())
+}
+
+pub fn list_snapshots(qemu_img: &Path, path: &Path) -> Result<Vec<SnapshotInfo>> {
+    let info = get_disk_info(qemu_img, path)?;
+    Ok(info.snapshots)
+}
+
+pub fn apply_snapshot(
+    vm: &VmConfig,
+    storage: &StoragePaths,
+    qemu_img: &Path,
+    path: &Path,
+    snapshot_name: &str,
+) -> Result<()> {
+    check_vm_not_running(vm, storage)?;
+    let path_str = path_to_str(path)?;
+    let status = Command::new(qemu_img)
+        .args(["snapshot", "-a", snapshot_name, path_str])
+        .status()
+        .context("Failed to execute qemu-img snapshot apply")?;
+
+    if !status.success() {
+        anyhow::bail!(
+            "qemu-img snapshot apply failed with exit code: {:?}",
+            status.code()
+        );
+    }
+    Ok(())
+}
+
+pub fn delete_snapshot(
+    vm: &VmConfig,
+    storage: &StoragePaths,
+    qemu_img: &Path,
+    path: &Path,
+    snapshot_name: &str,
+) -> Result<()> {
+    check_vm_not_running(vm, storage)?;
+    let path_str = path_to_str(path)?;
+    let status = Command::new(qemu_img)
+        .args(["snapshot", "-d", snapshot_name, path_str])
+        .status()
+        .context("Failed to execute qemu-img snapshot delete")?;
+
+    if !status.success() {
+        anyhow::bail!(
+            "qemu-img snapshot delete failed with exit code: {:?}",
+            status.code()
+        );
+    }
+    Ok(())
+}
+
+pub fn commit_snapshot(qemu_img: &Path, path: &Path) -> Result<()> {
+    let path_str = path_to_str(path)?;
+    let status = Command::new(qemu_img)
+        .args(["snapshot", "-c", "auto-commit", path_str])
+        .status()
+        .context("Failed to execute qemu-img snapshot commit")?;
+
+    if !status.success() {
+        anyhow::bail!(
+            "qemu-img snapshot commit failed with exit code: {:?}",
+            status.code()
+        );
+    }
+    Ok(())
+}
+
+pub fn ensure_disk_exists(vm: &VmConfig, storage: &StoragePaths, qemu_img: &Path) -> Result<()> {
+    let disk_path = vm.disk_path(storage);
+    if !disk_path.exists() {
+        create_disk(qemu_img, &disk_path, vm.disk_size_gb)?;
+    }
+    Ok(())
+}

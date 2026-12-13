@@ -1,0 +1,126 @@
+#!/bin/sh
+# LibreVM Launcher Script
+# SPDX-License-Identifier: MIT
+
+set -eu
+
+LIBREVM_CORE_BINARY="librevm-core"
+LIBREVM_SHARE_DIR="/usr/share/librevm"
+
+usage() {
+    cat <<EOF
+Usage: librevm [OPTIONS] [COMMAND]
+
+LibreVM - Virtual Machine Manager
+
+Options:
+    --cli           Run CLI mode (pass arguments to librevm-core)
+    --gui           Run GUI mode (default if no arguments)
+    --help          Show this help message
+    --version       Show version information
+
+Commands (CLI mode):
+    host-info       Show host system information
+    list            List all virtual machines
+    create          Create a new virtual machine
+    start           Start a virtual machine
+    stop            Stop a virtual machine
+    delete          Delete a virtual machine
+    snapshot        Manage snapshots
+    telemetry       Show VM telemetry
+    disk-info       Show disk information
+
+Examples:
+    librevm                          # Start GUI
+    librevm --cli host-info          # Show host info via CLI
+    librevm --cli list               # List VMs via CLI
+    librevm --cli create --name "My VM"  # Create VM via CLI
+EOF
+}
+
+version() {
+    echo "LibreVM 0.1.0"
+}
+
+find_core_binary() {
+    if command -v "$LIBREVM_CORE_BINARY" >/dev/null 2>&1; then
+        command -v "$LIBREVM_CORE_BINARY"
+        return 0
+    fi
+
+    # Get the directory of this script to find relative paths
+    script_dir=$(cd "$(dirname "$0")" && pwd)
+    project_root=$(dirname "$(dirname "$script_dir")")
+
+    candidates="
+        /usr/bin/$LIBREVM_CORE_BINARY
+        /usr/local/bin/$LIBREVM_CORE_BINARY
+        $HOME/.cargo/bin/$LIBREVM_CORE_BINARY
+        $project_root/target/release/$LIBREVM_CORE_BINARY
+        $project_root/target/debug/$LIBREVM_CORE_BINARY
+    "
+    for candidate in $candidates; do
+        if [ -x "$candidate" ]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+run_cli() {
+    core_binary=$(find_core_binary) || {
+        echo "Error: librevm-core binary not found in PATH" >&2
+        echo "Please install LibreVM or add cargo bin to PATH" >&2
+        exit 1
+    }
+
+    exec "$core_binary" "$@"
+}
+
+run_gui() {
+    export PYTHONPATH="$LIBREVM_SHARE_DIR:${PYTHONPATH:-}"
+
+    if ! python3 -c "import gi; gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1')" 2>/dev/null; then
+        echo "Error: GTK4 and Libadwaita Python bindings not found" >&2
+        echo "Please install: python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1" >&2
+        exit 1
+    fi
+
+    if [ -f "$LIBREVM_SHARE_DIR/librevm_gui.py" ]; then
+        exec python3 -m librevm_gui "$@"
+    elif [ -f "$LIBREVM_SHARE_DIR/librevm_gui.py" ]; then
+        exec python3 "$LIBREVM_SHARE_DIR/librevm_gui.py" "$@"
+    else
+        echo "Error: GUI module not found at $LIBREVM_SHARE_DIR/librevm_gui.py" >&2
+        exit 1
+    fi
+}
+
+main() {
+    case "${1:-}" in
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        --version|-v)
+            version
+            exit 0
+            ;;
+        --cli)
+            shift
+            run_cli "$@"
+            ;;
+        --gui|"")
+            run_gui "$@"
+            ;;
+        *)
+            echo "Error: Unknown option: $1" >&2
+            usage
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

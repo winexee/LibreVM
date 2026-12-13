@@ -1,0 +1,29 @@
+[package]
+name = "librevm-core"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+description = "LibreVM Core Library"
+
+[dependencies]
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+nix = { workspace = true, features = ["process", "fs", "signal"] }
+libc = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+anyhow = { workspace = true }
+tempfile = { workspace = true }
+dirs = { workspace = true }
+sysinfo = { workspace = true }
+which = { workspace = true }
+sha-crypt = { workspace = true }
+
+[[bin]]
+name = "librevm-core"
+path = "src/main.rs"

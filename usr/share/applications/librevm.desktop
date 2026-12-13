@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=LibreVM
+GenericName=Virtual Machine Manager
+Comment=Create and manage virtual machines with QEMU/KVM
+Exec=librevm --gui
+Icon=librevm
+Terminal=false
+Categories=System;Emulator;
+Keywords=virtual;machine;vm;qemu;kvm;virtualization;
+StartupNotify=true
+StartupWMClass=org.librevm.LibreVM
+DBusActivatable=false

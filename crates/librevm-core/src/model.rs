@@ -1,0 +1,220 @@
+use crate::storage::StoragePaths;
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkMode {
+    #[serde(rename = "isolated")]
+    Isolated,
+    #[serde(rename = "user-nat")]
+    UserNat,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FirmwareType {
+    BIOS,
+    UEFI,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OsType {
+    Linux,
+    Windows,
+    Bsd,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentityProfile {
+    pub username: String,
+    pub password_hash: String,
+    pub hostname: String,
+    pub authorized_keys: Vec<String>,
+}
+
+impl Default for IdentityProfile {
+    fn default() -> Self {
+        Self {
+            username: "user".to_string(),
+            password_hash: String::new(),
+            hostname: "librevm".to_string(),
+            authorized_keys: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmConfig {
+    pub id: String,
+    pub name: String,
+    pub os_type: OsType,
+    pub vcpus: u32,
+    pub memory_mb: u64,
+    pub disk_size_gb: u64,
+    pub network_mode: NetworkMode,
+    pub firmware: FirmwareType,
+    pub iso_path: Option<PathBuf>,
+    pub identity: IdentityProfile,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub last_state: Option<VmState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VmState {
+    Stopped,
+    Running,
+    Paused,
+    Error,
+    Unknown,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        let now = Utc::now();
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: "New VM".to_string(),
+            os_type: OsType::Linux,
+            vcpus: 2,
+            memory_mb: 2048,
+            disk_size_gb: 20,
+            network_mode: NetworkMode::UserNat,
+            firmware: FirmwareType::UEFI,
+            iso_path: None,
+            identity: IdentityProfile::default(),
+            created_at: now,
+            updated_at: now,
+            last_state: Some(VmState::Stopped),
+        }
+    }
+}
+
+impl VmConfig {
+    pub fn new(name: String) -> Self {
+        let now = Utc::now();
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name,
+            os_type: OsType::Linux,
+            vcpus: 2,
+            memory_mb: 2048,
+            disk_size_gb: 20,
+            network_mode: NetworkMode::UserNat,
+            firmware: FirmwareType::UEFI,
+            iso_path: None,
+            identity: IdentityProfile::default(),
+            created_at: now,
+            updated_at: now,
+            last_state: Some(VmState::Stopped),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            anyhow::bail!("VM name cannot be empty");
+        }
+        if self.vcpus == 0 || self.vcpus > 256 {
+            anyhow::bail!("vCPUs must be between 1 and 256");
+        }
+        if self.memory_mb < 256 || self.memory_mb > 1048576 {
+            anyhow::bail!("Memory must be between 256 MB and 1048576 MB");
+        }
+        if self.disk_size_gb == 0 || self.disk_size_gb > 1048576 {
+            anyhow::bail!("Disk size must be between 1 GB and 1048576 GB");
+        }
+        if self.identity.username.trim().is_empty() {
+            anyhow::bail!("Identity username cannot be empty");
+        }
+        if self.identity.hostname.trim().is_empty() {
+            anyhow::bail!("Identity hostname cannot be empty");
+        }
+        if let Some(iso) = &self.iso_path {
+            if !iso.exists() {
+                anyhow::bail!("ISO file does not exist: {}", iso.display());
+            }
+            if !iso.is_file() {
+                anyhow::bail!("ISO path is not a file: {}", iso.display());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save(&self, storage: &StoragePaths) -> Result<()> {
+        self.validate()?;
+        let vm_dir = storage.vm_dir(&self.id)?;
+        let config_path = vm_dir.join("vm.toml");
+        let content = toml::to_string_pretty(self).context("Failed to serialize VM config")?;
+        fs::write(&config_path, content).context("Failed to write VM config")?;
+        crate::storage::set_secure_permissions(&config_path, 0o600)?;
+        Ok(())
+    }
+
+    pub fn load(storage: &StoragePaths, vm_id: &str) -> Result<Self> {
+        StoragePaths::validate_vm_id(vm_id)?;
+        let vm_dir = storage.vm_dir(vm_id)?;
+        let config_path = vm_dir.join("vm.toml");
+        if !config_path.exists() {
+            anyhow::bail!("VM config not found: {}", config_path.display());
+        }
+        let content = fs::read_to_string(&config_path).context("Failed to read VM config")?;
+        let mut config: Self = toml::from_str(&content).context("Failed to parse VM config")?;
+        config.id = vm_id.to_string();
+        Ok(config)
+    }
+
+    pub fn list_all(storage: &StoragePaths) -> Result<Vec<Self>> {
+        let mut vms = Vec::new();
+        if !storage.vms_dir.exists() {
+            return Ok(vms);
+        }
+        for entry in fs::read_dir(&storage.vms_dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                let vm_id = entry.file_name().to_string_lossy().to_string();
+                if let Ok(config) = Self::load(storage, &vm_id) {
+                    vms.push(config);
+                }
+            }
+        }
+        vms.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(vms)
+    }
+
+    pub fn delete(storage: &StoragePaths, vm_id: &str) -> Result<()> {
+        StoragePaths::validate_vm_id(vm_id)?;
+        let vm_dir = storage.vms_dir.join(vm_id);
+        if vm_dir.exists() {
+            fs::remove_dir_all(&vm_dir).context("Failed to remove VM directory")?;
+        }
+        Ok(())
+    }
+
+    pub fn disk_path(&self, storage: &StoragePaths) -> PathBuf {
+        storage.vms_dir.join(&self.id).join("disk.qcow2")
+    }
+
+    pub fn seed_iso_path(&self, storage: &StoragePaths) -> PathBuf {
+        storage.vms_dir.join(&self.id).join("seed.iso")
+    }
+
+    pub fn qmp_socket_path(&self, storage: &StoragePaths) -> PathBuf {
+        storage.vms_dir.join(&self.id).join("qmp.sock")
+    }
+
+    pub fn pid_path(&self, storage: &StoragePaths) -> PathBuf {
+        storage.vms_dir.join(&self.id).join("qemu.pid")
+    }
+
+    pub fn snapshots_dir(&self, storage: &StoragePaths) -> PathBuf {
+        storage.vms_dir.join(&self.id).join("snapshots")
+    }
+}

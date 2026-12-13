@@ -1,0 +1,21 @@
+# Rust
+target/
+Cargo.lock
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Test files not part of project
+check_gtk.py
+test_qmp.py
+
+# OS
+.DS_Store
+Thumbs.db
