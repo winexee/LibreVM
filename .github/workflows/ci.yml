@@ -60,16 +60,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             python3-gi \
+            python3-pytest \
             gir1.2-gtk-4.0 \
             gir1.2-adw-1 \
             xvfb \
@@ -78,7 +74,7 @@ jobs:
 
       - name: Verify Python imports
         run: |
-          python3 -c "
+          /usr/bin/python3 -c "
           import gi
           gi.require_version('Gtk', '4.0')
           gi.require_version('Adw', '1')
@@ -89,16 +85,16 @@ jobs:
 
       - name: Check Python syntax
         run: |
-          python3 -m py_compile usr/share/librevm/*.py tests/*.py
+          /usr/bin/python3 -m py_compile usr/share/librevm/*.py tests/*.py
 
       - name: Run Python unit tests
         run: |
           cd tests
-          python3 -m pytest test_state.py -v
+          /usr/bin/python3 -m pytest test_state.py -v
 
       - name: Run GUI smoke test (headless)
         run: |
-          NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- python3 -m pytest tests/gui_smoke.py -v
+          NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- /usr/bin/python3 -m pytest tests/gui_smoke.py -v
         env:
           NO_AT_BRIDGE: 1
           GSK_RENDERER: cairo
