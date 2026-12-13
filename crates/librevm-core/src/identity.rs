@@ -4,21 +4,18 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use sha_crypt::{sha512_simple, Sha512Params};
 use std::fs;
+#[cfg(target_family = "unix")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use tempfile::tempdir;
 
 #[derive(Serialize)]
-struct UserData {
-    #[serde(rename = "#cloud-config")]
-    cloud_config: CloudConfig,
-}
-
-#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
 struct CloudConfig {
     hostname: String,
     users: Vec<User>,
+    // Allow additional fields to be added via serde
 }
 
 #[derive(Serialize)]
@@ -27,7 +24,9 @@ struct User {
     sudo: String,
     shell: String,
     lock_passwd: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
     passwd: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     ssh_authorized_keys: Vec<String>,
 }
 
@@ -42,22 +41,30 @@ struct MetaData {
 pub fn generate_cloud_init_data(vm: &VmConfig) -> Result<(String, String)> {
     let instance_id = format!("librevm-{}", &vm.id[..8.min(vm.id.len())]);
 
-    let user_data = UserData {
-        cloud_config: CloudConfig {
-            hostname: vm.identity.hostname.clone(),
-            users: vec![User {
-                name: vm.identity.username.clone(),
-                sudo: "ALL=(ALL) NOPASSWD:ALL".to_string(),
-                shell: "/bin/bash".to_string(),
-                lock_passwd: false,
-                passwd: vm.identity.password_hash.clone(),
-                ssh_authorized_keys: if vm.identity.authorized_keys.is_empty() {
-                    vec!["".to_string()]
-                } else {
-                    vm.identity.authorized_keys.clone()
-                },
-            }],
-        },
+    let has_password = !vm.identity.password_hash.is_empty();
+    let lock_passwd = !has_password;
+
+    // If password is empty, set a locked password hash placeholder
+    let passwd = if has_password {
+        vm.identity.password_hash.clone()
+    } else {
+        String::new()
+    };
+
+    let user_data = CloudConfig {
+        hostname: vm.identity.hostname.clone(),
+        users: vec![User {
+            name: vm.identity.username.clone(),
+            sudo: if vm.identity.passwordless_sudo {
+                "ALL=(ALL) NOPASSWD:ALL".to_string()
+            } else {
+                "ALL=(ALL) ALL".to_string()
+            },
+            shell: "/bin/bash".to_string(),
+            lock_passwd,
+            passwd,
+            ssh_authorized_keys: vm.identity.authorized_keys.clone(),
+        }],
     };
 
     let meta_data = MetaData {
@@ -70,8 +77,8 @@ pub fn generate_cloud_init_data(vm: &VmConfig) -> Result<(String, String)> {
     let meta_data_yaml =
         serde_yaml::to_string(&meta_data).context("Failed to serialize meta-data to YAML")?;
 
-    // Add the #cloud-config header
-    let user_data_final = format!("#cloud-config\n{}", user_data_yaml);
+    // #cloud-config must be the first line, followed by YAML content
+    let user_data_final = format!("#cloud-config\n{}", user_data_yaml.trim());
 
     Ok((user_data_final, meta_data_yaml))
 }
@@ -100,7 +107,7 @@ pub fn generate_seed_iso(
     storage: &StoragePaths,
     xorriso_path: Option<&Path>,
     genisoimage_path: Option<&Path>,
-) -> Result<Option<std::path::PathBuf>> {
+) -> Result<std::path::PathBuf> {
     let iso_path = vm.seed_iso_path(storage);
 
     let staging_dir = tempdir().context("Failed to create temporary staging directory")?;
@@ -112,7 +119,7 @@ pub fn generate_seed_iso(
     fs::write(staging_path.join("meta-data"), meta_data)
         .context("Failed to write meta-data to staging")?;
 
-    let mut success = false;
+    let mut last_error = None;
 
     if let Some(xorriso) = xorriso_path {
         let status = Command::new(xorriso)
@@ -135,51 +142,54 @@ pub fn generate_seed_iso(
             .context("Failed to execute xorriso")?;
 
         if status.success() {
-            success = true;
+            #[cfg(target_family = "unix")]
+            fs::set_permissions(&iso_path, fs::Permissions::from_mode(0o600))
+                .context("Failed to set seed ISO permissions to 0600")?;
+            return Ok(iso_path);
         }
+        last_error = Some(anyhow::anyhow!("xorriso failed with status: {}", status));
     }
 
-    if !success {
-        if let Some(genisoimage) = genisoimage_path {
-            let status = Command::new(genisoimage)
-                .args([
-                    "-output",
-                    iso_path
-                        .to_str()
-                        .context("ISO path contains invalid UTF-8")?,
-                    "-volid",
-                    "cidata",
-                    "-joliet",
-                    "-rock",
-                    staging_path
-                        .to_str()
-                        .context("Staging path contains invalid UTF-8")?,
-                ])
-                .status()
-                .context("Failed to execute genisoimage")?;
+    if let Some(genisoimage) = genisoimage_path {
+        let status = Command::new(genisoimage)
+            .args([
+                "-output",
+                iso_path
+                    .to_str()
+                    .context("ISO path contains invalid UTF-8")?,
+                "-volid",
+                "cidata",
+                "-joliet",
+                "-rock",
+                staging_path
+                    .to_str()
+                    .context("Staging path contains invalid UTF-8")?,
+            ])
+            .status()
+            .context("Failed to execute genisoimage")?;
 
-            if status.success() {
-                success = true;
-            }
+        if status.success() {
+            #[cfg(target_family = "unix")]
+            fs::set_permissions(&iso_path, fs::Permissions::from_mode(0o600))
+                .context("Failed to set seed ISO permissions to 0600")?;
+            return Ok(iso_path);
         }
+        last_error = Some(anyhow::anyhow!(
+            "genisoimage failed with status: {}",
+            status
+        ));
     }
 
-    if !success {
-        return Ok(None);
-    }
-
-    fs::set_permissions(&iso_path, fs::Permissions::from_mode(0o600))
-        .context("Failed to set seed ISO permissions to 0600")?;
-
-    Ok(Some(iso_path))
+    Err(last_error.unwrap_or_else(|| {
+        anyhow::anyhow!("No ISO generation tool available (need xorriso or genisoimage)")
+    }))
 }
 
 pub fn generate_password_hash(password: &str) -> Result<String> {
     if password.is_empty() {
         return Ok(String::new());
     }
-    // Use 16-char salt (128 bits) - the rounds parameter is for iterations, not salt length
-    // For SHA-512 crypt, typical rounds is 5000-100000. We'll use a reasonable default.
+    // sha512_simple generates a random salt automatically
     let params = Sha512Params::new(10000)
         .map_err(|e| anyhow::anyhow!("Failed to create SHA-512 params: {:?}", e))?;
     let hash = sha512_simple(password, &params)

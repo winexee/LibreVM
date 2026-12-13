@@ -118,9 +118,8 @@ pub fn resize_disk(qemu_img: &Path, path: &Path, new_size_gb: u64) -> Result<()>
     Ok(())
 }
 
-fn check_vm_not_running(vm: &VmConfig, storage: &StoragePaths) -> Result<()> {
-    let rt = tokio::runtime::Runtime::new().context("Failed to create tokio runtime")?;
-    let status = rt.block_on(get_vm_status(vm, storage))?;
+async fn check_vm_not_running(vm: &VmConfig, storage: &StoragePaths) -> Result<()> {
+    let status = get_vm_status(vm, storage).await?;
     match status {
         crate::model::VmState::Running | crate::model::VmState::Paused => {
             anyhow::bail!("Cannot perform snapshot operation on running or paused VM");
@@ -129,14 +128,14 @@ fn check_vm_not_running(vm: &VmConfig, storage: &StoragePaths) -> Result<()> {
     }
 }
 
-pub fn create_snapshot(
+pub async fn create_snapshot(
     vm: &VmConfig,
     storage: &StoragePaths,
     qemu_img: &Path,
     path: &Path,
     snapshot_name: &str,
 ) -> Result<()> {
-    check_vm_not_running(vm, storage)?;
+    check_vm_not_running(vm, storage).await?;
     let path_str = path_to_str(path)?;
     let status = Command::new(qemu_img)
         .args(["snapshot", "-c", snapshot_name, path_str])
@@ -157,14 +156,14 @@ pub fn list_snapshots(qemu_img: &Path, path: &Path) -> Result<Vec<SnapshotInfo>>
     Ok(info.snapshots)
 }
 
-pub fn apply_snapshot(
+pub async fn apply_snapshot(
     vm: &VmConfig,
     storage: &StoragePaths,
     qemu_img: &Path,
     path: &Path,
     snapshot_name: &str,
 ) -> Result<()> {
-    check_vm_not_running(vm, storage)?;
+    check_vm_not_running(vm, storage).await?;
     let path_str = path_to_str(path)?;
     let status = Command::new(qemu_img)
         .args(["snapshot", "-a", snapshot_name, path_str])
@@ -180,14 +179,14 @@ pub fn apply_snapshot(
     Ok(())
 }
 
-pub fn delete_snapshot(
+pub async fn delete_snapshot(
     vm: &VmConfig,
     storage: &StoragePaths,
     qemu_img: &Path,
     path: &Path,
     snapshot_name: &str,
 ) -> Result<()> {
-    check_vm_not_running(vm, storage)?;
+    check_vm_not_running(vm, storage).await?;
     let path_str = path_to_str(path)?;
     let status = Command::new(qemu_img)
         .args(["snapshot", "-d", snapshot_name, path_str])

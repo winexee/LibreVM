@@ -8,6 +8,7 @@ use librevm_core::{
     sys::{HostInfo, QemuVersion},
 };
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tempfile::TempDir;
@@ -23,7 +24,7 @@ fn make_test_vm(id: &str, _storage: &StoragePaths) -> VmConfig {
         memory_mb: 2048,
         disk_size_gb: 20,
         network_mode: NetworkMode::UserNat,
-        firmware: FirmwareType::UEFI,
+        firmware: FirmwareType::BIOS,
         iso_path: None,
         identity: IdentityProfile::default(),
         created_at: now,
@@ -75,11 +76,20 @@ fn test_secure_dir_permissions() {
 
     StoragePaths::create_secure_dir(&test_dir).unwrap();
 
-    let metadata = fs::metadata(&test_dir).unwrap();
-    let mode = metadata.permissions().mode() & 0o777;
-    assert_eq!(mode, 0o700);
+    #[cfg(unix)]
+    {
+        let metadata = fs::metadata(&test_dir).unwrap();
+        let mode = metadata.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+    #[cfg(not(unix))]
+    {
+        // On Windows, just verify the directory was created
+        assert!(test_dir.exists());
+    }
 }
 
+#[cfg(unix)]
 #[test]
 fn test_symlink_rejection() {
     let temp = TempDir::new().unwrap();
@@ -154,6 +164,7 @@ fn test_cloud_init_generation() {
             password_hash: "$6$hash".to_string(),
             hostname: "testvm".to_string(),
             authorized_keys: vec!["ssh-rsa KEY".to_string()],
+            passwordless_sudo: false,
         },
         created_at: Utc::now(),
         updated_at: Utc::now(),
@@ -231,9 +242,17 @@ fn test_qemu_args_building() {
         patch: 0,
     };
 
-    let args = build_qemu_args(&vm, &storage, &host_info, &qemu_version).unwrap();
+    let args = build_qemu_args(
+        &vm,
+        Path::new("/usr/bin/qemu-system-x86_64"),
+        &storage,
+        &qemu_version,
+        &host_info,
+    )
+    .unwrap();
 
     let args_str = args.args.join(" ");
+    #[cfg(target_os = "linux")]
     assert!(args_str.contains("-enable-kvm") || args_str.contains("accel=kvm"));
     assert!(args_str.contains("virtio-net-pci"));
     assert!(args_str.contains("qcow2"));

@@ -37,6 +37,8 @@ pub struct IdentityProfile {
     pub password_hash: String,
     pub hostname: String,
     pub authorized_keys: Vec<String>,
+    #[serde(default)]
+    pub passwordless_sudo: bool,
 }
 
 impl Default for IdentityProfile {
@@ -46,6 +48,7 @@ impl Default for IdentityProfile {
             password_hash: String::new(),
             hostname: "librevm".to_string(),
             authorized_keys: Vec::new(),
+            passwordless_sudo: true,
         }
     }
 }

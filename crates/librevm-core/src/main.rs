@@ -8,7 +8,7 @@ use librevm_core::{
     hypervisor::{build_qemu_args, get_vm_status, QemuProcess},
     identity::{generate_password_hash, generate_seed_iso},
     model::{FirmwareType, IdentityProfile, NetworkMode, OsType, VmConfig, VmState},
-    storage::StoragePaths,
+    storage::{StoragePaths, VmLock},
     sys::{get_kvm_info, HostInfo, QemuVersion},
 };
 use serde_json::json;
@@ -112,7 +112,7 @@ enum SnapshotAction {
     },
 }
 
-fn handle_snapshot(
+async fn handle_snapshot(
     vm: &VmConfig,
     storage: &StoragePaths,
     qemu_img: &Path,
@@ -121,7 +121,7 @@ fn handle_snapshot(
     let disk_path: PathBuf = VmConfig::disk_path(vm, storage);
     match action {
         SnapshotAction::Create { name } => {
-            create_snapshot(vm, storage, qemu_img, &disk_path, &name)?;
+            create_snapshot(vm, storage, qemu_img, &disk_path, &name).await?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
         SnapshotAction::List => {
@@ -132,11 +132,11 @@ fn handle_snapshot(
             );
         }
         SnapshotAction::Apply { name } => {
-            apply_snapshot(vm, storage, qemu_img, &disk_path, &name)?;
+            apply_snapshot(vm, storage, qemu_img, &disk_path, &name).await?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
         SnapshotAction::Delete { name } => {
-            delete_snapshot(vm, storage, qemu_img, &disk_path, &name)?;
+            delete_snapshot(vm, storage, qemu_img, &disk_path, &name).await?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
     }
@@ -285,6 +285,7 @@ async fn main() -> Result<()> {
                 password_hash,
                 hostname,
                 authorized_keys: Vec::new(),
+                passwordless_sudo: true,
             };
 
             vm.save(&storage)?;
@@ -316,23 +317,30 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&json!({ "id": vm.id }))?);
         }
         Commands::Start { id } => {
+            // Acquire VM lock to prevent concurrent operations
+            let _lock = VmLock::acquire(&storage, &id)?;
+
             let qemu_binary = qemu_binary.context("qemu-system-x86_64 not found in PATH")?;
             let qemu_version = qemu_version.context("qemu-system-x86_64 not found in PATH")?;
             let mut vm = VmConfig::load(&storage, &id)?;
-            let qemu_args = build_qemu_args(&vm, &storage, &host_info, &qemu_version)?;
+            let qemu_args =
+                build_qemu_args(&vm, &qemu_binary, &storage, &qemu_version, &host_info)?;
             let qmp_socket = vm.qmp_socket_path(&storage);
             let pid_path = vm.pid_path(&storage);
-            let process = QemuProcess::new(qmp_socket, pid_path.clone());
+            let process = QemuProcess::new(qmp_socket, pid_path.clone(), id.clone());
             let pid = process.start(&qemu_binary, qemu_args.args).await?;
             vm.last_state = Some(VmState::Running);
             vm.save(&storage)?;
             println!("{}", serde_json::to_string(&json!({ "pid": pid }))?);
         }
         Commands::Stop { id, force } => {
+            // Acquire VM lock to prevent concurrent operations
+            let _lock = VmLock::acquire(&storage, &id)?;
+
             let mut vm = VmConfig::load(&storage, &id)?;
             let qmp_socket = vm.qmp_socket_path(&storage);
             let pid_path = vm.pid_path(&storage);
-            let process = QemuProcess::new(qmp_socket, pid_path.clone());
+            let process = QemuProcess::new(qmp_socket, pid_path.clone(), id.clone());
             if force {
                 process.force_kill().await?;
             } else {
@@ -343,10 +351,13 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
         Commands::Delete { id } => {
+            // Acquire VM lock to prevent concurrent operations
+            let _lock = VmLock::acquire(&storage, &id)?;
+
             let vm = VmConfig::load(&storage, &id)?;
             let qmp_socket = vm.qmp_socket_path(&storage);
             let pid_path = vm.pid_path(&storage);
-            let process = QemuProcess::new(qmp_socket, pid_path.clone());
+            let process = QemuProcess::new(qmp_socket, pid_path.clone(), id.clone());
 
             // Check if process is still alive before attempting delete
             let status = process.query_status().await?;
@@ -354,13 +365,28 @@ async fn main() -> Result<()> {
                 anyhow::bail!("VM is still running or paused; stop it first before deleting");
             }
 
+            // Double-check with process verification to ensure no stale PID
+            if let Some(pid) = process.get_pid().await {
+                if QemuProcess::is_process_alive(pid)
+                    && QemuProcess::verify_qemu_process_with_vm_id(pid, &[], &id)
+                {
+                    anyhow::bail!(
+                        "VM process is still running with PID {}; stop it first before deleting",
+                        pid
+                    );
+                }
+            }
+
             let _ = process.force_kill().await;
             VmConfig::delete(&storage, &id)?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
         Commands::Snapshot { id, action } => {
+            // Acquire VM lock to prevent concurrent operations
+            let _lock = VmLock::acquire(&storage, &id)?;
+
             let vm: VmConfig = VmConfig::load(&storage, &id)?;
-            handle_snapshot(&vm, &storage, &qemu_img_binary, action)?;
+            handle_snapshot(&vm, &storage, &qemu_img_binary, action).await?;
         }
         Commands::Telemetry { id } => {
             let vm: VmConfig = VmConfig::load(&storage, &id)?;

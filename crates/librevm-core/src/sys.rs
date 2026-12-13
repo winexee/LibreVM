@@ -1,8 +1,11 @@
 use crate::model::FirmwareType;
 use anyhow::{Context, Result};
+#[cfg(target_family = "unix")]
 use nix::sys::stat::{self, SFlag};
+#[cfg(target_family = "unix")]
 use nix::unistd::access;
 use std::fs;
+#[cfg(target_family = "unix")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -36,12 +39,21 @@ impl HostInfo {
         let available_memory_mb = sys.available_memory() / (1024 * 1024);
 
         let kvm_available = Path::new("/dev/kvm").exists();
-        let kvm_accessible = kvm_available
-            && access(
-                Path::new("/dev/kvm"),
-                nix::unistd::AccessFlags::R_OK | nix::unistd::AccessFlags::W_OK,
-            )
-            .is_ok();
+        let kvm_accessible = {
+            #[cfg(target_family = "unix")]
+            {
+                kvm_available
+                    && access(
+                        Path::new("/dev/kvm"),
+                        nix::unistd::AccessFlags::R_OK | nix::unistd::AccessFlags::W_OK,
+                    )
+                    .is_ok()
+            }
+            #[cfg(not(target_family = "unix"))]
+            {
+                false
+            }
+        };
 
         let qemu_binary = Self::find_binary("qemu-system-x86_64");
         let qemu_img_binary = Self::find_binary("qemu-img");
@@ -180,19 +192,31 @@ impl QemuVersion {
 }
 
 pub fn get_kvm_info() -> Result<KvmInfo> {
-    let path = Path::new("/dev/kvm");
-    let metadata = fs::metadata(path).context("Cannot stat /dev/kvm")?;
+    let _path = Path::new("/dev/kvm");
+    #[cfg(target_family = "unix")]
+    {
+        let metadata = fs::metadata(_path).context("Cannot stat /dev/kvm")?;
+        let mode = stat::Mode::from_bits_truncate(metadata.permissions().mode());
+        let is_char_device = SFlag::from_bits_truncate(mode.bits()).contains(SFlag::S_IFCHR);
 
-    let mode = stat::Mode::from_bits_truncate(metadata.permissions().mode());
-    let is_char_device = SFlag::from_bits_truncate(mode.bits()).contains(SFlag::S_IFCHR);
-
-    Ok(KvmInfo {
-        exists: true,
-        is_char_device,
-        readable: access(path, nix::unistd::AccessFlags::R_OK).is_ok(),
-        writable: access(path, nix::unistd::AccessFlags::W_OK).is_ok(),
-        mode: format!("{:o}", mode.bits() & 0o777),
-    })
+        Ok(KvmInfo {
+            exists: true,
+            is_char_device,
+            readable: access(_path, nix::unistd::AccessFlags::R_OK).is_ok(),
+            writable: access(_path, nix::unistd::AccessFlags::W_OK).is_ok(),
+            mode: format!("{:o}", mode.bits() & 0o777),
+        })
+    }
+    #[cfg(not(target_family = "unix"))]
+    {
+        Ok(KvmInfo {
+            exists: false,
+            is_char_device: false,
+            readable: false,
+            writable: false,
+            mode: "0".to_string(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

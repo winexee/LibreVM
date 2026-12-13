@@ -1,10 +1,17 @@
 use anyhow::{Context, Result};
 use dirs;
+#[cfg(unix)]
+use nix::fcntl::{flock, FlockArg};
+#[cfg(unix)]
 use nix::sys::stat::Mode;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
+#[allow(dead_code)]
 const LIBREVM_DIR_MODE: u32 = 0o700;
 
 #[derive(Debug, Clone)]
@@ -44,18 +51,28 @@ impl StoragePaths {
         Self::validate_no_symlinks(path)?;
 
         if path.exists() {
-            let metadata = fs::metadata(path).context("Failed to read directory metadata")?;
-            let mode = Mode::from_bits_truncate(metadata.permissions().mode());
-            if mode.bits() & 0o777 != LIBREVM_DIR_MODE {
-                fs::set_permissions(path, fs::Permissions::from_mode(LIBREVM_DIR_MODE))
-                    .context("Failed to set directory permissions")?;
+            #[cfg(unix)]
+            {
+                let metadata = fs::metadata(path).context("Failed to read directory metadata")?;
+                let mode = Mode::from_bits_truncate(metadata.permissions().mode());
+                if mode.bits() & 0o777 != LIBREVM_DIR_MODE {
+                    fs::set_permissions(path, fs::Permissions::from_mode(LIBREVM_DIR_MODE))
+                        .context("Failed to set directory permissions")?;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = fs::metadata(path).context("Failed to read directory metadata")?;
             }
             return Ok(());
         }
 
         fs::create_dir_all(path).context("Failed to create directory")?;
-        fs::set_permissions(path, fs::Permissions::from_mode(LIBREVM_DIR_MODE))
-            .context("Failed to set directory permissions")?;
+        #[cfg(unix)]
+        {
+            fs::set_permissions(path, fs::Permissions::from_mode(LIBREVM_DIR_MODE))
+                .context("Failed to set directory permissions")?;
+        }
 
         Ok(())
     }
@@ -130,6 +147,54 @@ impl Default for StoragePaths {
     }
 }
 
+/// VM-level lock to prevent concurrent operations on the same VM.
+/// Uses flock(2) on a lock file in the VM directory (Unix only).
+#[cfg(unix)]
+pub struct VmLock {
+    lock_file: fs::File,
+}
+
+#[cfg(unix)]
+impl VmLock {
+    /// Acquire an exclusive lock for the given VM ID.
+    /// Returns the lock guard which releases the lock when dropped.
+    pub fn acquire(storage: &StoragePaths, vm_id: &str) -> Result<Self> {
+        let vm_dir = storage.vm_dir(vm_id)?;
+        let lock_path = vm_dir.join(".lock");
+
+        // Create lock file if it doesn't exist
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&lock_path)
+            .context("Failed to open lock file")?;
+
+        // Acquire exclusive lock (non-blocking)
+        flock(lock_file.as_raw_fd(), FlockArg::LockExclusiveNonblock)
+            .context("Failed to acquire VM lock - another operation may be in progress")?;
+
+        Ok(Self { lock_file })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for VmLock {
+    fn drop(&mut self) {
+        let _ = flock(self.lock_file.as_raw_fd(), FlockArg::Unlock);
+    }
+}
+
+/// Stub implementation for non-Unix platforms
+#[cfg(not(unix))]
+pub struct VmLock;
+
+#[cfg(not(unix))]
+impl VmLock {
+    pub fn acquire(_storage: &StoragePaths, _vm_id: &str) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
 pub fn check_path_safety(path: &Path, base: &Path) -> Result<()> {
     let base_canonical = fs::canonicalize(base).context("Failed to canonicalize base")?;
     let path_canonical = fs::canonicalize(path).context("Failed to canonicalize path")?;
@@ -146,25 +211,42 @@ pub fn check_path_safety(path: &Path, base: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn set_secure_permissions(path: &Path, mode: u32) -> Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).context("Failed to set permissions")
+pub fn set_secure_permissions(_path: &Path, _mode: u32) -> Result<()> {
+    #[cfg(target_family = "unix")]
+    {
+        fs::set_permissions(_path, fs::Permissions::from_mode(_mode))
+            .context("Failed to set permissions")
+    }
+    #[cfg(not(target_family = "unix"))]
+    {
+        Ok(())
+    }
 }
 
 /// Atomically write a file with symlink protection.
-/// Creates a temporary file in the same directory, writes content, then renames.
+/// Creates a temporary file with unique name in the same directory, writes content, then renames.
 pub fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     // Validate parent directory has no symlinks
     if let Some(parent) = path.parent() {
         StoragePaths::validate_no_symlinks(parent)?;
     }
 
-    // Create temp file in same directory for atomic rename
-    let temp_path = path.with_extension("tmp");
+    // Create temp file with unique name in same directory for atomic rename
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp_path = path.with_extension(format!("tmp.{}", timestamp));
 
     // Write to temp file
     fs::write(&temp_path, content).context("Failed to write temporary file")?;
-    fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))
-        .context("Failed to set temp file permissions")?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))
+            .context("Failed to set temp file permissions")?;
+    }
 
     // Atomically rename temp to target (overwrites on Unix)
     fs::rename(&temp_path, path).context("Failed to rename temp file to target")?;
