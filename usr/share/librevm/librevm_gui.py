@@ -1,0 +1,795 @@
+#!/usr/bin/env python3
+import gettext
+import locale
+import os
+import sys
+import threading
+from pathlib import Path
+
+import gi
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+from gi.repository import Adw, Gtk, GLib, Gdk, Gio, GObject
+
+from librevm_state import (
+    LibreVMState,
+    VmConfig,
+    VmStatus,
+    NetworkMode,
+    FirmwareType,
+    OsType,
+    HostInfo,
+    IdentityProfile,
+)
+
+APP_ID = "org.librevm.LibreVM"
+TRANSLATION_DOMAIN = "librevm"
+
+
+class LibreVMWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app)
+        self.set_default_size(1200, 800)
+        self.set_title(_("LibreVM"))
+
+        self.state = LibreVMState()
+        self.state.add_callback(self._on_state_changed)
+
+        self._setup_ui()
+        self._setup_css()
+
+        self.state.refresh_host_info()
+        self.state.refresh_vms()
+
+    def _setup_ui(self) -> None:
+        self.split_view = Adw.NavigationSplitView()
+        self.set_content(self.split_view)
+
+        self._setup_sidebar()
+        self._setup_content()
+
+    def _setup_sidebar(self) -> None:
+        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        sidebar_box.add_css_class("sidebar")
+
+        header = Adw.HeaderBar()
+        header.set_title_widget(Adw.WindowTitle.new(_("Virtual Machines"), ""))
+        sidebar_box.append(header)
+
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_placeholder_text(_("Search VMs..."))
+        self.search_entry.connect("search-changed", self._on_search_changed)
+        sidebar_box.append(self.search_entry)
+
+        separator = Gtk.Separator()
+        sidebar_box.append(separator)
+
+        self.vm_list_box = Gtk.ListBox()
+        self.vm_list_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.vm_list_box.connect("row-selected", self._on_vm_selected)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_child(self.vm_list_box)
+        scrolled.set_vexpand(True)
+        sidebar_box.append(scrolled)
+
+        footer_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        footer_box.add_css_class("sidebar-footer")
+        footer_box.set_margin_top(6)
+        footer_box.set_margin_bottom(6)
+        footer_box.set_margin_start(12)
+        footer_box.set_margin_end(12)
+
+        new_vm_btn = Gtk.Button(label=_("New VM"))
+        new_vm_btn.add_css_class("suggested-action")
+        new_vm_btn.connect("clicked", self._on_new_vm)
+        footer_box.append(new_vm_btn)
+
+        sidebar_box.append(footer_box)
+
+        sidebar_page = Adw.NavigationPage.new(sidebar_box, _("Virtual Machines"))
+        self.split_view.set_sidebar(sidebar_page)
+        self.split_view.set_min_sidebar_width(280)
+        self.split_view.set_max_sidebar_width(350)
+
+    def _setup_content(self) -> None:
+        self.content_stack = Gtk.Stack()
+        self.content_stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.content_stack.set_transition_duration(200)
+
+        self._setup_overview_page()
+        self._setup_vm_detail_page()
+        self._setup_new_vm_wizard()
+
+        content_page = Adw.NavigationPage.new(self.content_stack, _("LibreVM"))
+        self.split_view.set_content(content_page)
+        self.content_stack.set_visible_child_name("overview")
+
+    def _setup_overview_page(self) -> None:
+        overview_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        overview_box.set_margin_top(24)
+        overview_box.set_margin_bottom(24)
+        overview_box.set_margin_start(24)
+        overview_box.set_margin_end(24)
+
+        header = Adw.HeaderBar()
+        header.set_title_widget(Adw.WindowTitle.new(_("System Overview"), _("Host & VMs Summary")))
+        overview_box.append(header)
+
+        self.host_status_card = self._create_host_status_card()
+        overview_box.append(self.host_status_card)
+
+        stats_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        stats_box.set_halign(Gtk.Align.CENTER)
+
+        self.total_vms_card = self._create_stat_card(_("Total VMs"), "0", "system-run-symbolic")
+        self.running_vms_card = self._create_stat_card(_("Running"), "0", "media-playback-start-symbolic")
+        self.stopped_vms_card = self._create_stat_card(_("Stopped"), "0", "media-playback-stop-symbolic")
+
+        stats_box.append(self.total_vms_card)
+        stats_box.append(self.running_vms_card)
+        stats_box.append(self.stopped_vms_card)
+        overview_box.append(stats_box)
+
+        resources_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        resources_box.set_halign(Gtk.Align.CENTER)
+
+        self.cpu_card = self._create_resource_card(_("CPU Cores"), "0", "cpu-symbolic")
+        self.memory_card = self._create_resource_card(_("Memory"), "0 GB / 0 GB", "memory-symbolic")
+        self.kvm_card = self._create_resource_card(_("KVM"), _("Unknown"), "drive-harddisk-symbolic")
+
+        resources_box.append(self.cpu_card)
+        resources_box.append(self.memory_card)
+        resources_box.append(self.kvm_card)
+        overview_box.append(resources_box)
+
+        self.content_stack.add_named(overview_box, "overview")
+
+    def _create_card(self, child: Gtk.Widget) -> Gtk.Box:
+        """Create a styled card container."""
+        card = Gtk.Box()
+        card.add_css_class("card")
+        card.append(child)
+        return card
+
+    def _create_host_status_card(self) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        box.set_margin_top(16)
+        box.set_margin_bottom(16)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+
+        self.kvm_status_icon = Gtk.Image.new_from_icon_name("dialog-question-symbolic")
+        self.kvm_status_icon.set_pixel_size(32)
+        box.append(self.kvm_status_icon)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.kvm_status_title = Gtk.Label(label=_("Checking KVM..."))
+        self.kvm_status_title.add_css_class("title-3")
+        self.kvm_status_title.set_halign(Gtk.Align.START)
+        text_box.append(self.kvm_status_title)
+
+        self.kvm_status_subtitle = Gtk.Label(label="")
+        self.kvm_status_subtitle.add_css_class("dim-label")
+        self.kvm_status_subtitle.set_halign(Gtk.Align.START)
+        text_box.append(self.kvm_status_subtitle)
+
+        box.append(text_box)
+        return self._create_card(box)
+
+    def _create_stat_card(self, title: str, value: str, icon_name: str) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(16)
+        box.set_margin_bottom(16)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+        box.set_halign(Gtk.Align.CENTER)
+        box.set_valign(Gtk.Align.CENTER)
+
+        icon = Gtk.Image.new_from_icon_name(icon_name)
+        icon.set_pixel_size(24)
+        box.append(icon)
+
+        value_label = Gtk.Label(label=value)
+        value_label.add_css_class("title-1")
+        value_label.set_halign(Gtk.Align.CENTER)
+        box.append(value_label)
+
+        title_label = Gtk.Label(label=title)
+        title_label.add_css_class("dim-label")
+        title_label.set_halign(Gtk.Align.CENTER)
+        box.append(title_label)
+
+        return self._create_card(box)
+
+    def _create_resource_card(self, title: str, value: str, icon_name: str) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(16)
+        box.set_margin_bottom(16)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+        box.set_halign(Gtk.Align.CENTER)
+        box.set_valign(Gtk.Align.CENTER)
+
+        icon = Gtk.Image.new_from_icon_name(icon_name)
+        icon.set_pixel_size(24)
+        box.append(icon)
+
+        value_label = Gtk.Label(label=value)
+        value_label.add_css_class("title-1")
+        value_label.set_halign(Gtk.Align.CENTER)
+        box.append(value_label)
+
+        title_label = Gtk.Label(label=title)
+        title_label.add_css_class("dim-label")
+        title_label.set_halign(Gtk.Align.CENTER)
+        box.append(title_label)
+
+        return self._create_card(box)
+
+    def _setup_vm_detail_page(self) -> None:
+        self.detail_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        self.detail_header = Adw.HeaderBar()
+        self.detail_back_btn = Gtk.Button.new_from_icon_name("go-previous-symbolic")
+        self.detail_back_btn.connect("clicked", lambda _: self._show_overview())
+        self.detail_header.pack_start(self.detail_back_btn)
+        self.detail_box.append(self.detail_header)
+
+        self.detail_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        self.detail_content.set_margin_top(24)
+        self.detail_content.set_margin_bottom(24)
+        self.detail_content.set_margin_start(24)
+        self.detail_content.set_margin_end(24)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_child(self.detail_content)
+        scrolled.set_vexpand(True)
+        self.detail_box.append(scrolled)
+
+        self.content_stack.add_named(self.detail_box, "detail")
+
+    def _setup_new_vm_wizard(self) -> None:
+        self.wizard = Adw.NavigationPage()
+        self.wizard.set_title(_("New Virtual Machine"))
+
+        wizard_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        wizard_box.set_margin_top(24)
+        wizard_box.set_margin_bottom(24)
+        wizard_box.set_margin_start(24)
+        wizard_box.set_margin_end(24)
+
+        self.wizard_name = self._create_entry_row(_("Name"), _("My VM"))
+        wizard_box.append(self.wizard_name)
+
+        self.wizard_os_type = Adw.ComboRow()
+        self.wizard_os_type.set_title(_("Operating System"))
+        os_model = Gtk.StringList.new([_("Linux"), _("Windows"), _("BSD"), _("Other")])
+        self.wizard_os_type.set_model(os_model)
+        wizard_box.append(self.wizard_os_type)
+
+        self.wizard_firmware = Adw.ComboRow()
+        self.wizard_firmware.set_title(_("Firmware"))
+        firmware_model = Gtk.StringList.new([_("UEFI"), _("BIOS")])
+        self.wizard_firmware.set_model(firmware_model)
+        wizard_box.append(self.wizard_firmware)
+
+        self.wizard_network = Adw.ComboRow()
+        self.wizard_network.set_title(_("Network Mode"))
+        network_model = Gtk.StringList.new([_("User NAT (Internet access)"), _("Isolated (No network)")])
+        self.wizard_network.set_model(network_model)
+        wizard_box.append(self.wizard_network)
+
+        self.wizard_iso = self._create_entry_row(_("ISO Image (Optional)"), _("Path to ISO file"))
+        iso_btn = Gtk.Button.new_from_icon_name("document-open-symbolic")
+        iso_btn.connect("clicked", self._on_iso_select)
+        self.wizard_iso.add_suffix(iso_btn)
+        wizard_box.append(self.wizard_iso)
+
+        self.wizard_vcpus = Adw.SpinRow()
+        self.wizard_vcpus.set_title(_("vCPUs"))
+        self.wizard_vcpus.set_range(1, 256)
+        self.wizard_vcpus.set_value(2)
+        wizard_box.append(self.wizard_vcpus)
+
+        self.wizard_memory = Adw.SpinRow()
+        self.wizard_memory.set_title(_("Memory (MB)"))
+        self.wizard_memory.set_range(256, 1048576)
+        adj = self.wizard_memory.get_adjustment()
+        adj.set_step_increment(128)
+        adj.set_page_increment(1024)
+        self.wizard_memory.set_value(2048)
+        wizard_box.append(self.wizard_memory)
+
+        self.wizard_disk = Adw.SpinRow()
+        self.wizard_disk.set_title(_("Disk Size (GB)"))
+        self.wizard_disk.set_range(1, 1048576)
+        adj = self.wizard_disk.get_adjustment()
+        adj.set_step_increment(1)
+        adj.set_page_increment(10)
+        self.wizard_disk.set_value(20)
+        wizard_box.append(self.wizard_disk)
+
+        self.wizard_username = self._create_entry_row(_("Username"), "user", "user")
+        wizard_box.append(self.wizard_username)
+
+        self.wizard_password = self._create_password_entry_row(_("Password (Optional)"), _("Leave empty for no password"))
+        wizard_box.append(self.wizard_password)
+
+        self.wizard_hostname = self._create_entry_row(_("Hostname"), "librevm", "librevm")
+        wizard_box.append(self.wizard_hostname)
+
+        create_btn = Gtk.Button(label=_("Create VM"))
+        create_btn.add_css_class("suggested-action")
+        create_btn.set_halign(Gtk.Align.END)
+        create_btn.connect("clicked", self._on_create_vm)
+        wizard_box.append(create_btn)
+
+        self.wizard.set_child(wizard_box)
+        self.content_stack.add_named(self.wizard, "wizard")
+
+    def _create_entry_row(self, title: str, placeholder: str = "", text: str = "") -> Adw.ActionRow:
+        """Create an entry row with placeholder support (workaround for Adw 1.9)."""
+        row = Adw.ActionRow()
+        row.set_title(title)
+        row.set_activatable_widget(None)
+
+        entry = Gtk.Entry()
+        entry.set_hexpand(True)
+        entry.set_text(text)
+        if placeholder:
+            entry.props.placeholder_text = placeholder
+
+        row.add_suffix(entry)
+        row.set_child(entry)
+        return row
+
+    def _create_password_entry_row(self, title: str, placeholder: str = "") -> Adw.ActionRow:
+        """Create a password entry row with placeholder support."""
+        row = Adw.ActionRow()
+        row.set_title(title)
+        row.set_activatable_widget(None)
+
+        entry = Gtk.PasswordEntry()
+        entry.set_hexpand(True)
+        if placeholder:
+            entry.props.placeholder_text = placeholder
+
+        row.add_suffix(entry)
+        row.set_child(entry)
+        return row
+
+    def _setup_css(self) -> None:
+        css = b"""
+        .sidebar { background-color: @theme_bg_color; }
+        .sidebar-footer { background-color: @theme_bg_color; border-top: 1px solid @borders; }
+        .vm-row { padding: 12px; }
+        .vm-row:selected { background-color: @theme_selected_bg_color; }
+        .status-running { color: @success_color; font-weight: bold; }
+        .status-stopped { color: @error_color; font-weight: bold; }
+        .status-paused { color: @warning_color; font-weight: bold; }
+        .status-error { color: @error_color; font-weight: bold; }
+        """
+        provider = Gtk.CssProvider()
+        provider.load_from_data(css)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+    def _on_state_changed(self) -> None:
+        GLib.idle_add(self._update_ui)
+
+    def _update_ui(self) -> None:
+        self._update_overview()
+        self._update_vm_list()
+
+    def _update_overview(self) -> None:
+        if not self.state.host_info:
+            return
+
+        hi = self.state.host_info
+
+        kvm_text = _("Available") if hi.kvm_available else _("Not Available")
+        kvm_accessible = _("Accessible") if hi.kvm_accessible else _("Not Accessible")
+
+        if hi.kvm_available and hi.kvm_accessible:
+            self.kvm_status_icon.set_from_icon_name("emblem-ok-symbolic")
+            self.kvm_status_icon.add_css_class("success")
+            self.kvm_status_title.set_text(_("KVM Hardware Acceleration"))
+            self.kvm_status_subtitle.set_text(_("Ready for virtualization"))
+        elif hi.kvm_available:
+            self.kvm_status_icon.set_from_icon_name("dialog-warning-symbolic")
+            self.kvm_status_icon.add_css_class("warning")
+            self.kvm_status_title.set_text(_("KVM Available But Not Accessible"))
+            self.kvm_status_subtitle.set_text(_("Add user to 'kvm' group: sudo usermod -aG kvm $USER"))
+        else:
+            self.kvm_status_icon.set_from_icon_name("dialog-error-symbolic")
+            self.kvm_status_icon.add_css_class("error")
+            self.kvm_status_title.set_text(_("KVM Not Available"))
+            self.kvm_status_subtitle.set_text(_("Enable virtualization in BIOS/UEFI and ensure KVM module is loaded"))
+
+        vms = self.state.get_all_vms()
+        total = len(vms)
+        running = sum(1 for vm in vms if vm.status == VmStatus.RUNNING)
+        stopped = sum(1 for vm in vms if vm.status == VmStatus.STOPPED)
+
+        self._update_stat_card(self.total_vms_card, str(total))
+        self._update_stat_card(self.running_vms_card, str(running))
+        self._update_stat_card(self.stopped_vms_card, str(stopped))
+
+        self._update_stat_card(self.cpu_card, str(hi.cpu_cores))
+        self._update_stat_card(self.memory_card, f"{hi.available_memory_mb // 1024} GB / {hi.total_memory_mb // 1024} GB")
+        self._update_stat_card(self.kvm_card, _("Yes" if hi.kvm_available else "No"))
+
+    def _update_stat_card(self, card: Gtk.Box, value: str) -> None:
+        box = card.get_child()
+        if box:
+            value_label = box.get_first_child().get_next_sibling()
+            if value_label:
+                value_label.set_text(value)
+
+    def _update_vm_list(self) -> None:
+        selected_row = self.vm_list_box.get_selected_row()
+        selected_id = selected_row.get_child().vm_id if selected_row and hasattr(selected_row.get_child(), 'vm_id') else None
+
+        children = list(self.vm_list_box)
+        for child in children:
+            self.vm_list_box.remove(child)
+
+        vms = self.state.get_all_vms()
+        vms.sort(key=lambda vm: vm.name.lower())
+
+        for vm in vms:
+            row = self._create_vm_row(vm)
+            self.vm_list_box.append(row)
+            if vm.id == selected_id:
+                self.vm_list_box.select_row(row)
+
+        if not vms:
+            empty_label = Gtk.Label(label=_("No virtual machines yet. Click 'New VM' to create one."))
+            empty_label.add_css_class("dim-label")
+            empty_label.set_halign(Gtk.Align.CENTER)
+            empty_label.set_valign(Gtk.Align.CENTER)
+            empty_label.set_margin_top(48)
+            empty_label.set_margin_bottom(48)
+            self.vm_list_box.append(empty_label)
+
+    def _create_vm_row(self, vm: VmConfig) -> Gtk.ListBoxRow:
+        row = Gtk.ListBoxRow()
+        row.add_css_class("vm-row")
+        row.vm_id = vm.id
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        box.set_margin_top(8)
+        box.set_margin_bottom(8)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+
+        icon_name = self._get_vm_icon(vm)
+        icon = Gtk.Image.new_from_icon_name(icon_name)
+        icon.set_pixel_size(32)
+        box.append(icon)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        name_label = Gtk.Label(label=vm.name)
+        name_label.add_css_class("title-4")
+        name_label.set_halign(Gtk.Align.START)
+        text_box.append(name_label)
+
+        details = f"{vm.vcpus} vCPU · {vm.memory_mb // 1024} GB RAM · {vm.disk_size_gb} GB"
+        details_label = Gtk.Label(label=details)
+        details_label.add_css_class("dim-label")
+        details_label.set_halign(Gtk.Align.START)
+        text_box.append(details_label)
+
+        box.append(text_box)
+
+        status_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        status_box.set_halign(Gtk.Align.END)
+
+        status_label = Gtk.Label(label=_(vm.status.value.capitalize()))
+        status_label.add_css_class(f"status-{vm.status.value}")
+        status_box.append(status_label)
+
+        box.append(status_box)
+        row.set_child(box)
+        return row
+
+    def _get_vm_icon(self, vm: VmConfig) -> str:
+        if vm.os_type == OsType.WINDOWS:
+            return "computer-symbolic"
+        elif vm.os_type == OsType.BSD:
+            return "drive-harddisk-symbolic"
+        return "computer-symbolic"
+
+    def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        query = entry.get_text().lower()
+        children = list(self.vm_list_box)
+        for child in children:
+            if hasattr(child, 'vm_id'):
+                vm = self.state.get_vm(child.vm_id)
+                if vm and query in vm.name.lower():
+                    child.set_visible(True)
+                else:
+                    child.set_visible(False)
+
+    def _on_vm_selected(self, list_box: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
+        if row and hasattr(row, 'vm_id'):
+            self._show_vm_detail(row.vm_id)
+
+    def _show_vm_detail(self, vm_id: str) -> None:
+        vm = self.state.get_vm(vm_id)
+        if not vm:
+            return
+
+        self.detail_header.set_title_widget(Adw.WindowTitle.new(vm.name, vm.id[:8]))
+
+        children = list(self.detail_content)
+        for child in children:
+            self.detail_content.remove(child)
+
+        self._build_vm_detail(vm)
+        self.content_stack.set_visible_child_name("detail")
+
+    def _build_vm_detail(self, vm: VmConfig) -> None:
+        status_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        status_box.set_margin_top(16)
+        status_box.set_margin_bottom(16)
+        status_box.set_margin_start(16)
+        status_box.set_margin_end(16)
+
+        status_icon = Gtk.Image.new_from_icon_name(self._get_status_icon(vm.status))
+        status_icon.set_pixel_size(32)
+        status_box.append(status_icon)
+
+        status_text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        status_title = Gtk.Label(label=_("Status"))
+        status_title.add_css_class("title-3")
+        status_title.set_halign(Gtk.Align.START)
+        status_text_box.append(status_title)
+
+        status_value = Gtk.Label(label=_(vm.status.value.capitalize()))
+        status_value.add_css_class(f"status-{vm.status.value}")
+        status_value.set_halign(Gtk.Align.START)
+        status_text_box.append(status_value)
+
+        status_box.append(status_text_box)
+        self.detail_content.append(self._create_card(status_box))
+
+        actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        actions_box.set_halign(Gtk.Align.CENTER)
+
+        if vm.status == VmStatus.RUNNING:
+            stop_btn = Gtk.Button(label=_("Stop"))
+            stop_btn.connect("clicked", lambda _: self.state.stop_vm(vm.id))
+            actions_box.append(stop_btn)
+
+            force_stop_btn = Gtk.Button(label=_("Force Stop"))
+            force_stop_btn.add_css_class("destructive-action")
+            force_stop_btn.connect("clicked", lambda _: self.state.stop_vm(vm.id, force=True))
+            actions_box.append(force_stop_btn)
+        else:
+            start_btn = Gtk.Button(label=_("Start"))
+            start_btn.add_css_class("suggested-action")
+            start_btn.connect("clicked", lambda _: self.state.start_vm(vm.id))
+            actions_box.append(start_btn)
+
+        snapshot_btn = Gtk.Button(label=_("Snapshots"))
+        snapshot_btn.connect("clicked", lambda _: self._show_snapshots(vm))
+        actions_box.append(snapshot_btn)
+
+        delete_btn = Gtk.Button(label=_("Delete"))
+        delete_btn.add_css_class("destructive-action")
+        delete_btn.connect("clicked", lambda _: self._confirm_delete(vm))
+        actions_box.append(delete_btn)
+
+        self.detail_content.append(actions_box)
+
+        specs_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        specs_box.set_margin_top(16)
+        specs_box.set_margin_bottom(16)
+        specs_box.set_margin_start(16)
+        specs_box.set_margin_end(16)
+
+        specs_title = Gtk.Label(label=_("Specifications"))
+        specs_title.add_css_class("title-3")
+        specs_title.set_halign(Gtk.Align.START)
+        specs_box.append(specs_title)
+
+        grid = Gtk.Grid()
+        grid.set_row_spacing(8)
+        grid.set_column_spacing(16)
+        grid.set_column_homogeneous(False)
+
+        specs = [
+            (_("OS Type"), vm.os_type.value.capitalize()),
+            (_("Firmware"), vm.firmware.value.upper()),
+            (_("vCPUs"), str(vm.vcpus)),
+            (_("Memory"), f"{vm.memory_mb} MB"),
+            (_("Disk Size"), f"{vm.disk_size_gb} GB"),
+            (_("Network"), _(vm.network_mode.value.replace('-', ' ').title())),
+            (_("ISO"), vm.iso_path or _("None")),
+            (_("Username"), vm.identity.username),
+            (_("Hostname"), vm.identity.hostname),
+        ]
+
+        for i, (label, value) in enumerate(specs):
+            label_widget = Gtk.Label(label=label)
+            label_widget.add_css_class("dim-label")
+            label_widget.set_halign(Gtk.Align.START)
+            grid.attach(label_widget, 0, i, 1, 1)
+
+            value_widget = Gtk.Label(label=value)
+            value_widget.set_halign(Gtk.Align.END)
+            grid.attach(value_widget, 1, i, 1, 1)
+
+        specs_box.append(grid)
+        self.detail_content.append(self._create_card(specs_box))
+
+    def _get_status_icon(self, status: VmStatus) -> str:
+        icons = {
+            VmStatus.RUNNING: "media-playback-start-symbolic",
+            VmStatus.STOPPED: "media-playback-stop-symbolic",
+            VmStatus.PAUSED: "media-playback-pause-symbolic",
+            VmStatus.ERROR: "dialog-error-symbolic",
+        }
+        return icons.get(status, "dialog-question-symbolic")
+
+    def _show_overview(self) -> None:
+        self.content_stack.set_visible_child_name("overview")
+        self.vm_list_box.unselect_all()
+
+    def _on_new_vm(self, _button: Gtk.Button) -> None:
+        self._reset_wizard()
+        self.content_stack.set_visible_child_name("wizard")
+
+    def _reset_wizard(self) -> None:
+        self.wizard_name.set_text("")
+        self.wizard_os_type.set_selected(0)
+        self.wizard_firmware.set_selected(0)
+        self.wizard_network.set_selected(0)
+        self.wizard_iso.set_text("")
+        self.wizard_vcpus.set_value(2)
+        self.wizard_memory.set_value(2048)
+        self.wizard_disk.set_value(20)
+        self.wizard_username.set_text("user")
+        self.wizard_password.set_text("")
+        self.wizard_hostname.set_text("librevm")
+
+    def _on_iso_select(self, _button: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog.new()
+        dialog.set_title(_("Select ISO Image"))
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        iso_filter = Gtk.FileFilter.new()
+        iso_filter.set_name(_("ISO Images"))
+        iso_filter.add_pattern("*.iso")
+        iso_filter.add_pattern("*.ISO")
+        filters.append(iso_filter)
+        dialog.set_filters(filters)
+        dialog.open(self, None, self._on_iso_selected)
+
+    def _on_iso_selected(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+        try:
+            file = dialog.open_finish(result)
+            if file:
+                self.wizard_iso.set_text(file.get_path())
+        except GLib.Error:
+            pass
+
+    def _on_create_vm(self, _button: Gtk.Button) -> None:
+        def get_entry_text(action_row: Adw.ActionRow) -> str:
+            """Get text from the entry widget inside an ActionRow."""
+            child = action_row.get_child()
+            if isinstance(child, Gtk.Entry):
+                return child.get_text()
+            return ""
+
+        def get_password_text(action_row: Adw.ActionRow) -> str:
+            """Get text from the password entry widget inside an ActionRow."""
+            child = action_row.get_child()
+            if isinstance(child, Gtk.PasswordEntry):
+                return child.get_text()
+            return ""
+
+        name = get_entry_text(self.wizard_name).strip()
+        if not name:
+            self._show_error(_("Please enter a name for the VM"))
+            return
+
+        os_types = [OsType.LINUX, OsType.WINDOWS, OsType.BSD, OsType.OTHER]
+        firmware_types = [FirmwareType.UEFI, FirmwareType.BIOS]
+        network_modes = [NetworkMode.USER_NAT, NetworkMode.ISOLATED]
+
+        vm_id = self.state.create_vm(
+            name=name,
+            os_type=os_types[self.wizard_os_type.get_selected()],
+            vcpus=int(self.wizard_vcpus.get_value()),
+            memory_mb=int(self.wizard_memory.get_value()),
+            disk_size_gb=int(self.wizard_disk.get_value()),
+            network_mode=network_modes[self.wizard_network.get_selected()],
+            firmware=firmware_types[self.wizard_firmware.get_selected()],
+            iso_path=get_entry_text(self.wizard_iso) or None,
+            username=get_entry_text(self.wizard_username).strip() or "user",
+            password=get_password_text(self.wizard_password),
+            hostname=get_entry_text(self.wizard_hostname).strip() or "librevm",
+        )
+
+        if vm_id:
+            self._show_overview()
+        else:
+            self._show_error(_("Failed to create VM"))
+
+    def _show_snapshots(self, vm: VmConfig) -> None:
+        dialog = Adw.MessageDialog.new(self, _("Snapshots"), _("Manage snapshots for {}").format(vm.name))
+        dialog.add_response("close", _("Close"))
+        dialog.set_default_response("close")
+        dialog.set_close_response("close")
+
+        snapshots = self.state.list_snapshots(vm.id)
+        if snapshots:
+            body = "\n".join([f"• {s['name']} ({s['created_at']})" for s in snapshots])
+            dialog.set_body(body)
+        else:
+            dialog.set_body(_("No snapshots yet."))
+
+        dialog.present(self)
+
+    def _confirm_delete(self, vm: VmConfig) -> None:
+        dialog = Adw.MessageDialog.new(
+            self,
+            _("Delete Virtual Machine"),
+            _("Are you sure you want to delete '{}'? This action cannot be undone.").format(vm.name)
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("delete", _("Delete"))
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.connect("response", self._on_delete_response, vm.id)
+        dialog.present(self)
+
+    def _on_delete_response(self, dialog: Adw.MessageDialog, response: str, vm_id: str) -> None:
+        if response == "delete":
+            self.state.delete_vm(vm_id)
+            self._show_overview()
+
+    def _show_error(self, message: str) -> None:
+        dialog = Adw.MessageDialog.new(self, _("Error"), message)
+        dialog.add_response("ok", _("OK"))
+        dialog.set_default_response("ok")
+        dialog.set_close_response("ok")
+        dialog.present(self)
+
+
+class LibreVMApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.connect("activate", self.on_activate)
+
+    def on_activate(self, app: Adw.Application) -> None:
+        window = LibreVMWindow(app)
+        window.present()
+
+
+def setup_gettext() -> None:
+    locale_dir = Path(__file__).parent / "locale"
+    if locale_dir.exists():
+        gettext.bindtextdomain(TRANSLATION_DOMAIN, str(locale_dir))
+        gettext.textdomain(TRANSLATION_DOMAIN)
+    else:
+        gettext.bindtextdomain(TRANSLATION_DOMAIN, "/usr/share/locale")
+        gettext.textdomain(TRANSLATION_DOMAIN)
+
+
+def _(text: str) -> str:
+    return gettext.gettext(text)
+
+
+def main() -> int:
+    setup_gettext()
+    app = LibreVMApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
