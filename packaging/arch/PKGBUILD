@@ -1,0 +1,46 @@
+# Maintainer: LibreVM Developers <dev@librevm.org>
+pkgname=librevm
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Virtual Machine Manager with GTK4/Libadwaita UI and Rust core"
+arch=('x86_64')
+url="https://github.com/winexee/librevm"
+license=('MIT')
+depends=(
+    'python' 'python-gobject' 'gtk4' 'libadwaita'
+    'qemu-system-x86' 'qemu-utils' 'ovmf' 'xorriso'
+    'dbus' 'xdg-utils'
+)
+optdepends=(
+    'virt-viewer: SPICE console viewer'
+    'spice-gtk: SPICE console viewer (spicy)'
+    'tigervnc: VNC console viewer'
+)
+makedepends=('cargo' 'rust')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/winexee/librevm/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')  # Update with actual checksum
+
+build() {
+    cd "$pkgname-$pkgver"
+    cargo build --release --workspace
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+
+    # Install Rust binary
+    install -Dm755 "target/release/librevm-core" "$pkgdir/usr/bin/librevm-core"
+
+    # Install Python GUI modules
+    install -Dm755 "usr/share/librevm/librevm_gui.py" "$pkgdir/usr/share/librevm/librevm_gui.py"
+    install -Dm644 "usr/share/librevm/librevm_state.py" "$pkgdir/usr/share/librevm/librevm_state.py"
+
+    # Install launcher script
+    install -Dm755 "usr/bin/librevm" "$pkgdir/usr/bin/librevm"
+
+    # Install desktop entry
+    install -Dm644 "usr/share/applications/librevm.desktop" "$pkgdir/usr/share/applications/librevm.desktop"
+
+    # Install license
+    install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

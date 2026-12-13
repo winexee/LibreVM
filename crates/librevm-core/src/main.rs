@@ -12,6 +12,7 @@ use librevm_core::{
     sys::{get_kvm_info, HostInfo, QemuVersion},
 };
 use serde_json::json;
+use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 use std::path::PathBuf;
@@ -288,16 +289,29 @@ async fn main() -> Result<()> {
 
             vm.save(&storage)?;
 
-            create_disk(&qemu_img_binary, &vm.disk_path(&storage), vm.disk_size_gb)?;
+            let vm_dir = storage.vm_dir(&vm.id)?;
 
-            let xorriso_path = which::which("xorriso").ok();
-            let genisoimage_path = which::which("genisoimage").ok();
-            let _ = generate_seed_iso(
-                &vm,
-                &storage,
-                xorriso_path.as_deref(),
-                genisoimage_path.as_deref(),
-            )?;
+            // Rollback cleanup on failure
+            let result = (|| -> Result<()> {
+                create_disk(&qemu_img_binary, &vm.disk_path(&storage), vm.disk_size_gb)?;
+
+                let xorriso_path = which::which("xorriso").ok();
+                let genisoimage_path = which::which("genisoimage").ok();
+                generate_seed_iso(
+                    &vm,
+                    &storage,
+                    xorriso_path.as_deref(),
+                    genisoimage_path.as_deref(),
+                )?;
+
+                Ok(())
+            })();
+
+            if let Err(e) = result {
+                // Rollback: delete the VM directory if creation failed
+                let _ = fs::remove_dir_all(&vm_dir);
+                return Err(e);
+            }
 
             println!("{}", serde_json::to_string(&json!({ "id": vm.id }))?);
         }
@@ -333,6 +347,13 @@ async fn main() -> Result<()> {
             let qmp_socket = vm.qmp_socket_path(&storage);
             let pid_path = vm.pid_path(&storage);
             let process = QemuProcess::new(qmp_socket, pid_path.clone());
+
+            // Check if process is still alive before attempting delete
+            let status = process.query_status().await?;
+            if status == VmState::Running || status == VmState::Paused {
+                anyhow::bail!("VM is still running or paused; stop it first before deleting");
+            }
+
             let _ = process.force_kill().await;
             VmConfig::delete(&storage, &id)?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);

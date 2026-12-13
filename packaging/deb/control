@@ -1,0 +1,48 @@
+Source: librevm
+Section: utils
+Priority: optional
+Maintainer: LibreVM Developers <dev@librevm.org>
+Build-Depends: debhelper-compat (= 13),
+ cargo (>= 1.82),
+ rustc (>= 1.82),
+ python3-all (>= 3.10),
+ python3-gi (>= 3.42),
+ gir1.2-gtk-4.0 (>= 4.12),
+ gir1.2-adw-1 (>= 1.4),
+ xorriso,
+ qemu-system-x86,
+ qemu-utils,
+ ovmf
+Standards-Version: 4.6.2
+Homepage: https://github.com/winexee/librevm
+Vcs-Git: https://github.com/winexee/librevm.git
+Vcs-Browser: https://github.com/winexee/librevm
+
+Package: librevm
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends},
+ python3 (>= 3.10),
+ python3-gi (>= 3.42),
+ gir1.2-gtk-4.0 (>= 4.12),
+ gir1.2-adw-1 (>= 1.4),
+ qemu-system-x86 (>= 1:8.0),
+ qemu-utils (>= 1:8.0),
+ ovmf,
+ xorriso,
+ dbus,
+ xdg-utils
+Recommends: virt-viewer | spice-client-gtk | remote-viewer | tigervnc-viewer
+Description: Virtual Machine Manager with GTK4/Libadwaita UI
+ LibreVM is a modern virtual machine manager built with a layered architecture:
+ - Rust core for virtualization engine (KVM/QEMU management)
+ - Python GTK4/Libadwaita for desktop user interface
+ - POSIX shell for system integration
+ .
+ Features:
+ * Hardware-accelerated virtualization with KVM/QEMU
+ * UEFI firmware support (OVMF)
+ * SPICE/VNC console access
+ * Snapshot management
+ * Offline cloud-init seed ISO generation
+ * Secure storage with path traversal protection
+ * Dark/light theme support with Turkish/English localization

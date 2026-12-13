@@ -75,23 +75,37 @@ impl HostInfo {
             "/usr/share/edk2/ovmf",
             "/usr/lib/edk2",
             "/usr/lib/edk2/ovmf",
+            "/usr/share/qemu",
+            "/usr/share/qemu/firmware",
         ];
 
-        for dir in search_dirs {
-            let path = Path::new(dir);
-            if path.exists() {
-                if let Ok(entries) = fs::read_dir(path) {
-                    for entry in entries.flatten() {
-                        let file_name = entry.file_name().to_string_lossy().to_lowercase();
-                        let full_path = entry.path();
-                        if file_name.contains("code") && file_name.ends_with(".fd") {
+        fn search_dir_recursive(
+            dir: &Path,
+            code_paths: &mut Vec<PathBuf>,
+            vars_paths: &mut Vec<PathBuf>,
+        ) {
+            if !dir.exists() || !dir.is_dir() {
+                return;
+            }
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let file_name = entry.file_name().to_string_lossy().to_lowercase();
+                    let full_path = entry.path();
+                    if full_path.is_dir() {
+                        search_dir_recursive(&full_path, code_paths, vars_paths);
+                    } else if file_name.ends_with(".fd") {
+                        if file_name.contains("code") {
                             code_paths.push(full_path);
-                        } else if file_name.contains("vars") && file_name.ends_with(".fd") {
+                        } else if file_name.contains("vars") {
                             vars_paths.push(full_path);
                         }
                     }
                 }
             }
+        }
+
+        for dir in search_dirs {
+            search_dir_recursive(Path::new(dir), &mut code_paths, &mut vars_paths);
         }
 
         (code_paths, vars_paths)
@@ -157,7 +171,7 @@ impl QemuVersion {
 
     pub fn supports_feature(&self, feature: &str) -> bool {
         match feature {
-            "virtiofs" => self.major >= 5 || (self.major == 5 && self.minor >= 2),
+            "virtiofs" => self.major > 5 || (self.major == 5 && self.minor >= 2),
             "iommu" => self.major >= 4,
             "sandbox" => self.major >= 6,
             _ => true,

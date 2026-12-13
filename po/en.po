@@ -1,0 +1,410 @@
+# English translations for LibreVM
+# Copyright (C) 2026 LibreVM Developers
+# This file is distributed under the same license as the LibreVM package.
+# LibreVM Developers <dev@librevm.org>, 2026.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: LibreVM 0.2.0\n"
+"Report-Msgid-Bugs-To: https://github.com/winexee/librevm/issues\n"
+"POT-Creation-Date: 2026-12-13 17:00+0000\n"
+"PO-Revision-Date: 2026-12-13 17:00+0000\n"
+"Last-Translator: LibreVM Developers <dev@librevm.org>\n"
+"Language-Team: English\n"
+"Language: en\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#: usr/share/librevm/librevm_gui.py:52
+msgid "LibreVM"
+msgstr "LibreVM"
+
+#: usr/share/librevm/librevm_gui.py:68
+msgid "Virtual Machines"
+msgstr "Virtual Machines"
+
+#: usr/share/librevm/librevm_gui.py:71
+msgid "Search VMs..."
+msgstr "Search VMs..."
+
+#: usr/share/librevm/librevm_gui.py:84
+msgid "New VM"
+msgstr "New VM"
+
+#: usr/share/librevm/librevm_gui.py:103
+msgid "System Overview"
+msgstr "System Overview"
+
+#: usr/share/librevm/librevm_gui.py:104
+msgid "Host & VMs Summary"
+msgstr "Host & VMs Summary"
+
+#: usr/share/librevm/librevm_gui.py:111
+msgid "Total VMs"
+msgstr "Total VMs"
+
+#: usr/share/librevm/librevm_gui.py:112
+msgid "Running"
+msgstr "Running"
+
+#: usr/share/librevm/librevm_gui.py:113
+msgid "Stopped"
+msgstr "Stopped"
+
+#: usr/share/librevm/librevm_gui.py:118
+msgid "CPU Cores"
+msgstr "CPU Cores"
+
+#: usr/share/librevm/librevm_gui.py:119
+msgid "Memory"
+msgstr "Memory"
+
+#: usr/share/librevm/librevm_gui.py:120
+msgid "KVM"
+msgstr "KVM"
+
+#: usr/share/librevm/librevm_gui.py:157
+msgid "Checking KVM..."
+msgstr "Checking KVM..."
+
+#: usr/share/librevm/librevm_gui.py:175
+msgid "KVM Hardware Acceleration"
+msgstr "KVM Hardware Acceleration"
+
+#: usr/share/librevm/librevm_gui.py:176
+msgid "Ready for virtualization"
+msgstr "Ready for virtualization"
+
+#: usr/share/librevm/librevm_gui.py:179
+msgid "KVM Available But Not Accessible"
+msgstr "KVM Available But Not Accessible"
+
+#: usr/share/librevm/librevm_gui.py:180
+msgid "Add user to 'kvm' group: sudo usermod -aG kvm $USER"
+msgstr "Add user to 'kvm' group: sudo usermod -aG kvm $USER"
+
+#: usr/share/librevm/librevm_gui.py:183
+msgid "KVM Not Available"
+msgstr "KVM Not Available"
+
+#: usr/share/librevm/librevm_gui.py:184
+msgid "Enable virtualization in BIOS/UEFI and ensure KVM module is loaded"
+msgstr "Enable virtualization in BIOS/UEFI and ensure KVM module is loaded"
+
+#: usr/share/librevm/librevm_gui.py:258
+msgid "New Virtual Machine"
+msgstr "New Virtual Machine"
+
+#: usr/share/librevm/librevm_gui.py:265
+msgid "Name"
+msgstr "Name"
+
+#: usr/share/librevm/librevm_gui.py:269
+msgid "Operating System"
+msgstr "Operating System"
+
+#: usr/share/librevm/librevm_gui.py:270
+msgid "Linux"
+msgstr "Linux"
+
+#: usr/share/librevm/librevm_gui.py:270
+msgid "Windows"
+msgstr "Windows"
+
+#: usr/share/librevm/librevm_gui.py:270
+msgid "BSD"
+msgstr "BSD"
+
+#: usr/share/librevm/librevm_gui.py:270
+msgid "Other"
+msgstr "Other"
+
+#: usr/share/librevm/librevm_gui.py:273
+msgid "Firmware"
+msgstr "Firmware"
+
+#: usr/share/librevm/librevm_gui.py:274
+msgid "UEFI"
+msgstr "UEFI"
+
+#: usr/share/librevm/librevm_gui.py:274
+msgid "BIOS"
+msgstr "BIOS"
+
+#: usr/share/librevm/librevm_gui.py:277
+msgid "Network Mode"
+msgstr "Network Mode"
+
+#: usr/share/librevm/librevm_gui.py:278
+msgid "User NAT (Internet access)"
+msgstr "User NAT (Internet access)"
+
+#: usr/share/librevm/librevm_gui.py:278
+msgid "Isolated (No network)"
+msgstr "Isolated (No network)"
+
+#: usr/share/librevm/librevm_gui.py:281
+msgid "ISO Image (Optional)"
+msgstr "ISO Image (Optional)"
+
+#: usr/share/librevm/librevm_gui.py:286
+msgid "vCPUs"
+msgstr "vCPUs"
+
+#: usr/share/librevm/librevm_gui.py:290
+msgid "Memory (MB)"
+msgstr "Memory (MB)"
+
+#: usr/share/librevm/librevm_gui.py:294
+msgid "Disk Size (GB)"
+msgstr "Disk Size (GB)"
+
+#: usr/share/librevm/librevm_gui.py:298
+msgid "Username"
+msgstr "Username"
+
+#: usr/share/librevm/librevm_gui.py:301
+msgid "Password (Optional)"
+msgstr "Password (Optional)"
+
+#: usr/share/librevm/librevm_gui.py:302
+msgid "Leave empty for no password"
+msgstr "Leave empty for no password"
+
+#: usr/share/librevm/librevm_gui.py:305
+msgid "Hostname"
+msgstr "Hostname"
+
+#: usr/share/librevm/librevm_gui.py:308
+msgid "Create VM"
+msgstr "Create VM"
+
+#: usr/share/librevm/librevm_gui.py:309
+msgid "Creating..."
+msgstr "Creating..."
+
+#: usr/share/librevm/librevm_gui.py:337
+msgid "Please enter a name for the VM"
+msgstr "Please enter a name for the VM"
+
+#: usr/share/librevm/librevm_gui.py:363
+msgid "Start"
+msgstr "Start"
+
+#: usr/share/librevm/librevm_gui.py:363
+msgid "Starting..."
+msgstr "Starting..."
+
+#: usr/share/librevm/librevm_gui.py:373
+msgid "Stop"
+msgstr "Stop"
+
+#: usr/share/librevm/librevm_gui.py:373
+msgid "Stopping..."
+msgstr "Stopping..."
+
+#: usr/share/librevm/librevm_gui.py:374
+msgid "Force Stop"
+msgstr "Force Stop"
+
+#: usr/share/librevm/librevm_gui.py:374
+msgid "Force Stopping..."
+msgstr "Force Stopping..."
+
+#: usr/share/librevm/librevm_gui.py:380
+msgid "Snapshots"
+msgstr "Snapshots"
+
+#: usr/share/librevm/librevm_gui.py:381
+msgid "Delete"
+msgstr "Delete"
+
+#: usr/share/librevm/librevm_gui.py:420
+msgid "Open Console"
+msgstr "Open Console"
+
+#: usr/share/librevm/librevm_gui.py:421
+msgid "Opening..."
+msgstr "Opening..."
+
+#: usr/share/librevm/librevm_gui.py:429
+msgid "VM must be running to open console"
+msgstr "VM must be running to open console"
+
+#: usr/share/librevm/librevm_gui.py:433
+msgid "Failed to open console. Ensure a SPICE/VNC viewer is installed (remote-viewer, spicy, virt-viewer, or vncviewer)."
+msgstr "Failed to open console. Ensure a SPICE/VNC viewer is installed (remote-viewer, spicy, virt-viewer, or vncviewer)."
+
+#: usr/share/librevm/librevm_gui.py:456
+msgid "Status"
+msgstr "Status"
+
+#: usr/share/librevm/librevm_gui.py:470
+msgid "Specifications"
+msgstr "Specifications"
+
+#: usr/share/librevm/librevm_gui.py:477
+msgid "OS Type"
+msgstr "OS Type"
+
+#: usr/share/librevm/librevm_gui.py:478
+msgid "Firmware"
+msgstr "Firmware"
+
+#: usr/share/librevm/librevm_gui.py:479
+msgid "vCPUs"
+msgstr "vCPUs"
+
+#: usr/share/librevm/librevm_gui.py:480
+msgid "Memory"
+msgstr "Memory"
+
+#: usr/share/librevm/librevm_gui.py:481
+msgid "Disk Size"
+msgstr "Disk Size"
+
+#: usr/share/librevm/librevm_gui.py:482
+msgid "Network"
+msgstr "Network"
+
+#: usr/share/librevm/librevm_gui.py:483
+msgid "ISO"
+msgstr "ISO"
+
+#: usr/share/librevm/librevm_gui.py:484
+msgid "Username"
+msgstr "Username"
+
+#: usr/share/librevm/librevm_gui.py:485
+msgid "Hostname"
+msgstr "Hostname"
+
+#: usr/share/librevm/librevm_gui.py:486
+msgid "None"
+msgstr "None"
+
+#: usr/share/librevm/librevm_gui.py:505
+msgid "Manage snapshots for {}"
+msgstr "Manage snapshots for {}"
+
+#: usr/share/librevm/librevm_gui.py:508
+msgid "Close"
+msgstr "Close"
+
+#: usr/share/librevm/librevm_gui.py:511
+msgid "Loading snapshots..."
+msgstr "Loading snapshots..."
+
+#: usr/share/librevm/librevm_gui.py:514
+msgid "No snapshots yet."
+msgstr "No snapshots yet."
+
+#: usr/share/librevm/librevm_gui.py:524
+msgid "Create Snapshot"
+msgstr "Create Snapshot"
+
+#: usr/share/librevm/librevm_gui.py:525
+msgid "VM must be stopped to create snapshot"
+msgstr "VM must be stopped to create snapshot"
+
+#: usr/share/librevm/librevm_gui.py:533
+msgid "Restore"
+msgstr "Restore"
+
+#: usr/share/librevm/librevm_gui.py:534
+msgid "Delete"
+msgstr "Delete"
+
+#: usr/share/librevm/librevm_gui.py:554
+msgid "Enter a name for the snapshot:"
+msgstr "Enter a name for the snapshot:"
+
+#: usr/share/librevm/librevm_gui.py:555
+msgid "Snapshot name (e.g., before-update)"
+msgstr "Snapshot name (e.g., before-update)"
+
+#: usr/share/librevm/librevm_gui.py:557
+msgid "Cancel"
+msgstr "Cancel"
+
+#: usr/share/librevm/librevm_gui.py:558
+msgid "Create"
+msgstr "Create"
+
+#: usr/share/librevm/librevm_gui.py:575
+msgid "Restore Snapshot"
+msgstr "Restore Snapshot"
+
+#: usr/share/librevm/librevm_gui.py:576
+msgid "Are you sure you want to restore snapshot '{}'? This will revert the VM to that state."
+msgstr "Are you sure you want to restore snapshot '{}'? This will revert the VM to that state."
+
+#: usr/share/librevm/librevm_gui.py:579
+msgid "Restore"
+msgstr "Restore"
+
+#: usr/share/librevm/librevm_gui.py:592
+msgid "Delete Snapshot"
+msgstr "Delete Snapshot"
+
+#: usr/share/librevm/librevm_gui.py:593
+msgid "Are you sure you want to delete snapshot '{}'? This action cannot be undone."
+msgstr "Are you sure you want to delete snapshot '{}'? This action cannot be undone."
+
+#: usr/share/librevm/librevm_gui.py:596
+msgid "Delete"
+msgstr "Delete"
+
+#: usr/share/librevm/librevm_gui.py:607
+msgid "VM must be stopped to restore snapshot"
+msgstr "VM must be stopped to restore snapshot"
+
+#: usr/share/librevm/librevm_gui.py:620
+msgid "Error"
+msgstr "Error"
+
+#: usr/share/librevm/librevm_gui.py:621
+msgid "OK"
+msgstr "OK"
+
+#: usr/share/librevm/librevm_gui.py:627
+msgid "Delete Virtual Machine"
+msgstr "Delete Virtual Machine"
+
+#: usr/share/librevm/librevm_gui.py:628
+msgid "Are you sure you want to delete '{}'? This action cannot be undone."
+msgstr "Are you sure you want to delete '{}'? This action cannot be undone."
+
+#: usr/share/librevm/librevm_gui.py:632
+msgid "Cancel"
+msgstr "Cancel"
+
+#: usr/share/librevm/librevm_gui.py:633
+msgid "Delete"
+msgstr "Delete"
+
+#: usr/share/librevm/librevm_gui.py:139
+msgid "Created: {}"
+msgstr "Created: {}"
+
+#: usr/share/librevm/librevm_gui.py:140
+msgid "Date unknown"
+msgstr "Date unknown"
+
+#: usr/share/librevm/librevm_gui.py:152
+msgid "No snapshots yet. Create one to save VM state."
+msgstr "No snapshots yet. Create one to save VM state."
+
+#: usr/share/librevm/librevm_gui.py:165
+msgid "Snapshots for {}"
+msgstr "Snapshots for {}"
+
+#: usr/share/librevm/librevm_gui.py:245
+msgid "Select ISO Image"
+msgstr "Select ISO Image"
+
+#: usr/share/librevm/librevm_gui.py:248
+msgid "ISO Images"
+msgstr "ISO Images"

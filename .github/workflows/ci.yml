@@ -34,7 +34,7 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Check formatting
-        run: cargo fmt --check --workspace
+        run: cargo fmt --all --check
 
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -60,21 +60,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            python3 \
             python3-gi \
             gir1.2-gtk-4.0 \
             gir1.2-adw-1 \
             xvfb \
             dbus \
-            libglib2.0-dev
+            libglib2.0-dev \
+            python3-pytest
 
       - name: Verify Python imports
         run: |

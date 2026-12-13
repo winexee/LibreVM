@@ -153,8 +153,7 @@ impl VmConfig {
         let vm_dir = storage.vm_dir(&self.id)?;
         let config_path = vm_dir.join("vm.toml");
         let content = toml::to_string_pretty(self).context("Failed to serialize VM config")?;
-        fs::write(&config_path, content).context("Failed to write VM config")?;
-        crate::storage::set_secure_permissions(&config_path, 0o600)?;
+        crate::storage::atomic_write(&config_path, content.as_bytes())?;
         Ok(())
     }
 

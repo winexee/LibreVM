@@ -409,3 +409,42 @@ class LibreVMState:
         except RuntimeError as e:
             print(f"Failed to get disk info: {e}")
             return {}
+
+    def open_console(self, vm_id: str) -> bool:
+        """Open the VM console using available viewer (remote-viewer, spicy, virt-viewer, vncviewer)."""
+        try:
+            # Get telemetry to find display info
+            telemetry = self.get_telemetry(vm_id)
+            display = telemetry.get("display")
+            if not display:
+                print("No display info available for VM")
+                return False
+
+            protocol = display.get("protocol", "spice")
+            host = display.get("host", "127.0.0.1")
+            port = display.get("port", 5900)
+
+            # Build SPICE URI
+            spice_uri = f"spice://{host}:{port}"
+
+            # Try available viewers in order of preference
+            viewers = [
+                ["remote-viewer", spice_uri],
+                ["spicy", "--uri", spice_uri],
+                ["virt-viewer", "--connect", spice_uri],
+                ["vncviewer", f"{host}:{port - 5900}"],  # VNC display number
+            ]
+
+            for viewer_args in viewers:
+                try:
+                    subprocess.Popen(viewer_args, start_new_session=True)
+                    print(f"Launched console viewer: {viewer_args[0]}")
+                    return True
+                except FileNotFoundError:
+                    continue
+
+            print("No suitable console viewer found. Install remote-viewer, spicy, virt-viewer, or vncviewer")
+            return False
+        except RuntimeError as e:
+            print(f"Failed to open console: {e}")
+            return False

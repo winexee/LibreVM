@@ -85,6 +85,14 @@ class LibreVMWindow(Adw.ApplicationWindow):
         new_vm_btn.connect("clicked", self._on_new_vm)
         footer_box.append(new_vm_btn)
 
+        # Language selector
+        self.lang_combo = Gtk.ComboBoxText()
+        self.lang_combo.append("en", _("English"))
+        self.lang_combo.append("tr", _("Türkçe"))
+        self.lang_combo.set_active_id(locale.getlocale()[0][:2] if locale.getlocale()[0] else "en")
+        self.lang_combo.connect("changed", self._on_language_changed)
+        footer_box.append(self.lang_combo)
+
         sidebar_box.append(footer_box)
 
         sidebar_page = Adw.NavigationPage.new(sidebar_box, _("Virtual Machines"))
@@ -568,11 +576,23 @@ class LibreVMWindow(Adw.ApplicationWindow):
             force_stop_btn.add_css_class("destructive-action")
             force_stop_btn.connect("clicked", lambda _: self._on_stop_vm(vm.id, True, force_stop_btn))
             actions_box.append(force_stop_btn)
+
+            # Console button - only for running VMs
+            console_btn = Gtk.Button(label=_("Open Console"))
+            console_btn.add_css_class("suggested-action")
+            console_btn.connect("clicked", lambda _: self._on_open_console(vm.id, console_btn))
+            actions_box.append(console_btn)
         else:
             start_btn = Gtk.Button(label=_("Start"))
             start_btn.add_css_class("suggested-action")
             start_btn.connect("clicked", lambda _: self._on_start_vm(vm.id, start_btn))
             actions_box.append(start_btn)
+
+            # Console button disabled for stopped VMs
+            console_btn = Gtk.Button(label=_("Open Console"))
+            console_btn.set_sensitive(False)
+            console_btn.set_tooltip_text(_("VM must be running to open console"))
+            actions_box.append(console_btn)
 
         snapshot_btn = Gtk.Button(label=_("Snapshots"))
         snapshot_btn.connect("clicked", lambda _: self._show_snapshots(vm))
@@ -642,6 +662,20 @@ class LibreVMWindow(Adw.ApplicationWindow):
     def _on_new_vm(self, _button: Gtk.Button) -> None:
         self._reset_wizard()
         self.content_stack.set_visible_child_name("wizard")
+
+    def _on_language_changed(self, combo: Gtk.ComboBoxText) -> None:
+        """Change the application language."""
+        lang = combo.get_active_id()
+        if lang:
+            # Set the language for gettext
+            gettext.bindtextdomain(TRANSLATION_DOMAIN, str(Path(__file__).parent.parent.parent / "po"))
+            gettext.textdomain(TRANSLATION_DOMAIN)
+            # Change locale
+            locale.setlocale(locale.LC_ALL, f"{lang}.UTF-8")
+            # Refresh UI to apply new language
+            self._update_ui()
+            # Note: Full language change requires app restart in GTK
+            # This is a basic implementation - for full support, restart is needed
 
     def _reset_wizard(self) -> None:
         self.wizard_name.set_text("")
@@ -754,6 +788,22 @@ class LibreVMWindow(Adw.ApplicationWindow):
         # Poll for status update
         GLib.timeout_add_seconds(2, on_done)
 
+    def _on_open_console(self, vm_id: str, button: Gtk.Button) -> None:
+        button.set_sensitive(False)
+        button.set_label(_("Opening..."))
+
+        def on_done(success: bool):
+            button.set_sensitive(True)
+            button.set_label(_("Open Console"))
+            if not success:
+                self._show_error(_("Failed to open console. Ensure a SPICE/VNC viewer is installed (remote-viewer, spicy, virt-viewer, or vncviewer)."))
+
+        def worker():
+            success = self.state.open_console(vm_id)
+            GLib.idle_add(on_done, success)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _refresh_vm_detail(self, vm_id: str) -> bool:
         """Refresh the VM detail view. Returns False to not repeat the timeout."""
         vm = self.state.get_vm(vm_id)
@@ -762,23 +812,250 @@ class LibreVMWindow(Adw.ApplicationWindow):
         return False
 
     def _show_snapshots(self, vm: VmConfig) -> None:
-        dialog = Adw.MessageDialog.new(self, _("Snapshots"), _("Manage snapshots for {}").format(vm.name))
-        dialog.add_response("close", _("Close"))
-        dialog.set_default_response("close")
-        dialog.set_close_response("close")
-
-        # Show loading state
-        dialog.set_body(_("Loading snapshots..."))
+        """Show snapshot management dialog with Create/Restore/Delete actions."""
+        # Create a custom dialog with list view and action buttons
+        dialog = Adw.Dialog.new()
+        dialog.set_child(self._build_snapshot_dialog_content(vm))
         dialog.present(self)
 
+    def _build_snapshot_dialog_content(self, vm: VmConfig) -> Gtk.Widget:
+        """Build the snapshot management dialog content."""
+        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        main_box.set_margin_top(24)
+        main_box.set_margin_bottom(24)
+        main_box.set_margin_start(24)
+        main_box.set_margin_end(24)
+        main_box.set_size_request(500, 400)
+
+        header_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        title = Gtk.Label(label=_("Snapshots for {}").format(vm.name))
+        title.add_css_class("title-2")
+        title.set_halign(Gtk.Align.START)
+        header_box.append(title)
+
+        # Create snapshot button (only if VM is stopped)
+        create_btn = Gtk.Button(label=_("Create Snapshot"))
+        create_btn.add_css_class("suggested-action")
+        create_btn.set_sensitive(vm.status == VmStatus.STOPPED)
+        if vm.status != VmStatus.STOPPED:
+            create_btn.set_tooltip_text(_("VM must be stopped to create snapshot"))
+        create_btn.connect("clicked", lambda _: self._on_create_snapshot(vm, main_box))
+        header_box.append(create_btn)
+
+        main_box.append(header_box)
+
+        # Snapshot list
+        self.snapshot_list_box = Gtk.ListBox()
+        self.snapshot_list_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_child(self.snapshot_list_box)
+        scrolled.set_vexpand(True)
+        scrolled.set_hexpand(True)
+        main_box.append(scrolled)
+
+        # Action buttons at bottom
+        action_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        action_box.set_halign(Gtk.Align.END)
+
+        restore_btn = Gtk.Button(label=_("Restore"))
+        restore_btn.add_css_class("suggested-action")
+        restore_btn.set_sensitive(False)
+        restore_btn.connect("clicked", lambda _: self._on_restore_snapshot(vm, main_box))
+        action_box.append(restore_btn)
+
+        delete_btn = Gtk.Button(label=_("Delete"))
+        delete_btn.add_css_class("destructive-action")
+        delete_btn.set_sensitive(False)
+        delete_btn.connect("clicked", lambda _: self._on_delete_snapshot(vm, main_box))
+        action_box.append(delete_btn)
+
+        close_btn = Gtk.Button(label=_("Close"))
+        close_btn.connect("clicked", lambda _: self._close_snapshot_dialog(main_box))
+        action_box.append(close_btn)
+
+        main_box.append(action_box)
+
+        # Store references for later use
+        main_box.vm = vm
+        main_box.restore_btn = restore_btn
+        main_box.delete_btn = delete_btn
+        main_box.close_btn = close_btn
+        main_box.create_btn = create_btn
+
+        # Load snapshots
         def on_snapshots_loaded(snapshots: List[Dict[str, Any]]) -> None:
-            if snapshots:
-                body = "\n".join([f"• {s['name']} ({s['created_at']})" for s in snapshots])
-                dialog.set_body(body)
-            else:
-                dialog.set_body(_("No snapshots yet."))
+            self._populate_snapshot_list(snapshots, main_box)
 
         self.state.list_snapshots(vm.id, callback=on_snapshots_loaded)
+
+        return main_box
+
+    def _populate_snapshot_list(self, snapshots: List[Dict[str, Any]], dialog_box: Gtk.Box) -> None:
+        """Populate the snapshot list box."""
+        children = list(self.snapshot_list_box)
+        for child in children:
+            self.snapshot_list_box.remove(child)
+
+        if not snapshots:
+            empty_label = Gtk.Label(label=_("No snapshots yet. Create one to save VM state."))
+            empty_label.add_css_class("dim-label")
+            empty_label.set_halign(Gtk.Align.CENTER)
+            empty_label.set_valign(Gtk.Align.CENTER)
+            empty_label.set_margin_top(48)
+            empty_label.set_margin_bottom(48)
+            self.snapshot_list_box.append(empty_label)
+            dialog_box.restore_btn.set_sensitive(False)
+            dialog_box.delete_btn.set_sensitive(False)
+            return
+
+        for snap in snapshots:
+            row = Gtk.ListBoxRow()
+            row.snapshot_name = snap.get("name", "")
+            row.add_css_class("vm-row")
+
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            box.set_margin_top(8)
+            box.set_margin_bottom(8)
+            box.set_margin_start(12)
+            box.set_margin_end(12)
+
+            icon = Gtk.Image.new_from_icon_name("system-save-symbolic")
+            icon.set_pixel_size(24)
+            box.append(icon)
+
+            text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            name_label = Gtk.Label(label=row.snapshot_name)
+            name_label.add_css_class("title-4")
+            name_label.set_halign(Gtk.Align.START)
+            text_box.append(name_label)
+
+            created_at = snap.get("created_at", "")
+            if created_at:
+                details_label = Gtk.Label(label=_("Created: {}").format(created_at))
+            else:
+                details_label = Gtk.Label(label=_("Date unknown"))
+            details_label.add_css_class("dim-label")
+            details_label.set_halign(Gtk.Align.START)
+            text_box.append(details_label)
+
+            box.append(text_box)
+            row.set_child(box)
+            self.snapshot_list_box.append(row)
+
+        # Enable/disable action buttons based on selection
+        def on_row_selected(_listbox, row):
+            has_selection = row is not None
+            dialog_box.restore_btn.set_sensitive(has_selection and dialog_box.vm.status == VmStatus.STOPPED)
+            dialog_box.delete_btn.set_sensitive(has_selection)
+
+            if has_selection and dialog_box.vm.status != VmStatus.STOPPED:
+                dialog_box.restore_btn.set_tooltip_text(_("VM must be stopped to restore snapshot"))
+            elif has_selection:
+                dialog_box.restore_btn.set_tooltip_text(None)
+
+        self.snapshot_list_box.connect("row-selected", on_row_selected)
+
+    def _on_create_snapshot(self, vm: VmConfig, dialog_box: Gtk.Box) -> None:
+        """Create a new snapshot."""
+        # Show a dialog to enter snapshot name
+        dialog = Adw.MessageDialog.new(self, _("Create Snapshot"), _("Enter a name for the snapshot:"))
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("create", _("Create"))
+        dialog.set_default_response("create")
+        dialog.set_close_response("cancel")
+        dialog.set_response_appearance("create", Adw.ResponseAppearance.SUGGESTED)
+
+        entry = Gtk.Entry()
+        entry.set_placeholder_text(_("Snapshot name (e.g., before-update)"))
+        entry.set_margin_top(12)
+        entry.set_margin_bottom(12)
+        entry.set_margin_start(12)
+        entry.set_margin_end(12)
+        dialog.set_extra_child(entry)
+
+        def on_response(dialog, response):
+            if response == "create":
+                name = entry.get_text().strip()
+                if name:
+                    def on_created():
+                        self._close_snapshot_dialog(dialog_box)
+                        self._show_snapshots(vm)  # Refresh
+
+                    self.state.create_snapshot(vm.id, name)
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def _on_restore_snapshot(self, vm: VmConfig, dialog_box: Gtk.Box) -> None:
+        """Restore selected snapshot."""
+        selected_row = self.snapshot_list_box.get_selected_row()
+        if not selected_row or not hasattr(selected_row, 'snapshot_name'):
+            return
+
+        snap_name = selected_row.snapshot_name
+
+        dialog = Adw.MessageDialog.new(
+            self,
+            _("Restore Snapshot"),
+            _("Are you sure you want to restore snapshot '{}'? This will revert the VM to that state.").format(snap_name)
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("restore", _("Restore"))
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.set_response_appearance("restore", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def on_response(dialog, response):
+            if response == "restore":
+                def on_restored():
+                    self._close_snapshot_dialog(dialog_box)
+                    self._refresh_vm_detail(vm.id)
+
+                self.state.apply_snapshot(vm.id, snap_name)
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def _on_delete_snapshot(self, vm: VmConfig, dialog_box: Gtk.Box) -> None:
+        """Delete selected snapshot."""
+        selected_row = self.snapshot_list_box.get_selected_row()
+        if not selected_row or not hasattr(selected_row, 'snapshot_name'):
+            return
+
+        snap_name = selected_row.snapshot_name
+
+        dialog = Adw.MessageDialog.new(
+            self,
+            _("Delete Snapshot"),
+            _("Are you sure you want to delete snapshot '{}'? This action cannot be undone.").format(snap_name)
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("delete", _("Delete"))
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def on_response(dialog, response):
+            if response == "delete":
+                def on_deleted():
+                    self._close_snapshot_dialog(dialog_box)
+                    self._show_snapshots(vm)  # Refresh
+
+                self.state.delete_snapshot(vm.id, snap_name)
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def _close_snapshot_dialog(self, dialog_box: Gtk.Box) -> None:
+        """Close the snapshot dialog by finding its parent dialog."""
+        # Navigate up the widget hierarchy to find the Adw.Dialog
+        parent = dialog_box.get_parent()
+        while parent:
+            if hasattr(parent, 'close'):
+                parent.close()
+                break
+            parent = parent.get_parent()
 
     def _confirm_delete(self, vm: VmConfig) -> None:
         dialog = Adw.MessageDialog.new(
@@ -820,13 +1097,23 @@ class LibreVMApp(Adw.Application):
 
 
 def setup_gettext() -> None:
+    # Check local po directory first (for development)
+    locale_dir = Path(__file__).parent.parent.parent / "po"
+    if locale_dir.exists():
+        gettext.bindtextdomain(TRANSLATION_DOMAIN, str(locale_dir))
+        gettext.textdomain(TRANSLATION_DOMAIN)
+        return
+
+    # Check installed locale directory
     locale_dir = Path(__file__).parent / "locale"
     if locale_dir.exists():
         gettext.bindtextdomain(TRANSLATION_DOMAIN, str(locale_dir))
         gettext.textdomain(TRANSLATION_DOMAIN)
-    else:
-        gettext.bindtextdomain(TRANSLATION_DOMAIN, "/usr/share/locale")
-        gettext.textdomain(TRANSLATION_DOMAIN)
+        return
+
+    # Fallback to system locale
+    gettext.bindtextdomain(TRANSLATION_DOMAIN, "/usr/share/locale")
+    gettext.textdomain(TRANSLATION_DOMAIN)
 
 
 def _(text: str) -> str:

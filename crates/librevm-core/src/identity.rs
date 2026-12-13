@@ -1,6 +1,7 @@
 use crate::model::VmConfig;
 use crate::storage::StoragePaths;
 use anyhow::{Context, Result};
+use serde::Serialize;
 use sha_crypt::{sha512_simple, Sha512Params};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -8,43 +9,71 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::tempdir;
 
-const USER_DATA_TEMPLATE: &str = r#"#cloud-config
-hostname: {hostname}
-users:
-  - name: {username}
-    sudo: ALL=(ALL) NOPASSWD:ALL
-    shell: /bin/bash
-    lock_passwd: false
-    passwd: {password_hash}
-    ssh_authorized_keys:
-{ssh_keys}
-"#;
+#[derive(Serialize)]
+struct UserData {
+    #[serde(rename = "#cloud-config")]
+    cloud_config: CloudConfig,
+}
 
-const META_DATA_TEMPLATE: &str = r#"instance-id: {instance_id}
-local-hostname: {hostname}
-"#;
+#[derive(Serialize)]
+struct CloudConfig {
+    hostname: String,
+    users: Vec<User>,
+}
+
+#[derive(Serialize)]
+struct User {
+    name: String,
+    sudo: String,
+    shell: String,
+    lock_passwd: bool,
+    passwd: String,
+    ssh_authorized_keys: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct MetaData {
+    #[serde(rename = "instance-id")]
+    instance_id: String,
+    #[serde(rename = "local-hostname")]
+    local_hostname: String,
+}
 
 pub fn generate_cloud_init_data(vm: &VmConfig) -> Result<(String, String)> {
     let instance_id = format!("librevm-{}", &vm.id[..8.min(vm.id.len())]);
-    let mut ssh_keys = String::new();
-    for key in &vm.identity.authorized_keys {
-        ssh_keys.push_str(&format!("      - {}\n", key));
-    }
-    if ssh_keys.is_empty() {
-        ssh_keys.push_str("      - \"\"\n");
-    }
 
-    let user_data = USER_DATA_TEMPLATE
-        .replace("{hostname}", &vm.identity.hostname)
-        .replace("{username}", &vm.identity.username)
-        .replace("{password_hash}", &vm.identity.password_hash)
-        .replace("{ssh_keys}", &ssh_keys);
+    let user_data = UserData {
+        cloud_config: CloudConfig {
+            hostname: vm.identity.hostname.clone(),
+            users: vec![User {
+                name: vm.identity.username.clone(),
+                sudo: "ALL=(ALL) NOPASSWD:ALL".to_string(),
+                shell: "/bin/bash".to_string(),
+                lock_passwd: false,
+                passwd: vm.identity.password_hash.clone(),
+                ssh_authorized_keys: if vm.identity.authorized_keys.is_empty() {
+                    vec!["".to_string()]
+                } else {
+                    vm.identity.authorized_keys.clone()
+                },
+            }],
+        },
+    };
 
-    let meta_data = META_DATA_TEMPLATE
-        .replace("{instance_id}", &instance_id)
-        .replace("{hostname}", &vm.identity.hostname);
+    let meta_data = MetaData {
+        instance_id,
+        local_hostname: vm.identity.hostname.clone(),
+    };
 
-    Ok((user_data, meta_data))
+    let user_data_yaml =
+        serde_yaml::to_string(&user_data).context("Failed to serialize user-data to YAML")?;
+    let meta_data_yaml =
+        serde_yaml::to_string(&meta_data).context("Failed to serialize meta-data to YAML")?;
+
+    // Add the #cloud-config header
+    let user_data_final = format!("#cloud-config\n{}", user_data_yaml);
+
+    Ok((user_data_final, meta_data_yaml))
 }
 
 pub fn write_cloud_init_files(

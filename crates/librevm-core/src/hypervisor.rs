@@ -15,11 +15,28 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
+/// Escape QEMU keyval special characters: comma, equals, and backslash
+fn qemu_escape(s: &str) -> String {
+    s.replace('\\', r"\\")
+        .replace(',', r"\,")
+        .replace('=', r"\=")
+        .replace('@', r"\@")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QemuArgs {
     pub args: Vec<String>,
     pub pid: Option<u32>,
     pub qmp_socket: PathBuf,
+    pub display: Option<DisplayInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub protocol: String, // "spice" or "vnc"
+    pub host: String,     // "127.0.0.1"
+    pub port: u16,
+    pub tls_port: Option<u16>,
 }
 
 pub struct QemuProcess {
@@ -233,20 +250,22 @@ pub fn build_qemu_args(
     ));
 
     args.push("-m".to_string());
-    args.push(format!("{}M,slots=4,maxmem=16G", vm.memory_mb));
+    // Dynamic maxmem: 2x the configured memory, minimum 4G, maximum 64G
+    let maxmem_mb = (vm.memory_mb * 2).clamp(4096, 65536);
+    args.push(format!("{}M,slots=4,maxmem={}M", vm.memory_mb, maxmem_mb));
 
     let disk_path = vm.disk_path(storage);
     args.push("-drive".to_string());
     args.push(format!(
         "file={},format=qcow2,if=virtio,aio=io_uring,cache=none,media=disk,id=disk0",
-        disk_path.display()
+        qemu_escape(&disk_path.display().to_string())
     ));
 
     if let Some(iso_path) = &vm.iso_path {
         args.push("-drive".to_string());
         args.push(format!(
             "file={},format=raw,if=virtio,media=cdrom,readonly=on",
-            iso_path.display()
+            qemu_escape(&iso_path.display().to_string())
         ));
     }
 
@@ -255,7 +274,7 @@ pub fn build_qemu_args(
         args.push("-drive".to_string());
         args.push(format!(
             "file={},format=raw,if=virtio,media=cdrom,readonly=on",
-            seed_iso.display()
+            qemu_escape(&seed_iso.display().to_string())
         ));
     }
 
@@ -298,11 +317,26 @@ pub fn build_qemu_args(
         }
     }
 
-    args.push("-display".to_string());
-    args.push("none".to_string());
+    // Display: SPICE (preferred) or VNC on localhost only for security/isolation
+    // SPICE provides better performance and features
+    args.push("-spice".to_string());
+    let spice_port = 5900 + (vm.id.parse::<u16>().unwrap_or(0) % 100);
+    args.push(format!(
+        "addr=127.0.0.1,port={},disable-ticketing=on,seamless-migration=off",
+        spice_port
+    ));
 
-    args.push("-vga".to_string());
-    args.push("virtio".to_string());
+    args.push("-device".to_string());
+    args.push("virtio-vga-gl".to_string());
+
+    args.push("-device".to_string());
+    args.push("virtio-serial-pci".to_string());
+
+    args.push("-chardev".to_string());
+    args.push("spicevmc,id=char0,name=vdagent".to_string());
+
+    args.push("-device".to_string());
+    args.push("virtio-serial-pci".to_string());
 
     args.push("-device".to_string());
     args.push("virtio-rng-pci".to_string());
@@ -311,10 +345,20 @@ pub fn build_qemu_args(
     let qmp_socket = vm.qmp_socket_path(storage);
     args.push(format!("unix:{},server=on,wait=off", qmp_socket.display()));
 
+    // SPICE display info for JSON output
+    let spice_port = 5900 + (vm.id.parse::<u16>().unwrap_or(0) % 100);
+    let display_info = DisplayInfo {
+        protocol: "spice".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: spice_port,
+        tls_port: None,
+    };
+
     Ok(QemuArgs {
         args,
         pid: None,
         qmp_socket,
+        display: Some(display_info),
     })
 }
 

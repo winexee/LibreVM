@@ -60,7 +60,7 @@ impl StoragePaths {
         Ok(())
     }
 
-    fn validate_no_symlinks(path: &Path) -> Result<()> {
+    pub fn validate_no_symlinks(path: &Path) -> Result<()> {
         let mut current = path;
         while let Some(parent) = current.parent() {
             if current.exists() {
@@ -148,4 +148,33 @@ pub fn check_path_safety(path: &Path, base: &Path) -> Result<()> {
 
 pub fn set_secure_permissions(path: &Path, mode: u32) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).context("Failed to set permissions")
+}
+
+/// Atomically write a file with symlink protection.
+/// Creates a temporary file in the same directory, writes content, then renames.
+pub fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+    // Validate parent directory has no symlinks
+    if let Some(parent) = path.parent() {
+        StoragePaths::validate_no_symlinks(parent)?;
+    }
+
+    // Create temp file in same directory for atomic rename
+    let temp_path = path.with_extension("tmp");
+
+    // Write to temp file
+    fs::write(&temp_path, content).context("Failed to write temporary file")?;
+    fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))
+        .context("Failed to set temp file permissions")?;
+
+    // Atomically rename temp to target (overwrites on Unix)
+    fs::rename(&temp_path, path).context("Failed to rename temp file to target")?;
+
+    // Verify the result is not a symlink
+    let metadata = fs::symlink_metadata(path).context("Failed to read target metadata")?;
+    if metadata.file_type().is_symlink() {
+        let _ = fs::remove_file(path);
+        anyhow::bail!("Target path is a symlink after write");
+    }
+
+    Ok(())
 }
