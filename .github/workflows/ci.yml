@@ -145,4 +145,4 @@ jobs:
 
       - name: Test Docker image
         run: |
-          docker run --rm --privileged librevm:test librevm-core --json host-info
+          docker run --rm --privileged librevm:test --cli --json host-info
