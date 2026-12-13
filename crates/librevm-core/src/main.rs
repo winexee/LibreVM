@@ -17,6 +17,8 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "librevm-core", version, about = "LibreVM Core CLI")]
 struct Cli {
+    #[arg(long = "json", global = true)]
+    _json: bool,
     #[command(subcommand)]
     command: Commands,
 }
