@@ -1,6 +1,6 @@
 # LibreVM
 
-> **Status:** Early Development (`v0.1.0-dev`) — Core architecture and UI scaffolding are currently under active development.
+> **Status:** Active Development (`v0.2.0`) — Core virtualization engine, GTK4/Libadwaita UI, packaging, and localization.
 
 **LibreVM** is a modern, offline-first virtual machine manager for Linux built with **Rust** and **GTK4 / Libadwaita**. Inspired by classic hypervisor workflows, it combines a clean, distraction-free monochrome interface with independent multi-VM management and strict local isolation—with zero cloud account requirements.
 
@@ -34,10 +34,11 @@
 - **OS:** Modern Linux distribution (Ubuntu 24.04+, Debian 13+, Fedora, Arch Linux)
 - **Hardware:** CPU with hardware virtualization support (`Intel VT-x` or `AMD-V`) and `/dev/kvm` access
 - **Runtime Dependencies:**
-  - `qemu-system-x86` & `qemu-utils` (`qemu-img`)
-  - `gtk4` (`>= 4.12`) & `libadwaita` (`>= 1.4`)
+  - `qemu-system-x86`, `qemu-utils` (`qemu-img`), `ovmf`, `xorriso`
+  - `gtk4` (`>= 4.12`), `libadwaita` (`>= 1.5`), `python3` (`>= 3.10`), `python3-gi`
 - **Build Dependencies:**
   - Rust toolchain (`rustc` & `cargo >= 1.82`)
+  - `gettext` (`msgfmt` for compiling translation catalogs)
 
 ---
 
@@ -79,8 +80,16 @@ librevm/
 │       │   ├── __init__.py
 │       │   ├── librevm_state.py        # State management & IPC
 │       │   └── librevm_gui.py          # Adw.NavigationSplitView UI
-│       └── applications/
-│           └── librevm.desktop         # Desktop entry
+│       ├── applications/
+│       │   └── librevm.desktop         # Desktop entry
+│       └── icons/hicolor/scalable/apps/
+│           └── librevm.svg             # Monochrome application icon
+├── packaging/
+│   ├── deb/                            # Debian/Ubuntu packaging (symlink/copy to debian/)
+│   └── arch/PKGBUILD                   # Arch Linux PKGBUILD
+├── po/
+│   ├── en.po                           # English translation catalog
+│   └── tr.po                           # Turkish translation catalog
 ├── tests/
 │   ├── gui_smoke.py                    # GTK4 window smoke test
 │   └── test_state.py                   # Python unit tests
@@ -189,11 +198,12 @@ shellcheck --severity=style usr/bin/librevm
 
 ## CI Pipeline (`.github/workflows/ci.yml`)
 
-1. **Rust** – `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`
+1. **Rust** – `cargo fmt --all -- --check`, `cargo clippy -D warnings`, `cargo test`
 2. **Shell** – `shellcheck --severity=style usr/bin/librevm`
-3. **Python** – Syntax check, unit tests, headless GUI smoke test via `xvfb-run` + `dbus-run-session`
-4. **Build** – Release binary verification
-5. **Docker** – Container build & smoke test
+3. **Localization** – `msgfmt --check` validation on `po/*.po`
+4. **Python** – Syntax check, unit tests, headless GUI smoke test via `xvfb-run` + `dbus-run-session`
+5. **Build** – Release binary verification (`--json host-info` & `list`)
+6. **Docker** – Container build & CLI smoke test (`--cli --json host-info`)
 
 ---
 

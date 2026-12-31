@@ -1,20 +1,31 @@
 use chrono::Utc;
 use librevm_core::{
-    disk::create_disk,
-    hypervisor::build_qemu_args,
+    disk::{create_disk, validate_snapshot_name},
+    hypervisor::{build_qemu_args, DisplayInfo},
     identity::{generate_cloud_init_data, generate_password_hash},
     model::{FirmwareType, IdentityProfile, NetworkMode, VmConfig},
-    storage::{check_path_safety, StoragePaths},
+    storage::{atomic_write, check_path_safety, StoragePaths, VmLock},
     sys::{HostInfo, QemuVersion},
 };
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use tempfile::TempDir;
 use uuid::Uuid;
 
-fn make_test_vm(id: &str, _storage: &StoragePaths) -> VmConfig {
+fn make_storage(temp: &TempDir) -> StoragePaths {
+    let storage = StoragePaths {
+        data_dir: temp.path().join("data"),
+        config_dir: temp.path().join("config"),
+        vms_dir: temp.path().join("vms"),
+    };
+    storage.ensure_dirs().unwrap();
+    storage
+}
+
+fn make_test_vm(id: &str) -> VmConfig {
     let now = Utc::now();
     VmConfig {
         id: id.to_string(),
@@ -33,24 +44,648 @@ fn make_test_vm(id: &str, _storage: &StoragePaths) -> VmConfig {
     }
 }
 
+fn make_host_info(
+    kvm_available: bool,
+    kvm_accessible: bool,
+    ovmf_code_paths: Vec<PathBuf>,
+    ovmf_vars_paths: Vec<PathBuf>,
+) -> HostInfo {
+    HostInfo {
+        cpu_cores: 4,
+        total_memory_mb: 16384,
+        available_memory_mb: 8192,
+        kvm_available,
+        kvm_accessible,
+        qemu_binary: Some(PathBuf::from("/usr/bin/qemu-system-x86_64")),
+        qemu_img_binary: Some(PathBuf::from("/usr/bin/qemu-img")),
+        ovmf_code_paths,
+        ovmf_vars_paths,
+    }
+}
+
+fn make_qemu_version() -> QemuVersion {
+    QemuVersion {
+        version: "8.0.0".to_string(),
+        major: 8,
+        minor: 0,
+        patch: 0,
+    }
+}
+
+fn find_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].as_str())
+}
+
+fn find_all_flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+    args.windows(2)
+        .filter(|pair| pair[0] == flag)
+        .map(|pair| pair[1].as_str())
+        .collect()
+}
+
+fn cli_command(temp: &TempDir) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_librevm-core"));
+    cmd.env("XDG_DATA_HOME", temp.path().join("xdg_data"))
+        .env("XDG_CONFIG_HOME", temp.path().join("xdg_config"))
+        .env("HOME", temp.path());
+    cmd
+}
+
+// ---------------------------------------------------------------------------
+// CLI integration tests
+// ---------------------------------------------------------------------------
+
 #[test]
-fn test_vm_id_validation() {
+fn test_cli_version() {
     let temp = TempDir::new().unwrap();
+    let output = cli_command(&temp).arg("--version").output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("0.2.0"),
+        "expected version 0.2.0 in stdout, got: {}",
+        stdout
+    );
+}
+
+#[test]
+fn test_cli_json_host_info_and_host_info() {
+    let temp = TempDir::new().unwrap();
+
+    for cli_args in [vec!["--json", "host-info"], vec!["host-info"]] {
+        let output = cli_command(&temp).args(&cli_args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "args={:?} stderr={}",
+            cli_args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+        assert!(parsed.get("cpu_cores").and_then(|v| v.as_u64()).is_some());
+        assert!(parsed
+            .get("total_memory_mb")
+            .and_then(|v| v.as_u64())
+            .is_some());
+        assert!(parsed
+            .get("available_memory_mb")
+            .and_then(|v| v.as_u64())
+            .is_some());
+        assert!(parsed
+            .get("kvm_available")
+            .and_then(|v| v.as_bool())
+            .is_some());
+        assert!(parsed
+            .get("kvm_accessible")
+            .and_then(|v| v.as_bool())
+            .is_some());
+        assert!(parsed.get("qemu_version").is_some());
+        assert!(parsed
+            .get("ovmf_code_paths")
+            .and_then(|v| v.as_array())
+            .is_some());
+        assert!(parsed
+            .get("ovmf_vars_paths")
+            .and_then(|v| v.as_array())
+            .is_some());
+    }
+}
+
+#[test]
+fn test_cli_json_list() {
+    let temp = TempDir::new().unwrap();
+    let output = cli_command(&temp)
+        .args(["--json", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+    let vms = parsed
+        .get("vms")
+        .and_then(|v| v.as_array())
+        .expect("list output must contain 'vms' array");
+    #[cfg(unix)]
+    assert!(
+        vms.is_empty(),
+        "isolated XDG_DATA_HOME should have no VMs, got {:?}",
+        vms
+    );
+    #[cfg(not(unix))]
+    let _ = vms;
+}
+
+#[test]
+fn test_cli_invalid_id_rejected_without_creating_vm_dir() {
+    let temp = TempDir::new().unwrap();
+    for subcmd in ["stop", "delete", "start"] {
+        let output = cli_command(&temp)
+            .args([subcmd, "--id", "../evil"])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "subcommand '{}' should reject '../evil'",
+            subcmd
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("VM ID") || stderr.contains("invalid"),
+            "unexpected stderr for '{}': {}",
+            subcmd,
+            stderr
+        );
+    }
+
+    // Verify no escaped 'evil' directory or VM subdirectory was created
+    #[cfg(unix)]
+    {
+        let data_root = temp.path().join("xdg_data").join("librevm");
+        assert!(!data_root.join("evil").exists());
+        assert!(!temp.path().join("xdg_data").join("evil").exists());
+        let vms_dir = data_root.join("vms");
+        if vms_dir.exists() {
+            let entries: Vec<_> = fs::read_dir(&vms_dir).unwrap().collect();
+            assert!(
+                entries.is_empty(),
+                "no VM directories should be created under vms/"
+            );
+        }
+        let locks_dir = data_root.join("locks");
+        if locks_dir.exists() {
+            let entries: Vec<_> = fs::read_dir(&locks_dir).unwrap().collect();
+            assert!(
+                entries.is_empty(),
+                "no lock files should be created for invalid VM IDs"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// build_qemu_args tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_qemu_args_building() {
+    let temp = TempDir::new().unwrap();
+    let storage = make_storage(&temp);
+
+    let vm = make_test_vm("test-vm");
+    vm.save(&storage).unwrap();
+    create_disk(Path::new("/usr/bin/qemu-img"), &vm.disk_path(&storage), 20).ok();
+
+    let host_info = make_host_info(true, true, vec![], vec![]);
+    let qemu_version = make_qemu_version();
+
+    let args = build_qemu_args(
+        &vm,
+        Path::new("/usr/bin/qemu-system-x86_64"),
+        &storage,
+        &qemu_version,
+        &host_info,
+    )
+    .unwrap();
+
+    let args_str = args.args.join(" ");
+    #[cfg(target_os = "linux")]
+    assert!(args_str.contains("-enable-kvm") || args_str.contains("accel=kvm"));
+    assert!(args_str.contains("virtio-net-pci"));
+    assert!(args_str.contains("qcow2"));
+    assert!(args_str.contains("qmp"));
+}
+
+#[test]
+fn test_build_qemu_args_bios_devices_spice_and_cpu() {
+    let temp = TempDir::new().unwrap();
+    let storage = make_storage(&temp);
+    let vm = make_test_vm("bios-vm");
+    vm.save(&storage).unwrap();
+
+    let qemu_binary = Path::new("/usr/bin/qemu-system-x86_64");
+    let qemu_version = make_qemu_version();
+
+    // Case 1: KVM unavailable -> -cpu max, no accel=kvm
+    let no_kvm_host = make_host_info(false, false, vec![], vec![]);
+    let no_kvm_args =
+        build_qemu_args(&vm, qemu_binary, &storage, &qemu_version, &no_kvm_host).unwrap();
+
+    assert_ne!(
+        no_kvm_args.args.first().map(String::as_str),
+        Some("/usr/bin/qemu-system-x86_64"),
+        "args[0] must not be the qemu binary path"
+    );
+    assert_eq!(find_flag_value(&no_kvm_args.args, "-cpu"), Some("max"));
+    assert_eq!(find_flag_value(&no_kvm_args.args, "-machine"), Some("q35"));
+
+    // Case 2: KVM available but inaccessible -> still -cpu max
+    let inaccessible_kvm_host = make_host_info(true, false, vec![], vec![]);
+    let inaccessible_args = build_qemu_args(
+        &vm,
+        qemu_binary,
+        &storage,
+        &qemu_version,
+        &inaccessible_kvm_host,
+    )
+    .unwrap();
+    assert_eq!(
+        find_flag_value(&inaccessible_args.args, "-cpu"),
+        Some("max")
+    );
+    assert_eq!(
+        find_flag_value(&inaccessible_args.args, "-machine"),
+        Some("q35")
+    );
+
+    // Case 3: KVM available AND accessible -> -cpu host on Linux, -cpu max elsewhere
+    let kvm_host = make_host_info(true, true, vec![], vec![]);
+    let kvm_args = build_qemu_args(&vm, qemu_binary, &storage, &qemu_version, &kvm_host).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(find_flag_value(&kvm_args.args, "-cpu"), Some("host"));
+        assert!(find_flag_value(&kvm_args.args, "-machine")
+            .unwrap()
+            .contains("accel=kvm"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(find_flag_value(&kvm_args.args, "-cpu"), Some("max"));
+        assert_eq!(find_flag_value(&kvm_args.args, "-machine"), Some("q35"));
+    }
+
+    // Required devices & ordering (qemu-xhci before usb-tablet, virtio-vga present)
+    let devices = find_all_flag_values(&no_kvm_args.args, "-device");
+    assert!(devices.contains(&"qemu-xhci"));
+    assert!(devices.contains(&"usb-tablet"));
+    assert!(devices.contains(&"virtio-vga"));
+    let xhci_pos = devices.iter().position(|d| *d == "qemu-xhci").unwrap();
+    let tablet_pos = devices.iter().position(|d| *d == "usb-tablet").unwrap();
+    assert!(
+        xhci_pos < tablet_pos,
+        "qemu-xhci must appear before usb-tablet"
+    );
+
+    // No unattached memory-backend-ram and no -pidfile
+    assert!(
+        !no_kvm_args
+            .args
+            .iter()
+            .any(|a| a.contains("memory-backend-ram")),
+        "unattached memory-backend-ram must not be present"
+    );
+    assert!(
+        !no_kvm_args.args.iter().any(|a| a == "-pidfile"),
+        "-pidfile must not be passed to QEMU"
+    );
+
+    // BIOS has no pflash drives
+    let drives = find_all_flag_values(&no_kvm_args.args, "-drive");
+    assert!(!drives.iter().any(|d| d.contains("if=pflash")));
+
+    // SPICE display & DisplayInfo populated
+    let display = no_kvm_args
+        .display
+        .as_ref()
+        .expect("display must be populated");
+    assert_eq!(
+        display,
+        &DisplayInfo {
+            protocol: "spice".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: display.port,
+            tls_port: None,
+        }
+    );
+    assert!(display.port > 0);
+    let spice_arg = find_flag_value(&no_kvm_args.args, "-spice").expect("-spice arg required");
+    assert!(spice_arg.contains("disable-ticketing=on"));
+    assert!(spice_arg.contains("addr=127.0.0.1"));
+    assert!(spice_arg.contains(&format!("port={}", display.port)));
+}
+
+#[test]
+fn test_build_qemu_args_uefi_copies_ovmf_vars_to_vm_dir() {
+    let temp = TempDir::new().unwrap();
+    let storage = make_storage(&temp);
+
+    let ovmf_dir = temp.path().join("host-ovmf");
+    fs::create_dir_all(&ovmf_dir).unwrap();
+    let host_code = ovmf_dir.join("OVMF_CODE.fd");
+    let host_vars = ovmf_dir.join("OVMF_VARS.fd");
+    fs::write(&host_code, b"dummy-ovmf-code").unwrap();
+    fs::write(&host_vars, b"dummy-ovmf-vars").unwrap();
+
+    let mut vm = make_test_vm("uefi-vm");
+    vm.firmware = FirmwareType::UEFI;
+    vm.save(&storage).unwrap();
+
+    let qemu_binary = Path::new("/usr/bin/qemu-system-x86_64");
+    let qemu_version = make_qemu_version();
+
+    // Missing OVMF paths must fail for UEFI
+    let missing_ovmf_host = make_host_info(false, false, vec![], vec![]);
+    assert!(build_qemu_args(
+        &vm,
+        qemu_binary,
+        &storage,
+        &qemu_version,
+        &missing_ovmf_host
+    )
+    .is_err());
+
+    // Valid OVMF paths copy OVMF_VARS.fd into vm_dir and pass per-VM copy to QEMU
+    let host_info = make_host_info(
+        false,
+        false,
+        vec![host_code.clone()],
+        vec![host_vars.clone()],
+    );
+    let args = build_qemu_args(&vm, qemu_binary, &storage, &qemu_version, &host_info).unwrap();
+
+    assert_ne!(
+        args.args.first().map(String::as_str),
+        Some("/usr/bin/qemu-system-x86_64")
+    );
+
+    let vm_vars = storage.vm_dir(&vm.id).unwrap().join("OVMF_VARS.fd");
+    assert!(vm_vars.exists(), "per-VM OVMF_VARS.fd copy must be created");
+    assert_eq!(fs::read(&vm_vars).unwrap(), b"dummy-ovmf-vars");
+
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&vm_vars).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let drives = find_all_flag_values(&args.args, "-drive");
+    let code_drive = drives
+        .iter()
+        .find(|d| d.contains("if=pflash") && d.contains("readonly=on"))
+        .expect("readonly OVMF_CODE pflash drive required");
+    assert!(code_drive.contains(host_code.to_string_lossy().as_ref()));
+
+    let vars_drive = drives
+        .iter()
+        .find(|d| d.contains("if=pflash") && !d.contains("readonly=on"))
+        .expect("writable OVMF_VARS pflash drive required");
+    assert!(
+        vars_drive.contains(vm_vars.to_string_lossy().as_ref()),
+        "UEFI must pass per-VM OVMF_VARS.fd path, got: {}",
+        vars_drive
+    );
+    assert!(
+        !vars_drive.contains(host_vars.to_string_lossy().as_ref()),
+        "UEFI must NOT pass host template OVMF_VARS.fd path, got: {}",
+        vars_drive
+    );
+}
+
+#[test]
+fn test_build_qemu_args_cdrom_raw_and_drive_comma_escaping() {
+    let temp = TempDir::new().unwrap();
+    // Use a comma in vms_dir so disk.qcow2 path contains a comma
     let storage = StoragePaths {
         data_dir: temp.path().join("data"),
         config_dir: temp.path().join("config"),
-        vms_dir: temp.path().join("vms"),
+        vms_dir: temp.path().join("vms,special"),
     };
     storage.ensure_dirs().unwrap();
 
-    let vm = make_test_vm("valid-id", &storage);
+    let iso_path = temp.path().join("ubuntu,24=04@amd64.iso");
+    fs::write(&iso_path, b"dummy iso").unwrap();
+
+    let mut vm = make_test_vm("escape-vm");
+    vm.iso_path = Some(iso_path.clone());
+    vm.save(&storage).unwrap();
+
+    let host_info = make_host_info(false, false, vec![], vec![]);
+    let args = build_qemu_args(
+        &vm,
+        Path::new("/usr/bin/qemu-system-x86_64"),
+        &storage,
+        &make_qemu_version(),
+        &host_info,
+    )
+    .unwrap();
+
+    // -cdrom must preserve raw path with ',', '=', '@' unescaped
+    let cdrom = find_flag_value(&args.args, "-cdrom").expect("-cdrom must be present");
+    assert_eq!(cdrom, iso_path.to_string_lossy().as_ref());
+    assert!(cdrom.contains("ubuntu,24=04@amd64.iso"));
+    assert!(!cdrom.contains(",,"));
+
+    // -drive must escape ',' as ',,'
+    let drives = find_all_flag_values(&args.args, "-drive");
+    let disk_drive = drives
+        .iter()
+        .find(|d| d.contains("format=qcow2"))
+        .expect("qcow2 disk drive must be present");
+    let expected_escaped = vm.disk_path(&storage).to_string_lossy().replace(',', ",,");
+    assert!(
+        disk_drive.contains(&expected_escaped),
+        "expected comma-escaped disk path '{}' in '{}'",
+        expected_escaped,
+        disk_drive
+    );
+    assert!(disk_drive.contains("vms,,special"));
+}
+
+// ---------------------------------------------------------------------------
+// VmLock tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_vm_lock_location_and_exclusivity() {
+    let temp = TempDir::new().unwrap();
+    let storage = make_storage(&temp);
+    let vm_id = "lock-test-vm";
+
+    // Invalid IDs are rejected before creating any lock file
+    assert!(VmLock::acquire(&storage, "../evil").is_err());
+
+    {
+        let _lock = VmLock::acquire(&storage, vm_id).expect("initial lock acquire must succeed");
+
+        // Must NOT create vms/<id>
+        assert!(
+            !storage.vms_dir.join(vm_id).exists(),
+            "VmLock::acquire must not create vms/<id>"
+        );
+
+        #[cfg(unix)]
+        {
+            let lock_file = storage
+                .data_dir
+                .join("locks")
+                .join(format!("{}.lock", vm_id));
+            assert!(
+                lock_file.exists(),
+                "lock file must exist under data_dir/locks/<id>.lock"
+            );
+            let mode = fs::metadata(&lock_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Second acquire while first is held must fail
+            assert!(
+                VmLock::acquire(&storage, vm_id).is_err(),
+                "second acquire must fail while lock is held"
+            );
+        }
+    }
+
+    // Releasing lock allows subsequent acquire to succeed
+    let _lock2 = VmLock::acquire(&storage, vm_id).expect("re-acquire after drop must succeed");
+    assert!(!storage.vms_dir.join(vm_id).exists());
+}
+
+// ---------------------------------------------------------------------------
+// atomic_write tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_atomic_write_create_overwrite_perms_and_cleanup() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("atomic");
+    fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("config.toml");
+
+    // Initial write
+    atomic_write(&target, b"first version").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"first version");
+
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let entries: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(entries, vec!["config.toml".to_string()]);
+
+    // Atomic overwrite
+    atomic_write(&target, b"second version").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"second version");
+
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let entries_after: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        entries_after,
+        vec!["config.toml".to_string()],
+        "atomic_write must leave no leftover temp files"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Validation & security tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_vm_id_validation() {
+    let temp = TempDir::new().unwrap();
+    let storage = make_storage(&temp);
+
+    for valid in ["valid-id", "valid_id", "valid123", &"a".repeat(255)] {
+        assert!(
+            StoragePaths::validate_vm_id(valid).is_ok(),
+            "expected valid vm_id: {}",
+            valid
+        );
+    }
+
+    let vm = make_test_vm("valid-id");
     assert!(vm.save(&storage).is_ok());
 
-    let vm2 = make_test_vm("valid_id", &storage);
+    let vm2 = make_test_vm("valid_id");
     assert!(vm2.save(&storage).is_ok());
 
-    let vm3 = make_test_vm("valid123", &storage);
+    let vm3 = make_test_vm("valid123");
     assert!(vm3.save(&storage).is_ok());
+
+    let too_long = "a".repeat(256);
+    for invalid in ["", "../a", "a/b", "a\\b", "bad id", too_long.as_str()] {
+        assert!(
+            StoragePaths::validate_vm_id(invalid).is_err(),
+            "expected invalid vm_id to be rejected: {:?}",
+            invalid
+        );
+        let bad_vm = make_test_vm(invalid);
+        assert!(
+            bad_vm.save(&storage).is_err(),
+            "save() must reject invalid vm_id: {:?}",
+            invalid
+        );
+    }
+}
+
+#[test]
+fn test_snapshot_name_validation() {
+    let max_valid = "s".repeat(128);
+    for valid in ["clean-install", "snap_1.0", "a", "0.2.0-rc1", &max_valid] {
+        assert!(
+            validate_snapshot_name(valid).is_ok(),
+            "expected valid snapshot name: {:?}",
+            valid
+        );
+    }
+
+    let too_long = "s".repeat(129);
+    for invalid in ["", "-c", "bad name", "a/b", too_long.as_str()] {
+        assert!(
+            validate_snapshot_name(invalid).is_err(),
+            "expected invalid snapshot name to be rejected: {:?}",
+            invalid
+        );
+    }
+}
+
+#[test]
+fn test_save_succeeds_with_deleted_iso_while_validate_iso_fails() {
+    let temp = TempDir::new().unwrap();
+    let storage = make_storage(&temp);
+
+    let iso_file = temp.path().join("installer.iso");
+    fs::write(&iso_file, b"iso-bytes").unwrap();
+
+    let mut vm = make_test_vm("iso-vm");
+    vm.iso_path = Some(iso_file.clone());
+
+    assert!(vm.validate_iso().is_ok());
+    assert!(vm.save(&storage).is_ok());
+
+    // Delete ISO file after creation
+    fs::remove_file(&iso_file).unwrap();
+    assert!(!iso_file.exists());
+
+    // Saving updated VM metadata must still succeed, while validate_iso() fails
+    assert!(vm.save(&storage).is_ok());
+    assert!(vm.validate_iso().is_err());
+}
+
+#[test]
+fn test_identity_profile_default_no_passwordless_sudo() {
+    assert!(!IdentityProfile::default().passwordless_sudo);
+    assert!(!VmConfig::default().identity.passwordless_sudo);
 }
 
 #[test]
@@ -99,8 +734,6 @@ fn test_symlink_rejection() {
     let link = base.join("link");
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
-    // check_path_safety canonicalizes paths, so it resolves symlinks
-    // instead test that validate_no_symlinks (used by vm_dir) rejects symlinks in path components
     let storage = StoragePaths {
         data_dir: temp.path().join("data"),
         config_dir: temp.path().join("config"),
@@ -184,12 +817,10 @@ fn test_cloud_init_generation() {
 
 #[test]
 fn test_password_hashing() {
-    // Test that hashes are generated correctly with random salts
     let hash1 = generate_password_hash("password123").expect("Failed to generate hash");
     let hash2 = generate_password_hash("password123").expect("Failed to generate hash");
     let hash3 = generate_password_hash("different").expect("Failed to generate hash");
 
-    // Each hash should be non-empty and in SHA-512 crypt format ($6$...)
     assert!(!hash1.is_empty());
     assert!(hash1.starts_with("$6$"));
     assert!(!hash2.is_empty());
@@ -197,66 +828,12 @@ fn test_password_hashing() {
     assert!(!hash3.is_empty());
     assert!(hash3.starts_with("$6$"));
 
-    // Same password should produce different hashes (random salt)
     assert_ne!(hash1, hash2);
-
-    // Different passwords should produce different hashes
     assert_ne!(hash1, hash3);
 
-    // Empty password should produce empty string
     assert!(generate_password_hash("")
         .expect("Failed to generate hash")
         .is_empty());
-}
-
-#[test]
-fn test_qemu_args_building() {
-    let temp = TempDir::new().unwrap();
-    let storage = StoragePaths {
-        data_dir: temp.path().join("data"),
-        config_dir: temp.path().join("config"),
-        vms_dir: temp.path().join("vms"),
-    };
-    storage.ensure_dirs().unwrap();
-
-    let vm = make_test_vm("test-vm", &storage);
-    vm.save(&storage).unwrap();
-    create_disk(Path::new("/usr/bin/qemu-img"), &vm.disk_path(&storage), 20).ok();
-
-    let host_info = HostInfo {
-        cpu_cores: 4,
-        total_memory_mb: 16384,
-        available_memory_mb: 8192,
-        kvm_available: true,
-        kvm_accessible: true,
-        qemu_binary: Some(Path::new("/usr/bin/qemu-system-x86_64").to_path_buf()),
-        qemu_img_binary: Some(Path::new("/usr/bin/qemu-img").to_path_buf()),
-        ovmf_code_paths: vec![],
-        ovmf_vars_paths: vec![],
-    };
-
-    let qemu_version = QemuVersion {
-        version: "8.0.0".to_string(),
-        major: 8,
-        minor: 0,
-        patch: 0,
-    };
-
-    let args = build_qemu_args(
-        &vm,
-        Path::new("/usr/bin/qemu-system-x86_64"),
-        &storage,
-        &qemu_version,
-        &host_info,
-    )
-    .unwrap();
-
-    let args_str = args.args.join(" ");
-    #[cfg(target_os = "linux")]
-    assert!(args_str.contains("-enable-kvm") || args_str.contains("accel=kvm"));
-    assert!(args_str.contains("virtio-net-pci"));
-    assert!(args_str.contains("qcow2"));
-    assert!(args_str.contains("qmp"));
 }
 
 #[test]

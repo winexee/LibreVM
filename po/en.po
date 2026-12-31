@@ -57,7 +57,7 @@ msgstr "Stopped"
 msgid "CPU Cores"
 msgstr "CPU Cores"
 
-#: usr/share/librevm/librevm_gui.py:119
+#: usr/share/librevm/librevm_gui.py:119 usr/share/librevm/librevm_gui.py:480
 msgid "Memory"
 msgstr "Memory"
 
@@ -121,7 +121,7 @@ msgstr "BSD"
 msgid "Other"
 msgstr "Other"
 
-#: usr/share/librevm/librevm_gui.py:273
+#: usr/share/librevm/librevm_gui.py:273 usr/share/librevm/librevm_gui.py:478
 msgid "Firmware"
 msgstr "Firmware"
 
@@ -149,7 +149,7 @@ msgstr "Isolated (No network)"
 msgid "ISO Image (Optional)"
 msgstr "ISO Image (Optional)"
 
-#: usr/share/librevm/librevm_gui.py:286
+#: usr/share/librevm/librevm_gui.py:286 usr/share/librevm/librevm_gui.py:479
 msgid "vCPUs"
 msgstr "vCPUs"
 
@@ -161,7 +161,7 @@ msgstr "Memory (MB)"
 msgid "Disk Size (GB)"
 msgstr "Disk Size (GB)"
 
-#: usr/share/librevm/librevm_gui.py:298
+#: usr/share/librevm/librevm_gui.py:298 usr/share/librevm/librevm_gui.py:484
 msgid "Username"
 msgstr "Username"
 
@@ -173,7 +173,7 @@ msgstr "Password (Optional)"
 msgid "Leave empty for no password"
 msgstr "Leave empty for no password"
 
-#: usr/share/librevm/librevm_gui.py:305
+#: usr/share/librevm/librevm_gui.py:305 usr/share/librevm/librevm_gui.py:485
 msgid "Hostname"
 msgstr "Hostname"
 
@@ -217,7 +217,8 @@ msgstr "Force Stopping..."
 msgid "Snapshots"
 msgstr "Snapshots"
 
-#: usr/share/librevm/librevm_gui.py:381
+#: usr/share/librevm/librevm_gui.py:381 usr/share/librevm/librevm_gui.py:534
+#: usr/share/librevm/librevm_gui.py:596 usr/share/librevm/librevm_gui.py:633
 msgid "Delete"
 msgstr "Delete"
 
@@ -249,18 +250,6 @@ msgstr "Specifications"
 msgid "OS Type"
 msgstr "OS Type"
 
-#: usr/share/librevm/librevm_gui.py:478
-msgid "Firmware"
-msgstr "Firmware"
-
-#: usr/share/librevm/librevm_gui.py:479
-msgid "vCPUs"
-msgstr "vCPUs"
-
-#: usr/share/librevm/librevm_gui.py:480
-msgid "Memory"
-msgstr "Memory"
-
 #: usr/share/librevm/librevm_gui.py:481
 msgid "Disk Size"
 msgstr "Disk Size"
@@ -272,14 +261,6 @@ msgstr "Network"
 #: usr/share/librevm/librevm_gui.py:483
 msgid "ISO"
 msgstr "ISO"
-
-#: usr/share/librevm/librevm_gui.py:484
-msgid "Username"
-msgstr "Username"
-
-#: usr/share/librevm/librevm_gui.py:485
-msgid "Hostname"
-msgstr "Hostname"
 
 #: usr/share/librevm/librevm_gui.py:486
 msgid "None"
@@ -309,13 +290,9 @@ msgstr "Create Snapshot"
 msgid "VM must be stopped to create snapshot"
 msgstr "VM must be stopped to create snapshot"
 
-#: usr/share/librevm/librevm_gui.py:533
+#: usr/share/librevm/librevm_gui.py:533 usr/share/librevm/librevm_gui.py:579
 msgid "Restore"
 msgstr "Restore"
-
-#: usr/share/librevm/librevm_gui.py:534
-msgid "Delete"
-msgstr "Delete"
 
 #: usr/share/librevm/librevm_gui.py:554
 msgid "Enter a name for the snapshot:"
@@ -325,7 +302,7 @@ msgstr "Enter a name for the snapshot:"
 msgid "Snapshot name (e.g., before-update)"
 msgstr "Snapshot name (e.g., before-update)"
 
-#: usr/share/librevm/librevm_gui.py:557
+#: usr/share/librevm/librevm_gui.py:557 usr/share/librevm/librevm_gui.py:632
 msgid "Cancel"
 msgstr "Cancel"
 
@@ -341,10 +318,6 @@ msgstr "Restore Snapshot"
 msgid "Are you sure you want to restore snapshot '{}'? This will revert the VM to that state."
 msgstr "Are you sure you want to restore snapshot '{}'? This will revert the VM to that state."
 
-#: usr/share/librevm/librevm_gui.py:579
-msgid "Restore"
-msgstr "Restore"
-
 #: usr/share/librevm/librevm_gui.py:592
 msgid "Delete Snapshot"
 msgstr "Delete Snapshot"
@@ -352,10 +325,6 @@ msgstr "Delete Snapshot"
 #: usr/share/librevm/librevm_gui.py:593
 msgid "Are you sure you want to delete snapshot '{}'? This action cannot be undone."
 msgstr "Are you sure you want to delete snapshot '{}'? This action cannot be undone."
-
-#: usr/share/librevm/librevm_gui.py:596
-msgid "Delete"
-msgstr "Delete"
 
 #: usr/share/librevm/librevm_gui.py:607
 msgid "VM must be stopped to restore snapshot"
@@ -376,14 +345,6 @@ msgstr "Delete Virtual Machine"
 #: usr/share/librevm/librevm_gui.py:628
 msgid "Are you sure you want to delete '{}'? This action cannot be undone."
 msgstr "Are you sure you want to delete '{}'? This action cannot be undone."
-
-#: usr/share/librevm/librevm_gui.py:632
-msgid "Cancel"
-msgstr "Cancel"
-
-#: usr/share/librevm/librevm_gui.py:633
-msgid "Delete"
-msgstr "Delete"
 
 #: usr/share/librevm/librevm_gui.py:139
 msgid "Created: {}"

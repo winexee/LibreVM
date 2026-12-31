@@ -32,9 +32,11 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Check formatting
-        run: cargo fmt --all --check
+        run: cargo fmt --all -- --check
 
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -53,6 +55,22 @@ jobs:
 
       - name: Run shellcheck
         run: shellcheck --severity=style usr/bin/librevm
+
+  i18n:
+    name: Localization (msgfmt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install gettext
+        run: sudo apt-get update && sudo apt-get install -y gettext
+
+      - name: Check translation catalogs
+        run: |
+          for po in po/*.po; do
+            echo "Checking $po"
+            msgfmt --check --statistics -o /dev/null "$po"
+          done
 
   python:
     name: Python (syntax, tests)
@@ -103,7 +121,7 @@ jobs:
   build:
     name: Build Release
     runs-on: ubuntu-latest
-    needs: [rust, shell, python]
+    needs: [rust, shell, i18n, python]
     steps:
       - uses: actions/checkout@v4
 
@@ -118,12 +136,16 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Build release
         run: cargo build --workspace --release
 
       - name: Verify binary
-        run: ./target/release/librevm-core --json host-info
+        run: |
+          ./target/release/librevm-core --json host-info
+          ./target/release/librevm-core --json list
 
   docker:
     name: Docker Build Test
@@ -138,4 +160,4 @@ jobs:
 
       - name: Test Docker image
         run: |
-          docker run --rm --privileged librevm:test librevm-core --json host-info
+          docker run --rm librevm:test --cli --json host-info

@@ -9,9 +9,9 @@ LibreVM, katmanlı mimari ile geliştirilmiş modern, güvenli ve kullanıcı do
 | Katman | Teknoloji | Sorumluluk |
 |--------|-----------|------------|
 | **Çekirdek** | Rust 1.82+ | KVM/QEMU yönetimi, güvenli depolama, disk/snapshot işlemleri, offline kimlik sağlayıcı |
-| **Masaüstü Arayüzü** | Python 3.10+, GTK4, Libadwaita 1.4+ | Adw.NavigationSplitView tabanlı profesyonel gri/antrasit temalı arayüz |
-| **Sistem Entegrasyonu** | POSIX Shell | Başlatıcı betik, masaüstü girişi, CLI argüman yönlendirme |
-| **Test & CI** | GitHub Actions | `cargo fmt/clippy/test`, `shellcheck`, headless GUI testleri (xvfb/dbus) |
+| **Masaüstü Arayüzü** | Python 3.10+, GTK4, Libadwaita 1.5+ | Adw.NavigationSplitView tabanlı profesyonel gri/antrasit temalı arayüz |
+| **Sistem Entegrasyonu** | POSIX Shell | Başlatıcı betik, masaüstü girişi, uygulama simgesi, CLI argüman yönlendirme |
+| **Test & CI** | GitHub Actions | `cargo fmt/clippy/test`, `shellcheck`, `msgfmt --check`, headless GUI testleri (xvfb/dbus) |
 
 ## ✨ Özellikler
 
@@ -28,7 +28,7 @@ LibreVM, katmanlı mimari ile geliştirilmiş modern, güvenli ve kullanıcı do
 - **Genişletilebilir Sol Navigasyon**: VM listesi, durum rozetleri (Çalışıyor/Durduruldu/Hata), hızlı arama
 - **Sistem Genel Bakış Paneli**: Host KVM durumu, toplam/aktif VM sayısı, canlı CPU/RAM göstergeleri
 - **Çoklu VM Kontrol**: Yeni VM sihirbazı (ISO seçimi, CPU/RAM/Disk kaydırıcıları, ağ izolasyonu, yerel kullanıcı/parola)
-- **Konsol Erişimi**: SPICE/VNC üzerinden `remote-viewer`, `spicy`, `virt-viewer`, `vncviewer` ile "Konsolu Aç" düğmesi
+- **Konsol Erişimi**: SPICE üzerinden `remote-viewer`, `spicy`, `virt-viewer` (VNC için `vncviewer`) ile "Konsolu Aç" düğmesi
 - **Snapshot Yönetimi**: Oluştur/Geri Yükle/Sil düğmeleri, onay diyaloğu, yalnızca durdurulmuş VM'lerde etkin
 - **Tema & Dil**: Açık/Koyu/Sistem teması (`Adw.StyleManager`); Türkçe/İngilizce anlık dil geçişi (`gettext`)
 - **Arka Plan İş Parçacıkları**: Uzun süreli işlemlerde arayüz donmaz (`threading` + `GLib.idle_add`), anlaşılır hata toast'ları
@@ -51,15 +51,19 @@ cargo build --release --workspace
 
 ### Debian/Ubuntu (.deb)
 ```bash
-# Paketleme dizini: packaging/deb/
-# Bağımlılıklar: python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, qemu-system-x86, qemu-utils, ovmf, xorriso, dbus, xdg-utils
+# Paketleme dizini: packaging/deb/ (dpkg-buildpackage öncesi kök dizine debian/ olarak kopyalayın veya sembolik bağ oluşturun)
+ln -s packaging/deb debian
+dpkg-buildpackage -us -uc
+# Çalışma zamanı bağımlılıkları: python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.5), qemu-system-x86, qemu-utils, ovmf, xorriso, dbus, xdg-utils
+# Derleme bağımlılıkları: cargo, rustc, gettext, debhelper-compat (= 13)
 # Önerilen: virt-viewer | spice-client-gtk | remote-viewer | tigervnc-viewer
 ```
 
 ### Arch Linux (PKGBUILD)
 ```bash
 # Paketleme dizini: packaging/arch/
-# Bağımlılıklar: python, python-gobject, gtk4, libadwaita, qemu-system-x86, qemu-utils, ovmf, xorriso, dbus, xdg-utils
+# Çalışma zamanı bağımlılıkları: python, python-gobject, gtk4, libadwaita>=1.5, qemu-system-x86, qemu-utils, ovmf, xorriso, dbus, xdg-utils
+# Derleme bağımlılıkları: cargo, rust, gettext
 ```
 
 ## 🚀 Kullanım
@@ -68,26 +72,27 @@ cargo build --release --workspace
 # GUI başlat
 librevm
 
-# CLI modu (Rust çekirdeğine doğrudan)
-librevm --cli host-info
-librevm --cli list
-librevm --cli create --name "Ubuntu VM" --os-type linux --vcpus 4 --memory-mb 4096 --disk-size-gb 30 --iso-path /path/to/ubuntu.iso
-librevm --cli start --id <vm-id>
-librevm --cli stop --id <vm-id> [--force]
-librevm --cli delete --id <vm-id>
-librevm --cli snapshot --id <vm-id> create --name "before-update"
-librevm --cli snapshot --id <vm-id> list
-librevm --cli snapshot --id <vm-id> apply --name "before-update"
-librevm --cli snapshot --id <vm-id> delete --name "before-update"
-librevm --cli telemetry --id <vm-id>
+# CLI modu (Rust çekirdeğine doğrudan; --json ile JSON çıktısı)
+librevm --cli --json host-info
+librevm --cli --json list
+librevm --cli --json create --name "Ubuntu VM" --os-type linux --vcpus 4 --memory-mb 4096 --disk-size-gb 30 --iso-path /path/to/ubuntu.iso
+librevm --cli --json start --id <vm-id>
+librevm --cli --json stop --id <vm-id> [--force]
+librevm --cli --json delete --id <vm-id>
+librevm --cli --json snapshot --id <vm-id> create --name "before-update"
+librevm --cli --json snapshot --id <vm-id> list
+librevm --cli --json snapshot --id <vm-id> apply --name "before-update"
+librevm --cli --json snapshot --id <vm-id> delete --name "before-update"
+librevm --cli --json telemetry --id <vm-id>
+librevm --cli --json disk-info --id <vm-id>
 ```
 
 ## 🔧 Geliştirme
 
 ### Gereksinimler
 - Rust 1.82+ (`rustup` önerilir)
-- Python 3.10+ with `gi` (GTK4, Libadwaita)
-- QEMU/KVM, OVMF, xorriso
+- Python 3.10+ ve `gi` (GTK4 4.12+, Libadwaita 1.5+)
+- QEMU/KVM, OVMF, xorriso, `gettext` (`msgfmt`)
 - `shellcheck` (betik linting)
 
 ### Testleri Çalıştırma
@@ -97,18 +102,22 @@ cargo test --workspace
 
 # Python sözdizimi ve birim testleri
 python3 -m py_compile usr/share/librevm/*.py tests/*.py
+python3 -m pytest tests/test_state.py -v
+
+# Çeviri dosyalarının doğrulanması
+for po in po/*.po; do msgfmt --check -o /dev/null "$po"; done
 
 # Shell betik linting
 shellcheck --severity=style usr/bin/librevm
 
 # Headless GUI testleri
-NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- python3 tests/gui_smoke.py
+NO_AT_BRIDGE=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- python3 -m pytest tests/gui_smoke.py -v
 ```
 
 ### Kod Standartları
 ```bash
 # Biçimlendirme kontrolü
-cargo fmt --all --check
+cargo fmt --all -- --check
 
 # Clippy linting (hata olarak)
 cargo clippy --workspace --all-targets -- -D warnings
@@ -132,21 +141,24 @@ librevm/
 │   │   └── hypervisor.rs               # QEMU argümanları, QMP, SPICE, süreç yönetimi
 │   └── tests/integration.rs            # Entegrasyon testleri
 ├── usr/share/librevm/                  # Python GUI modülleri
+│   ├── __init__.py                     # Paket sürümü (0.2.0)
 │   ├── librevm_gui.py                  # Ana GTK4/Libadwaita penceresi
 │   └── librevm_state.py                # Thread-safe durum önbelleği, IPC
 ├── usr/bin/librevm                     # POSIX Shell başlatıcı
 ├── usr/share/applications/librevm.desktop
+├── usr/share/icons/hicolor/scalable/apps/librevm.svg
 ├── tests/
-│   ├── gui_smoke.py                    # Headless GUI duman testleri (13 test)
+│   ├── gui_smoke.py                    # Headless GUI duman testleri
 │   └── test_state.py                   # Python durum birim testleri
 ├── packaging/
 │   ├── deb/                            # Debian/Ubuntu paketleme
-│   │   ├── control, rules, changelog, copyright, compat
-│   │   └── (dpkg-buildpackage ile .deb üretir)
+│   │   ├── control, rules, changelog, copyright
+│   │   └── (debian/ olarak kopyalanıp dpkg-buildpackage ile .deb üretir)
 │   └── arch/PKGBUILD                   # Arch Linux paketleme
 ├── po/
 │   ├── tr.po                           # Türkçe çeviri (gettext)
 │   └── en.po                           # İngilizce şablon
+├── Dockerfile                          # Konteyner derlemesi
 ├── .github/workflows/ci.yml            # GitHub Actions CI
 ├── README.md                           # İngilizce belgeler
 ├── README.tr.md                        # Bu dosya
@@ -184,7 +196,7 @@ MIT Lisansı — detaylar için [LICENSE](LICENSE) dosyasına bakın.
 4. Dalı pushlayın (`git push origin feature/yeni-ozellik`)
 5. Pull Request açın
 
-Kod standartları: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `shellcheck --severity=style usr/bin/librevm`
+Kod standartları: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `shellcheck --severity=style usr/bin/librevm`
 
 ## 📞 İletişim
 

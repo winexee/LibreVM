@@ -1,26 +1,37 @@
 #!/usr/bin/make -f
 # Debian packaging rules for LibreVM
+# Note: Copy or symlink packaging/deb to debian/ at the repository root
+# before running dpkg-buildpackage (e.g., ln -s packaging/deb debian).
 
 %:
-	dh $@ --buildsystem=cargo --with python3
+	dh $@ --with python3
 
 override_dh_auto_build:
 	# Build Rust core
 	cargo build --release --workspace
-	# No Python build needed (interpreted)
+	# Compile gettext localization catalogs
+	for lang in en tr; do \
+		mkdir -p target/locale/$$lang/LC_MESSAGES; \
+		msgfmt --check -o target/locale/$$lang/LC_MESSAGES/librevm.mo po/$$lang.po; \
+	done
 
 override_dh_auto_install:
 	# Install Rust binary
 	install -Dm755 target/release/librevm-core debian/librevm/usr/bin/librevm-core
 	# Install Python GUI
+	install -Dm644 usr/share/librevm/__init__.py debian/librevm/usr/share/librevm/__init__.py
 	install -Dm755 usr/share/librevm/librevm_gui.py debian/librevm/usr/share/librevm/librevm_gui.py
 	install -Dm644 usr/share/librevm/librevm_state.py debian/librevm/usr/share/librevm/librevm_state.py
 	# Install launcher script
 	install -Dm755 usr/bin/librevm debian/librevm/usr/bin/librevm
-	# Install desktop entry
+	# Install desktop entry and icon
 	install -Dm644 usr/share/applications/librevm.desktop debian/librevm/usr/share/applications/librevm.desktop
-	# Install icons (if any)
-	# install -Dm644 data/icons/hicolor/scalable/apps/librevm.svg debian/librevm/usr/share/icons/hicolor/scalable/apps/librevm.svg
+	install -Dm644 usr/share/icons/hicolor/scalable/apps/librevm.svg debian/librevm/usr/share/icons/hicolor/scalable/apps/librevm.svg
+	# Install compiled localization catalogs
+	for lang in en tr; do \
+		install -Dm644 target/locale/$$lang/LC_MESSAGES/librevm.mo \
+			debian/librevm/usr/share/locale/$$lang/LC_MESSAGES/librevm.mo; \
+	done
 
 override_dh_auto_clean:
 	cargo clean

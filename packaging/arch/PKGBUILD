@@ -7,7 +7,7 @@ arch=('x86_64')
 url="https://github.com/winexee/librevm"
 license=('MIT')
 depends=(
-    'python' 'python-gobject' 'gtk4' 'libadwaita'
+    'python' 'python-gobject' 'gtk4' 'libadwaita>=1.5'
     'qemu-system-x86' 'qemu-utils' 'ovmf' 'xorriso'
     'dbus' 'xdg-utils'
 )
@@ -16,13 +16,25 @@ optdepends=(
     'spice-gtk: SPICE console viewer (spicy)'
     'tigervnc: VNC console viewer'
 )
-makedepends=('cargo' 'rust')
+makedepends=('cargo' 'rust' 'gettext')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/winexee/librevm/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')  # Update with actual checksum
 
 build() {
     cd "$pkgname-$pkgver"
-    cargo build --release --workspace
+
+    # Use --locked when Cargo.lock is present in the release tarball; fall back otherwise
+    if [ -f Cargo.lock ]; then
+        cargo build --release --locked --workspace
+    else
+        cargo build --release --workspace
+    fi
+
+    # Compile gettext localization catalogs
+    for lang in en tr; do
+        mkdir -p "target/locale/$lang/LC_MESSAGES"
+        msgfmt --check -o "target/locale/$lang/LC_MESSAGES/librevm.mo" "po/$lang.po"
+    done
 }
 
 package() {
@@ -32,14 +44,22 @@ package() {
     install -Dm755 "target/release/librevm-core" "$pkgdir/usr/bin/librevm-core"
 
     # Install Python GUI modules
+    install -Dm644 "usr/share/librevm/__init__.py" "$pkgdir/usr/share/librevm/__init__.py"
     install -Dm755 "usr/share/librevm/librevm_gui.py" "$pkgdir/usr/share/librevm/librevm_gui.py"
     install -Dm644 "usr/share/librevm/librevm_state.py" "$pkgdir/usr/share/librevm/librevm_state.py"
 
     # Install launcher script
     install -Dm755 "usr/bin/librevm" "$pkgdir/usr/bin/librevm"
 
-    # Install desktop entry
+    # Install desktop entry and icon
     install -Dm644 "usr/share/applications/librevm.desktop" "$pkgdir/usr/share/applications/librevm.desktop"
+    install -Dm644 "usr/share/icons/hicolor/scalable/apps/librevm.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/librevm.svg"
+
+    # Install compiled localization catalogs
+    for lang in en tr; do
+        install -Dm644 "target/locale/$lang/LC_MESSAGES/librevm.mo" \
+            "$pkgdir/usr/share/locale/$lang/LC_MESSAGES/librevm.mo"
+    done
 
     # Install license
     install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

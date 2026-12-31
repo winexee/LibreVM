@@ -15,7 +15,7 @@ librevm (0.2.0-1) unstable; urgency=medium
   * Add Turkish localization (gettext)
   * CI improvements: fix cargo fmt flag, use system Python packages
 
- -- LibreVM Developers <dev@librevm.org>  Wed, 13 Dec 2026 17:00:00 +0000
+ -- LibreVM Developers <dev@librevm.org>  Sun, 13 Dec 2026 17:00:00 +0000
 
 librevm (0.1.0-1) unstable; urgency=medium
 
@@ -31,4 +31,4 @@ librevm (0.1.0-1) unstable; urgency=medium
   * Snapshot support (create/list/apply/delete)
   * JSON CLI interface for Rust-Python communication
 
- -- LibreVM Developers <dev@librevm.org>  Wed, 13 Dec 2026 10:00:00 +0000
+ -- LibreVM Developers <dev@librevm.org>  Sun, 13 Dec 2026 10:00:00 +0000
