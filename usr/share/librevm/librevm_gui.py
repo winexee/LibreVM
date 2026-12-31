@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 import gettext
 import locale
-import os
 import sys
 import threading
 from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 import gi
 gi.require_version('Gtk', '4.0')
@@ -34,6 +34,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         self.state = LibreVMState()
         self.state.add_callback(self._on_state_changed)
+        self._current_detail_vm_id: Optional[str] = None
 
         self._setup_ui()
         self._setup_css()
@@ -89,7 +90,8 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.lang_combo = Gtk.ComboBoxText()
         self.lang_combo.append("en", _("English"))
         self.lang_combo.append("tr", _("Türkçe"))
-        self.lang_combo.set_active_id(locale.getlocale()[0][:2] if locale.getlocale()[0] else "en")
+        current_locale = (locale.getlocale()[0] or "en")[:2].lower()
+        self.lang_combo.set_active_id(current_locale if current_locale in ("en", "tr") else "en")
         self.lang_combo.connect("changed", self._on_language_changed)
         footer_box.append(self.lang_combo)
 
@@ -262,8 +264,15 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.content_stack.add_named(self.detail_box, "detail")
 
     def _setup_new_vm_wizard(self) -> None:
-        self.wizard = Adw.NavigationPage()
-        self.wizard.set_title(_("New Virtual Machine"))
+        self.wizard = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        wizard_header = Adw.HeaderBar()
+        wizard_header.set_title_widget(Adw.WindowTitle.new(_("New Virtual Machine"), ""))
+        wizard_back_btn = Gtk.Button.new_from_icon_name("go-previous-symbolic")
+        wizard_back_btn.set_tooltip_text(_("Back to Overview"))
+        wizard_back_btn.connect("clicked", lambda _: self._show_overview())
+        wizard_header.pack_start(wizard_back_btn)
+        self.wizard.append(wizard_header)
 
         wizard_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         wizard_box.set_margin_top(24)
@@ -294,6 +303,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         self.wizard_iso = self._create_entry_row(_("ISO Image (Optional)"), _("Path to ISO file"))
         iso_btn = Gtk.Button.new_from_icon_name("document-open-symbolic")
+        iso_btn.set_valign(Gtk.Align.CENTER)
         iso_btn.connect("clicked", self._on_iso_select)
         self.wizard_iso.add_suffix(iso_btn)
         wizard_box.append(self.wizard_iso)
@@ -331,43 +341,71 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.wizard_hostname = self._create_entry_row(_("Hostname"), "librevm", "librevm")
         wizard_box.append(self.wizard_hostname)
 
+        actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        actions_box.set_halign(Gtk.Align.END)
+
+        cancel_btn = Gtk.Button(label=_("Cancel"))
+        cancel_btn.connect("clicked", lambda _: self._show_overview())
+        actions_box.append(cancel_btn)
+
         create_btn = Gtk.Button(label=_("Create VM"))
         create_btn.add_css_class("suggested-action")
-        create_btn.set_halign(Gtk.Align.END)
         create_btn.connect("clicked", self._on_create_vm)
-        wizard_box.append(create_btn)
+        actions_box.append(create_btn)
+        wizard_box.append(actions_box)
 
-        self.wizard.set_child(wizard_box)
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_child(wizard_box)
+        scrolled.set_vexpand(True)
+        self.wizard.append(scrolled)
+
         self.content_stack.add_named(self.wizard, "wizard")
 
     def _create_entry_row(self, title: str, placeholder: str = "", text: str = "") -> Adw.ActionRow:
-        """Create an entry row with placeholder support (workaround for Adw 1.9)."""
+        """Create an entry row with placeholder support."""
         row = Adw.ActionRow()
         row.set_title(title)
-        row.set_activatable_widget(None)
 
         entry = Gtk.Entry()
         entry.set_hexpand(True)
+        entry.set_valign(Gtk.Align.CENTER)
         entry.set_text(text)
         if placeholder:
             entry.props.placeholder_text = placeholder
 
         row.add_suffix(entry)
+        row.set_activatable_widget(entry)
+        row.entry = entry
         return row
 
     def _create_password_entry_row(self, title: str, placeholder: str = "") -> Adw.ActionRow:
         """Create a password entry row with placeholder support."""
         row = Adw.ActionRow()
         row.set_title(title)
-        row.set_activatable_widget(None)
 
         entry = Gtk.PasswordEntry()
         entry.set_hexpand(True)
+        entry.set_valign(Gtk.Align.CENTER)
         if placeholder:
             entry.props.placeholder_text = placeholder
 
         row.add_suffix(entry)
+        row.set_activatable_widget(entry)
+        row.entry = entry
         return row
+
+    def _get_entry_text(self, row: Adw.ActionRow) -> str:
+        """Read text from an entry or password entry row."""
+        entry = getattr(row, "entry", None)
+        if entry is not None:
+            return entry.get_text()
+        return ""
+
+    def _set_entry_text(self, row: Adw.ActionRow, text: str) -> None:
+        """Set text on an entry or password entry row."""
+        entry = getattr(row, "entry", None)
+        if entry is not None:
+            entry.set_text(text)
 
     def _setup_css(self) -> None:
         css = b"""
@@ -387,20 +425,28 @@ class LibreVMWindow(Adw.ApplicationWindow):
         )
 
     def _on_state_changed(self) -> None:
-        GLib.idle_add(self._update_ui)
+        self._update_ui()
 
     def _update_ui(self) -> None:
         self._update_overview()
         self._update_vm_list()
 
     def _update_overview(self) -> None:
-        if not self.state.host_info:
-            return
+        vms = self.state.get_all_vms()
+        total = len(vms)
+        running = sum(1 for vm in vms if vm.status == VmStatus.RUNNING)
+        stopped = sum(1 for vm in vms if vm.status == VmStatus.STOPPED)
+
+        self._update_stat_card(self.total_vms_card, str(total))
+        self._update_stat_card(self.running_vms_card, str(running))
+        self._update_stat_card(self.stopped_vms_card, str(stopped))
 
         hi = self.state.host_info
+        if not hi:
+            return
 
-        kvm_text = _("Available") if hi.kvm_available else _("Not Available")
-        kvm_accessible = _("Accessible") if hi.kvm_accessible else _("Not Accessible")
+        for css_class in ("success", "warning", "error"):
+            self.kvm_status_icon.remove_css_class(css_class)
 
         if hi.kvm_available and hi.kvm_accessible:
             self.kvm_status_icon.set_from_icon_name("emblem-ok-symbolic")
@@ -418,18 +464,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
             self.kvm_status_title.set_text(_("KVM Not Available"))
             self.kvm_status_subtitle.set_text(_("Enable virtualization in BIOS/UEFI and ensure KVM module is loaded"))
 
-        vms = self.state.get_all_vms()
-        total = len(vms)
-        running = sum(1 for vm in vms if vm.status == VmStatus.RUNNING)
-        stopped = sum(1 for vm in vms if vm.status == VmStatus.STOPPED)
-
-        self._update_stat_card(self.total_vms_card, str(total))
-        self._update_stat_card(self.running_vms_card, str(running))
-        self._update_stat_card(self.stopped_vms_card, str(stopped))
-
         self._update_stat_card(self.cpu_card, str(hi.cpu_cores))
         self._update_stat_card(self.memory_card, f"{hi.available_memory_mb // 1024} GB / {hi.total_memory_mb // 1024} GB")
-        self._update_stat_card(self.kvm_card, _("Yes" if hi.kvm_available else "No"))
+        self._update_stat_card(self.kvm_card, _("Yes") if hi.kvm_available else _("No"))
 
     def _update_stat_card(self, card: Gtk.Box, value: str) -> None:
         value_label = getattr(card, "value_label", None)
@@ -438,7 +475,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
     def _update_vm_list(self) -> None:
         selected_row = self.vm_list_box.get_selected_row()
-        selected_id = selected_row.get_child().vm_id if selected_row and hasattr(selected_row.get_child(), 'vm_id') else None
+        selected_id = getattr(selected_row, "vm_id", None) if selected_row else None
 
         children = list(self.vm_list_box)
         for child in children:
@@ -461,6 +498,8 @@ class LibreVMWindow(Adw.ApplicationWindow):
             empty_label.set_margin_top(48)
             empty_label.set_margin_bottom(48)
             self.vm_list_box.append(empty_label)
+        elif self.search_entry.get_text():
+            self._on_search_changed(self.search_entry)
 
     def _create_vm_row(self, vm: VmConfig) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow()
@@ -530,13 +569,8 @@ class LibreVMWindow(Adw.ApplicationWindow):
         if not vm:
             return
 
-        self.detail_header.set_title_widget(Adw.WindowTitle.new(vm.name, vm.id[:8]))
-
-        children = list(self.detail_content)
-        for child in children:
-            self.detail_content.remove(child)
-
-        self._build_vm_detail(vm)
+        self._current_detail_vm_id = vm_id
+        self._refresh_vm_detail(vm_id)
         self.content_stack.set_visible_child_name("detail")
 
     def _build_vm_detail(self, vm: VmConfig) -> None:
@@ -656,39 +690,40 @@ class LibreVMWindow(Adw.ApplicationWindow):
         return icons.get(status, "dialog-question-symbolic")
 
     def _show_overview(self) -> None:
+        self._current_detail_vm_id = None
         self.content_stack.set_visible_child_name("overview")
         self.vm_list_box.unselect_all()
 
     def _on_new_vm(self, _button: Gtk.Button) -> None:
+        self._current_detail_vm_id = None
         self._reset_wizard()
         self.content_stack.set_visible_child_name("wizard")
 
     def _on_language_changed(self, combo: Gtk.ComboBoxText) -> None:
-        """Change the application language."""
+        """Change the application language safely using gettext.translation."""
         lang = combo.get_active_id()
         if lang:
-            # Set the language for gettext
-            gettext.bindtextdomain(TRANSLATION_DOMAIN, str(Path(__file__).parent.parent.parent / "po"))
-            gettext.textdomain(TRANSLATION_DOMAIN)
-            # Change locale
-            locale.setlocale(locale.LC_ALL, f"{lang}.UTF-8")
-            # Refresh UI to apply new language
+            setup_gettext(lang)
+            self.set_title(_("LibreVM"))
             self._update_ui()
-            # Note: Full language change requires app restart in GTK
-            # This is a basic implementation - for full support, restart is needed
+            if (
+                self._current_detail_vm_id
+                and self.content_stack.get_visible_child_name() == "detail"
+            ):
+                self._refresh_vm_detail(self._current_detail_vm_id)
 
     def _reset_wizard(self) -> None:
-        self.wizard_name.set_text("")
+        self._set_entry_text(self.wizard_name, "")
         self.wizard_os_type.set_selected(0)
         self.wizard_firmware.set_selected(0)
         self.wizard_network.set_selected(0)
-        self.wizard_iso.set_text("")
+        self._set_entry_text(self.wizard_iso, "")
         self.wizard_vcpus.set_value(2)
         self.wizard_memory.set_value(2048)
         self.wizard_disk.set_value(20)
-        self.wizard_username.set_text("user")
-        self.wizard_password.set_text("")
-        self.wizard_hostname.set_text("librevm")
+        self._set_entry_text(self.wizard_username, "user")
+        self._set_entry_text(self.wizard_password, "")
+        self._set_entry_text(self.wizard_hostname, "librevm")
 
     def _on_iso_select(self, _button: Gtk.Button) -> None:
         dialog = Gtk.FileDialog.new()
@@ -706,26 +741,14 @@ class LibreVMWindow(Adw.ApplicationWindow):
         try:
             file = dialog.open_finish(result)
             if file:
-                self.wizard_iso.set_text(file.get_path())
+                path = file.get_path()
+                if path:
+                    self._set_entry_text(self.wizard_iso, path)
         except GLib.Error:
             pass
 
     def _on_create_vm(self, _button: Gtk.Button) -> None:
-        def get_entry_text(action_row: Adw.ActionRow) -> str:
-            """Get text from the entry widget inside an ActionRow."""
-            child = action_row.get_child()
-            if isinstance(child, Gtk.Entry):
-                return child.get_text()
-            return ""
-
-        def get_password_text(action_row: Adw.ActionRow) -> str:
-            """Get text from the password entry widget inside an ActionRow."""
-            child = action_row.get_child()
-            if isinstance(child, Gtk.PasswordEntry):
-                return child.get_text()
-            return ""
-
-        name = get_entry_text(self.wizard_name).strip()
+        name = self._get_entry_text(self.wizard_name).strip()
         if not name:
             self._show_error(_("Please enter a name for the VM"))
             return
@@ -745,7 +768,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
             if vm_id:
                 self._show_overview()
             else:
-                self._show_error(_("Failed to create VM"))
+                error = self.state.get_last_error()
+                msg = _("Failed to create VM: {}").format(error) if error else _("Failed to create VM")
+                self._show_error(msg)
 
         self.state.create_vm(
             name=name,
@@ -755,10 +780,10 @@ class LibreVMWindow(Adw.ApplicationWindow):
             disk_size_gb=int(self.wizard_disk.get_value()),
             network_mode=network_modes[self.wizard_network.get_selected()],
             firmware=firmware_types[self.wizard_firmware.get_selected()],
-            iso_path=get_entry_text(self.wizard_iso) or None,
-            username=get_entry_text(self.wizard_username).strip() or "user",
-            password=get_password_text(self.wizard_password),
-            hostname=get_entry_text(self.wizard_hostname).strip() or "librevm",
+            iso_path=self._get_entry_text(self.wizard_iso).strip() or None,
+            username=self._get_entry_text(self.wizard_username).strip() or "user",
+            password=self._get_entry_text(self.wizard_password),
+            hostname=self._get_entry_text(self.wizard_hostname).strip() or "librevm",
             callback=on_create_done,
         )
 
@@ -766,37 +791,47 @@ class LibreVMWindow(Adw.ApplicationWindow):
         button.set_sensitive(False)
         button.set_label(_("Starting..."))
 
-        def on_done():
+        def on_done(success: bool, error: Optional[str]) -> None:
             button.set_sensitive(True)
             button.set_label(_("Start"))
-            self._refresh_vm_detail(vm_id)
+            if (
+                self._current_detail_vm_id == vm_id
+                and self.content_stack.get_visible_child_name() == "detail"
+            ):
+                self._refresh_vm_detail(vm_id)
+            if not success:
+                msg = _("Failed to start VM: {}").format(error) if error else _("Failed to start VM")
+                self._show_error(msg)
 
-        self.state.start_vm(vm_id)
-        # Poll for status update
-        GLib.timeout_add_seconds(2, on_done)
+        self.state.start_vm(vm_id, callback=on_done)
 
     def _on_stop_vm(self, vm_id: str, force: bool, button: Gtk.Button) -> None:
         button.set_sensitive(False)
         button.set_label(_("Stopping...") if not force else _("Force Stopping..."))
 
-        def on_done():
+        def on_done(success: bool, error: Optional[str]) -> None:
             button.set_sensitive(True)
             button.set_label(_("Stop") if not force else _("Force Stop"))
-            self._refresh_vm_detail(vm_id)
+            if (
+                self._current_detail_vm_id == vm_id
+                and self.content_stack.get_visible_child_name() == "detail"
+            ):
+                self._refresh_vm_detail(vm_id)
+            if not success:
+                msg = _("Failed to stop VM: {}").format(error) if error else _("Failed to stop VM")
+                self._show_error(msg)
 
-        self.state.stop_vm(vm_id, force=force)
-        # Poll for status update
-        GLib.timeout_add_seconds(2, on_done)
+        self.state.stop_vm(vm_id, force=force, callback=on_done)
 
     def _on_open_console(self, vm_id: str, button: Gtk.Button) -> None:
         button.set_sensitive(False)
         button.set_label(_("Opening..."))
 
-        def on_done(success: bool):
+        def on_done(success: bool) -> None:
             button.set_sensitive(True)
             button.set_label(_("Open Console"))
             if not success:
-                self._show_error(_("Failed to open console. Ensure a SPICE/VNC viewer is installed (remote-viewer, spicy, virt-viewer, or vncviewer)."))
+                self._show_error(_("Failed to open console. Ensure a compatible SPICE viewer (remote-viewer, spicy, virt-viewer) or VNC viewer (vncviewer) is installed."))
 
         def worker():
             success = self.state.open_console(vm_id)
@@ -805,10 +840,18 @@ class LibreVMWindow(Adw.ApplicationWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def _refresh_vm_detail(self, vm_id: str) -> bool:
-        """Refresh the VM detail view. Returns False to not repeat the timeout."""
+        """Refresh the VM detail view without duplicating widgets."""
         vm = self.state.get_vm(vm_id)
-        if vm:
-            self._build_vm_detail(vm)
+        if not vm:
+            if self._current_detail_vm_id == vm_id:
+                self._show_overview()
+            return False
+
+        self.detail_header.set_title_widget(Adw.WindowTitle.new(vm.name, vm.id[:8]))
+        children = list(self.detail_content)
+        for child in children:
+            self.detail_content.remove(child)
+        self._build_vm_detail(vm)
         return False
 
     def _show_snapshots(self, vm: VmConfig) -> None:
@@ -861,12 +904,16 @@ class LibreVMWindow(Adw.ApplicationWindow):
         restore_btn = Gtk.Button(label=_("Restore"))
         restore_btn.add_css_class("suggested-action")
         restore_btn.set_sensitive(False)
+        if vm.status != VmStatus.STOPPED:
+            restore_btn.set_tooltip_text(_("VM must be stopped to restore snapshot"))
         restore_btn.connect("clicked", lambda _: self._on_restore_snapshot(vm, main_box))
         action_box.append(restore_btn)
 
         delete_btn = Gtk.Button(label=_("Delete"))
         delete_btn.add_css_class("destructive-action")
         delete_btn.set_sensitive(False)
+        if vm.status != VmStatus.STOPPED:
+            delete_btn.set_tooltip_text(_("VM must be stopped to delete snapshot"))
         delete_btn.connect("clicked", lambda _: self._on_delete_snapshot(vm, main_box))
         action_box.append(delete_btn)
 
@@ -883,6 +930,21 @@ class LibreVMWindow(Adw.ApplicationWindow):
         main_box.close_btn = close_btn
         main_box.create_btn = create_btn
 
+        def on_row_selected(_listbox: Gtk.ListBox, row: Optional[Gtk.ListBoxRow]) -> None:
+            has_selection = row is not None and hasattr(row, "snapshot_name")
+            is_stopped = main_box.vm.status == VmStatus.STOPPED
+            main_box.restore_btn.set_sensitive(has_selection and is_stopped)
+            main_box.delete_btn.set_sensitive(has_selection and is_stopped)
+
+            if not is_stopped:
+                main_box.restore_btn.set_tooltip_text(_("VM must be stopped to restore snapshot"))
+                main_box.delete_btn.set_tooltip_text(_("VM must be stopped to delete snapshot"))
+            else:
+                main_box.restore_btn.set_tooltip_text(None)
+                main_box.delete_btn.set_tooltip_text(None)
+
+        self.snapshot_list_box.connect("row-selected", on_row_selected)
+
         # Load snapshots
         def on_snapshots_loaded(snapshots: List[Dict[str, Any]]) -> None:
             self._populate_snapshot_list(snapshots, main_box)
@@ -897,6 +959,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
         for child in children:
             self.snapshot_list_box.remove(child)
 
+        dialog_box.restore_btn.set_sensitive(False)
+        dialog_box.delete_btn.set_sensitive(False)
+
         if not snapshots:
             empty_label = Gtk.Label(label=_("No snapshots yet. Create one to save VM state."))
             empty_label.add_css_class("dim-label")
@@ -905,8 +970,6 @@ class LibreVMWindow(Adw.ApplicationWindow):
             empty_label.set_margin_top(48)
             empty_label.set_margin_bottom(48)
             self.snapshot_list_box.append(empty_label)
-            dialog_box.restore_btn.set_sensitive(False)
-            dialog_box.delete_btn.set_sensitive(False)
             return
 
         for snap in snapshots:
@@ -943,19 +1006,6 @@ class LibreVMWindow(Adw.ApplicationWindow):
             row.set_child(box)
             self.snapshot_list_box.append(row)
 
-        # Enable/disable action buttons based on selection
-        def on_row_selected(_listbox, row):
-            has_selection = row is not None
-            dialog_box.restore_btn.set_sensitive(has_selection and dialog_box.vm.status == VmStatus.STOPPED)
-            dialog_box.delete_btn.set_sensitive(has_selection)
-
-            if has_selection and dialog_box.vm.status != VmStatus.STOPPED:
-                dialog_box.restore_btn.set_tooltip_text(_("VM must be stopped to restore snapshot"))
-            elif has_selection:
-                dialog_box.restore_btn.set_tooltip_text(None)
-
-        self.snapshot_list_box.connect("row-selected", on_row_selected)
-
     def _on_create_snapshot(self, vm: VmConfig, dialog_box: Gtk.Box) -> None:
         """Create a new snapshot."""
         # Show a dialog to enter snapshot name
@@ -977,15 +1027,24 @@ class LibreVMWindow(Adw.ApplicationWindow):
         def on_response(dialog, response):
             if response == "create":
                 name = entry.get_text().strip()
-                if name:
-                    def on_created():
-                        self._close_snapshot_dialog(dialog_box)
-                        self._show_snapshots(vm)  # Refresh
+                if not name:
+                    self._show_error(_("Please enter a snapshot name"))
+                    return
 
-                    self.state.create_snapshot(vm.id, name)
+                def on_created(success: bool, error: Optional[str]) -> None:
+                    if success:
+                        self.state.list_snapshots(
+                            vm.id,
+                            callback=lambda snaps: self._populate_snapshot_list(snaps, dialog_box),
+                        )
+                    else:
+                        msg = _("Failed to create snapshot: {}").format(error) if error else _("Failed to create snapshot")
+                        self._show_error(msg)
+
+                self.state.create_snapshot(vm.id, name, callback=on_created)
 
         dialog.connect("response", on_response)
-        dialog.present(self)
+        dialog.present()
 
     def _on_restore_snapshot(self, vm: VmConfig, dialog_box: Gtk.Box) -> None:
         """Restore selected snapshot."""
@@ -1008,14 +1067,22 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         def on_response(dialog, response):
             if response == "restore":
-                def on_restored():
-                    self._close_snapshot_dialog(dialog_box)
-                    self._refresh_vm_detail(vm.id)
+                def on_restored(success: bool, error: Optional[str]) -> None:
+                    if success:
+                        self._close_snapshot_dialog(dialog_box)
+                        if (
+                            self._current_detail_vm_id == vm.id
+                            and self.content_stack.get_visible_child_name() == "detail"
+                        ):
+                            self._refresh_vm_detail(vm.id)
+                    else:
+                        msg = _("Failed to restore snapshot: {}").format(error) if error else _("Failed to restore snapshot")
+                        self._show_error(msg)
 
-                self.state.apply_snapshot(vm.id, snap_name)
+                self.state.apply_snapshot(vm.id, snap_name, callback=on_restored)
 
         dialog.connect("response", on_response)
-        dialog.present(self)
+        dialog.present()
 
     def _on_delete_snapshot(self, vm: VmConfig, dialog_box: Gtk.Box) -> None:
         """Delete selected snapshot."""
@@ -1038,14 +1105,20 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         def on_response(dialog, response):
             if response == "delete":
-                def on_deleted():
-                    self._close_snapshot_dialog(dialog_box)
-                    self._show_snapshots(vm)  # Refresh
+                def on_deleted(success: bool, error: Optional[str]) -> None:
+                    if success:
+                        self.state.list_snapshots(
+                            vm.id,
+                            callback=lambda snaps: self._populate_snapshot_list(snaps, dialog_box),
+                        )
+                    else:
+                        msg = _("Failed to delete snapshot: {}").format(error) if error else _("Failed to delete snapshot")
+                        self._show_error(msg)
 
-                self.state.delete_snapshot(vm.id, snap_name)
+                self.state.delete_snapshot(vm.id, snap_name, callback=on_deleted)
 
         dialog.connect("response", on_response)
-        dialog.present(self)
+        dialog.present()
 
     def _close_snapshot_dialog(self, dialog_box: Gtk.Box) -> None:
         """Close the snapshot dialog by finding its parent dialog."""
@@ -1069,12 +1142,16 @@ class LibreVMWindow(Adw.ApplicationWindow):
         dialog.set_close_response("cancel")
         dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.connect("response", self._on_delete_response, vm.id)
-        dialog.present(self)
+        dialog.present()
 
     def _on_delete_response(self, dialog: Adw.MessageDialog, response: str, vm_id: str) -> None:
         if response == "delete":
-            def on_deleted():
-                self._show_overview()
+            def on_deleted(success: bool, error: Optional[str]) -> None:
+                if success:
+                    self._show_overview()
+                else:
+                    msg = _("Failed to delete VM: {}").format(error) if error else _("Failed to delete VM")
+                    self._show_error(msg)
 
             self.state.delete_vm(vm_id, callback=on_deleted)
 
@@ -1083,7 +1160,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         dialog.add_response("ok", _("OK"))
         dialog.set_default_response("ok")
         dialog.set_close_response("ok")
-        dialog.present(self)
+        dialog.present()
 
 
 class LibreVMApp(Adw.Application):
@@ -1096,28 +1173,42 @@ class LibreVMApp(Adw.Application):
         window.present()
 
 
-def setup_gettext() -> None:
-    # Check local po directory first (for development)
-    locale_dir = Path(__file__).parent.parent.parent / "po"
-    if locale_dir.exists():
-        gettext.bindtextdomain(TRANSLATION_DOMAIN, str(locale_dir))
-        gettext.textdomain(TRANSLATION_DOMAIN)
-        return
+_translator: gettext.NullTranslations = gettext.NullTranslations()
 
-    # Check installed locale directory
-    locale_dir = Path(__file__).parent / "locale"
-    if locale_dir.exists():
-        gettext.bindtextdomain(TRANSLATION_DOMAIN, str(locale_dir))
-        gettext.textdomain(TRANSLATION_DOMAIN)
-        return
 
-    # Fallback to system locale
-    gettext.bindtextdomain(TRANSLATION_DOMAIN, "/usr/share/locale")
-    gettext.textdomain(TRANSLATION_DOMAIN)
+def _find_locale_dir(lang: Optional[str] = None) -> Optional[str]:
+    """Locate a compiled gettext locale directory."""
+    candidates = [
+        Path(__file__).parent.parent.parent / "po" / "locale",
+        Path(__file__).parent / "locale",
+        Path("/usr/share/locale"),
+    ]
+    languages = [lang] if lang else None
+    for candidate in candidates:
+        if candidate.is_dir():
+            if gettext.find(TRANSLATION_DOMAIN, localedir=str(candidate), languages=languages):
+                return str(candidate)
+    for candidate in candidates:
+        if candidate.is_dir():
+            return str(candidate)
+    return None
+
+
+def setup_gettext(lang: Optional[str] = None) -> None:
+    """Initialize module-level gettext translation without calling locale.setlocale."""
+    global _translator
+    localedir = _find_locale_dir(lang)
+    languages = [lang] if lang else None
+    _translator = gettext.translation(
+        TRANSLATION_DOMAIN,
+        localedir=localedir,
+        languages=languages,
+        fallback=True,
+    )
 
 
 def _(text: str) -> str:
-    return gettext.gettext(text)
+    return _translator.gettext(text)
 
 
 def main() -> int:

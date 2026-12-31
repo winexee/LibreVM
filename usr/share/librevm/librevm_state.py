@@ -1,10 +1,9 @@
+import inspect
 import json
 import subprocess
 import threading
-import time
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 import gi
 gi.require_version('GLib', '2.0')
@@ -125,29 +124,90 @@ class LibreVMState:
     def __init__(self, core_binary: str = "librevm-core"):
         self.core_binary = core_binary
         self.vms: Dict[str, VmConfig] = {}
-        self.host_info: Optional[HostInfo] = None
+        self._host_info: Optional[HostInfo] = None
+        self._last_error: Optional[str] = None
         self._lock = threading.RLock()
         self._callbacks: List[Callable[[], None]] = []
+
+    @property
+    def host_info(self) -> Optional[HostInfo]:
+        with self._lock:
+            return self._host_info
+
+    @host_info.setter
+    def host_info(self, value: Optional[HostInfo]) -> None:
+        with self._lock:
+            self._host_info = value
+
+    def get_last_error(self) -> Optional[str]:
+        with self._lock:
+            return self._last_error
+
+    def _set_last_error(self, error: Optional[str]) -> None:
+        with self._lock:
+            self._last_error = error
 
     def add_callback(self, callback: Callable[[], None]) -> None:
         with self._lock:
             self._callbacks.append(callback)
 
     def _notify(self) -> None:
-        for callback in self._callbacks:
+        with self._lock:
+            callbacks = list(self._callbacks)
+        for callback in callbacks:
             GLib.idle_add(callback)
 
-    def _run_core_command(self, args: List[str], stdin_input: Optional[str] = None) -> Dict[str, Any]:
+    def _dispatch_result_callback(
+        self,
+        callback: Optional[Callable[..., None]],
+        success: bool,
+        error: Optional[str] = None,
+    ) -> None:
+        """Invoke a result callback on the GLib main loop.
+
+        Supports both (success: bool, error: Optional[str]) callbacks and legacy
+        zero-argument callbacks (invoked only on success).
+        """
+        if not callback:
+            return
+        try:
+            sig = inspect.signature(callback)
+            positional = [
+                p for p in sig.parameters.values()
+                if p.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
+            has_varargs = any(
+                p.kind == inspect.Parameter.VAR_POSITIONAL
+                for p in sig.parameters.values()
+            )
+            if not has_varargs and len(positional) == 0:
+                if success:
+                    GLib.idle_add(callback)
+                return
+        except (TypeError, ValueError):
+            pass
+        GLib.idle_add(callback, success, error)
+
+    def _run_core_command(
+        self,
+        args: List[str],
+        stdin_input: Optional[str] = None,
+        timeout: int = 30,
+    ) -> Dict[str, Any]:
         try:
             result = subprocess.run(
                 [self.core_binary] + args,
                 input=stdin_input,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=timeout,
             )
             if result.returncode != 0:
-                raise RuntimeError(f"Command failed: {result.stderr}")
+                stderr = (result.stderr or result.stdout or f"exit code {result.returncode}").strip()
+                raise RuntimeError(f"Command failed: {stderr}")
             return json.loads(result.stdout)
         except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError) as e:
             raise RuntimeError(f"Failed to execute core command: {e}")
@@ -156,6 +216,13 @@ class LibreVMState:
         def worker():
             try:
                 data = self._run_core_command(["host-info"])
+                raw_qemu_version = data.get("qemu_version")
+                if isinstance(raw_qemu_version, dict):
+                    qemu_version = raw_qemu_version.get("version", "")
+                elif isinstance(raw_qemu_version, str):
+                    qemu_version = raw_qemu_version
+                else:
+                    qemu_version = ""
                 self.host_info = HostInfo(
                     cpu_cores=data.get("cpu_cores", 0),
                     total_memory_mb=data.get("total_memory_mb", 0),
@@ -164,7 +231,7 @@ class LibreVMState:
                     kvm_accessible=data.get("kvm_accessible", False),
                     qemu_binary=data.get("qemu_binary"),
                     qemu_img_binary=data.get("qemu_img_binary"),
-                    qemu_version=data.get("qemu_version", {}).get("version", ""),
+                    qemu_version=qemu_version,
                     ovmf_code_paths=data.get("ovmf_code_paths", []),
                     ovmf_vars_paths=data.get("ovmf_vars_paths", []),
                 )
@@ -205,121 +272,118 @@ class LibreVMState:
         callback: Optional[Callable[[Optional[str]], None]] = None,
     ) -> Optional[str]:
         """Create a VM. If callback is provided, runs asynchronously and calls callback with VM ID or None on error."""
-        def worker():
+        args = [
+            "create",
+            "--name", name,
+            "--os-type", os_type.value,
+            "--vcpus", str(vcpus),
+            "--memory-mb", str(memory_mb),
+            "--disk-size-gb", str(disk_size_gb),
+            "--network-mode", network_mode.value,
+            "--firmware", firmware.value,
+            "--username", username,
+            "--hostname", hostname,
+        ]
+        if iso_path:
+            args.extend(["--iso-path", iso_path])
+
+        stdin_input = None
+        if password:
+            args.append("--password-stdin")
+            stdin_input = password
+
+        def run_create() -> Optional[str]:
             try:
-                args = [
-                    "create",
-                    "--name", name,
-                    "--os-type", os_type.value,
-                    "--vcpus", str(vcpus),
-                    "--memory-mb", str(memory_mb),
-                    "--disk-size-gb", str(disk_size_gb),
-                    "--network-mode", network_mode.value,
-                    "--firmware", firmware.value,
-                    "--username", username,
-                    "--hostname", hostname,
-                ]
-                if iso_path:
-                    args.extend(["--iso-path", iso_path])
-
-                stdin_input = None
-                if password:
-                    args.append("--password-stdin")
-                    stdin_input = password
-
-                data = self._run_core_command(args, stdin_input=stdin_input)
+                data = self._run_core_command(args, stdin_input=stdin_input, timeout=60)
                 vm_id = data.get("id", "")
-                if vm_id:
-                    self.refresh_vms()
-                if callback:
-                    GLib.idle_add(callback, vm_id if vm_id else None)
-                else:
-                    return vm_id
-            except RuntimeError as e:
-                print(f"Failed to create VM: {e}")
-                if callback:
-                    GLib.idle_add(callback, None)
-
-        if callback:
-            threading.Thread(target=worker, daemon=True).start()
-            return None
-        else:
-            # Synchronous fallback
-            try:
-                args = [
-                    "create",
-                    "--name", name,
-                    "--os-type", os_type.value,
-                    "--vcpus", str(vcpus),
-                    "--memory-mb", str(memory_mb),
-                    "--disk-size-gb", str(disk_size_gb),
-                    "--network-mode", network_mode.value,
-                    "--firmware", firmware.value,
-                    "--username", username,
-                    "--hostname", hostname,
-                ]
-                if iso_path:
-                    args.extend(["--iso-path", iso_path])
-
-                stdin_input = None
-                if password:
-                    args.append("--password-stdin")
-                    stdin_input = password
-
-                data = self._run_core_command(args, stdin_input=stdin_input)
-                vm_id = data.get("id", "")
+                self._set_last_error(None)
                 if vm_id:
                     self.refresh_vms()
                 return vm_id if vm_id else None
             except RuntimeError as e:
                 print(f"Failed to create VM: {e}")
+                self._set_last_error(str(e))
                 return None
 
-    def start_vm(self, vm_id: str) -> None:
+        if callback:
+            def worker():
+                vm_id = run_create()
+                GLib.idle_add(callback, vm_id)
+
+            threading.Thread(target=worker, daemon=True).start()
+            return None
+        return run_create()
+
+    def start_vm(
+        self,
+        vm_id: str,
+        callback: Optional[Callable[[bool, Optional[str]], None]] = None,
+    ) -> None:
         def worker():
+            success = False
+            error: Optional[str] = None
             try:
-                self._run_core_command(["start", "--id", vm_id])
+                self._run_core_command(["start", "--id", vm_id], timeout=30)
                 with self._lock:
                     if vm_id in self.vms:
                         self.vms[vm_id].status = VmStatus.RUNNING
+                success = True
             except RuntimeError as e:
+                error = str(e)
                 print(f"Failed to start VM: {e}")
             finally:
                 self._notify()
+                self._dispatch_result_callback(callback, success, error)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def stop_vm(self, vm_id: str, force: bool = False) -> None:
+    def stop_vm(
+        self,
+        vm_id: str,
+        force: bool = False,
+        callback: Optional[Callable[[bool, Optional[str]], None]] = None,
+    ) -> None:
         def worker():
+            success = False
+            error: Optional[str] = None
             try:
                 args = ["stop", "--id", vm_id]
                 if force:
                     args.append("--force")
-                self._run_core_command(args)
+                cmd_timeout = 30 if force else 45
+                self._run_core_command(args, timeout=cmd_timeout)
                 with self._lock:
                     if vm_id in self.vms:
                         self.vms[vm_id].status = VmStatus.STOPPED
+                success = True
             except RuntimeError as e:
+                error = str(e)
                 print(f"Failed to stop VM: {e}")
             finally:
                 self._notify()
+                self._dispatch_result_callback(callback, success, error)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def delete_vm(
-        self, vm_id: str, callback: Optional[Callable[[], None]] = None
+        self,
+        vm_id: str,
+        callback: Optional[Callable[..., None]] = None,
     ) -> None:
         def worker():
+            success = False
+            error: Optional[str] = None
             try:
-                self._run_core_command(["delete", "--id", vm_id])
+                self._run_core_command(["delete", "--id", vm_id], timeout=30)
                 with self._lock:
                     self.vms.pop(vm_id, None)
-                if callback:
-                    GLib.idle_add(callback)
+                success = True
             except RuntimeError as e:
+                error = str(e)
                 print(f"Failed to delete VM: {e}")
             finally:
                 self._notify()
+                self._dispatch_result_callback(callback, success, error)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -335,14 +399,27 @@ class LibreVMState:
         with self._lock:
             return list(self.vms.values())
 
-    def create_snapshot(self, vm_id: str, name: str) -> None:
+    def create_snapshot(
+        self,
+        vm_id: str,
+        name: str,
+        callback: Optional[Callable[[bool, Optional[str]], None]] = None,
+    ) -> None:
         def worker():
+            success = False
+            error: Optional[str] = None
             try:
-                self._run_core_command(["snapshot", "--id", vm_id, "create", "--name", name])
+                self._run_core_command(
+                    ["snapshot", "--id", vm_id, "create", "--name", name],
+                    timeout=60,
+                )
+                success = True
             except RuntimeError as e:
+                error = str(e)
                 print(f"Failed to create snapshot: {e}")
             finally:
                 self._notify()
+                self._dispatch_result_callback(callback, success, error)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -374,25 +451,51 @@ class LibreVMState:
                 print(f"Failed to list snapshots: {e}")
                 return []
 
-    def apply_snapshot(self, vm_id: str, name: str) -> None:
+    def apply_snapshot(
+        self,
+        vm_id: str,
+        name: str,
+        callback: Optional[Callable[[bool, Optional[str]], None]] = None,
+    ) -> None:
         def worker():
+            success = False
+            error: Optional[str] = None
             try:
-                self._run_core_command(["snapshot", "--id", vm_id, "apply", "--name", name])
+                self._run_core_command(
+                    ["snapshot", "--id", vm_id, "apply", "--name", name],
+                    timeout=60,
+                )
+                success = True
             except RuntimeError as e:
+                error = str(e)
                 print(f"Failed to apply snapshot: {e}")
             finally:
                 self._notify()
+                self._dispatch_result_callback(callback, success, error)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def delete_snapshot(self, vm_id: str, name: str) -> None:
+    def delete_snapshot(
+        self,
+        vm_id: str,
+        name: str,
+        callback: Optional[Callable[[bool, Optional[str]], None]] = None,
+    ) -> None:
         def worker():
+            success = False
+            error: Optional[str] = None
             try:
-                self._run_core_command(["snapshot", "--id", vm_id, "delete", "--name", name])
+                self._run_core_command(
+                    ["snapshot", "--id", vm_id, "delete", "--name", name],
+                    timeout=60,
+                )
+                success = True
             except RuntimeError as e:
+                error = str(e)
                 print(f"Failed to delete snapshot: {e}")
             finally:
                 self._notify()
+                self._dispatch_result_callback(callback, success, error)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -411,7 +514,7 @@ class LibreVMState:
             return {}
 
     def open_console(self, vm_id: str) -> bool:
-        """Open the VM console using available viewer (remote-viewer, spicy, virt-viewer, vncviewer)."""
+        """Open the VM console using an available viewer matching the display protocol."""
         try:
             # Get telemetry to find display info
             telemetry = self.get_telemetry(vm_id)
@@ -420,20 +523,25 @@ class LibreVMState:
                 print("No display info available for VM")
                 return False
 
-            protocol = display.get("protocol", "spice")
+            protocol = (display.get("protocol") or "spice").lower()
             host = display.get("host", "127.0.0.1")
             port = display.get("port", 5900)
 
-            # Build SPICE URI
-            spice_uri = f"spice://{host}:{port}"
-
-            # Try available viewers in order of preference
-            viewers = [
-                ["remote-viewer", spice_uri],
-                ["spicy", "--uri", spice_uri],
-                ["virt-viewer", "--connect", spice_uri],
-                ["vncviewer", f"{host}:{port - 5900}"],  # VNC display number
-            ]
+            if protocol == "spice":
+                spice_uri = f"spice://{host}:{port}"
+                viewers = [
+                    ["remote-viewer", spice_uri],
+                    ["spicy", "--uri", spice_uri],
+                    ["virt-viewer", "--connect", spice_uri],
+                ]
+            elif protocol == "vnc":
+                vnc_target = f"{host}:{port - 5900}" if port >= 5900 else f"{host}::{port}"
+                viewers = [
+                    ["vncviewer", vnc_target],
+                ]
+            else:
+                print(f"Unsupported console display protocol: {protocol}")
+                return False
 
             for viewer_args in viewers:
                 try:
@@ -443,7 +551,10 @@ class LibreVMState:
                 except FileNotFoundError:
                     continue
 
-            print("No suitable console viewer found. Install remote-viewer, spicy, virt-viewer, or vncviewer")
+            if protocol == "spice":
+                print("No suitable SPICE viewer found. Install remote-viewer, spicy, or virt-viewer")
+            else:
+                print("No suitable VNC viewer found. Install vncviewer")
             return False
         except RuntimeError as e:
             print(f"Failed to open console: {e}")
