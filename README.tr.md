@@ -1,17 +1,48 @@
-# LibreVM — Modern Sanal Makine Yöneticisi
+# LibreVM — Modern Sanal Makine Yöneticisi (`v1.0.0`)
 
 [English Version](README.md) | **Türkçe**
 
-LibreVM, katmanlı mimari ile geliştirilmiş modern, güvenli ve kullanıcı dostu bir sanal makine yöneticisidir.
+[![Sürüm: v1.0.0](https://img.shields.io/badge/Release-v1.0.0-1d70b8.svg)](https://github.com/winexee/LibreVM/releases/latest)
+[![Lisans: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+LibreVM, **VMware ESXi Host Client** tarzı arayüzü, Rust tabanlı sanallaştırma çekirdeği ve çevrimdışı `.deb` paketleme desteği ile geliştirilmiş modern, güvenli ve kullanıcı dostu bir sanal makine yöneticisidir.
+
+## ⬇️ İndirme (`v1.0.0`)
+
+Hazır çevrimdışı kurulum paketleri ve doğrulama özetleri [GitHub Releases](https://github.com/winexee/LibreVM/releases/latest) sayfasında yayınlanır:
+
+| Platform | Paket Türü | Doğrudan İndirme |
+|----------|------------|------------------|
+| **Ubuntu 24.04 LTS (x86_64)** | Çevrimdışı `.deb` paketi | [`librevm_1.0.0-1_amd64_ubuntu2404.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.0.0-1_amd64_ubuntu2404.deb) |
+| **Debian 12 Bookworm (x86_64)** | Çevrimdışı `.deb` paketi | [`librevm_1.0.0-1_amd64_debian12.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.0.0-1_amd64_debian12.deb) |
+| **Debian 13 Trixie (x86_64)** | Çevrimdışı `.deb` paketi | [`librevm_1.0.0-1_amd64_debian13.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.0.0-1_amd64_debian13.deb) |
+| **Windows 10/11 (x64)** | Inno Setup kurulumu | [`LibreVM-1.0.0-windows-x64-setup.exe`](https://github.com/winexee/LibreVM/releases/latest/download/LibreVM-1.0.0-windows-x64-setup.exe) |
+| **Doğrulama Özeti** | SHA-256 listesi | [`SHA256SUMS.txt`](https://github.com/winexee/LibreVM/releases/latest/download/SHA256SUMS.txt) |
+
+### Çevrimdışı `.deb` Kurulumu (Linux)
+
+```bash
+# İndirme bütünlüğünü doğrula (isteğe bağlı)
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# Çevrimdışı paketi kur (QEMU/OVMF/xorriso/Libadwaita harici indirme gerektirmez)
+sudo dpkg -i librevm_1.0.0-1_amd64_*.deb
+```
+
+### Paketleme ve Platform Sınırlamaları
+
+- **Çevrimdışı `/opt/librevm` Çalışma Zamanı Paketi:** `.deb` paketleri `librevm-core`, `qemu-system-x86_64`, `qemu-img`, `xorriso`, SPICE istemcisi, OVMF UEFI firmware, QEMU BIOS/ROM verileri, GTK4/Libadwaita/PyGObject kütüphaneleri/typelib'leri ve derlenmiş `.mo` çevirilerini `/opt/librevm` altında taşır.
+- **Paket Dışında Bırakılan Temel Sistem Bileşenleri:** ABI ve sürücü uyumluluğu nedeniyle `libc6`, Linux çekirdeği `/dev/kvm`, ana bilgisayar GPU/OpenGL/Vulkan/X11/Wayland sürücüleri, `dbus` ve sistem `python3` çalışma zamanı hedef işletim sisteminden sağlanır. Debian 12 (Bookworm) Libadwaita 1.2 sunduğu için bazı güncel Libadwaita bileşenleri `>= 1.5` (Ubuntu 24.04 / Debian 13) hedefler.
+- **Windows x64 Durumu:** `LibreVM-1.0.0-windows-x64-setup.exe` paketi `librevm-core.exe`, `librevm.cmd` başlatıcısı (`--cli` / `--gui`), GUI modülleri, uygulama simgesi ve derlenmiş TR/EN çevirilerini içerir. Yerel Windows QEMU+WHPX süreç yaşam döngüsü (`QemuProcess`/QMP/dosya kilidi) ve gömülü Windows GTK4/PyGObject çalışma zamanı geliştirme aşamasındadır; tam özellikli ana platform KVM destekli Linux'tur.
 
 ## 🏗️ Mimari
 
 | Katman | Teknoloji | Sorumluluk |
 |--------|-----------|------------|
 | **Çekirdek** | Rust 1.82+ | KVM/QEMU yönetimi, güvenli depolama, disk/snapshot işlemleri, offline kimlik sağlayıcı |
-| **Masaüstü Arayüzü** | Python 3.10+, GTK4, Libadwaita 1.5+ | Adw.NavigationSplitView tabanlı profesyonel gri/antrasit temalı arayüz |
-| **Sistem Entegrasyonu** | POSIX Shell | Başlatıcı betik, masaüstü girişi, uygulama simgesi, CLI argüman yönlendirme |
-| **Test & CI** | GitHub Actions | `cargo fmt/clippy/test`, `shellcheck`, `msgfmt --check`, headless GUI testleri (xvfb/dbus) |
+| **Masaüstü Arayüzü** | Python 3.10+, GTK4, Libadwaita 1.5+ | VMware ESXi Host Client tarzı arayüz, çoklu VM durum tablosu ve Son Görevler paneli |
+| **Sistem Entegrasyonu** | POSIX Shell / Windows CMD | `/opt/librevm` destekli başlatıcı, masaüstü girişi, uygulama simgesi, CLI yönlendirme |
+| **Test & CI / Release** | GitHub Actions | `cargo fmt/clippy/test`, `shellcheck`, `msgfmt --check`, headless GUI testleri, çevrimdışı `.deb` ve Windows sürüm boru hattı |
 
 ## ✨ Özellikler
 
@@ -24,14 +55,14 @@ LibreVM, katmanlı mimari ile geliştirilmiş modern, güvenli ve kullanıcı do
 - **QEMU Süreç Yönetimi**: Güvenli argüman üretimi, süreç grubu (`setsid`), QMP Unix soketi, temiz ACPI kapatma, zorla durdurma, yetim süreç koruması
 - **JSON CLI**: `librevm-core --json <komut>` ile tipli veri alışverişi (`host-info`, `list`, `create`, `start`, `stop`, `delete`, `snapshot`, `telemetry`)
 
-### Masaüstü Arayüzü (Python GTK4/Libadwaita)
-- **Genişletilebilir Sol Navigasyon**: VM listesi, durum rozetleri (Çalışıyor/Durduruldu/Hata), hızlı arama
-- **Sistem Genel Bakış Paneli**: Host KVM durumu, toplam/aktif VM sayısı, canlı CPU/RAM göstergeleri
-- **Çoklu VM Kontrol**: Yeni VM sihirbazı (ISO seçimi, CPU/RAM/Disk kaydırıcıları, ağ izolasyonu, yerel kullanıcı/parola)
-- **Konsol Erişimi**: SPICE üzerinden `remote-viewer`, `spicy`, `virt-viewer` (VNC için `vncviewer`) ile "Konsolu Aç" düğmesi
-- **Snapshot Yönetimi**: Oluştur/Geri Yükle/Sil düğmeleri, onay diyaloğu, yalnızca durdurulmuş VM'lerde etkin
-- **Tema & Dil**: Açık/Koyu/Sistem teması (`Adw.StyleManager`); Türkçe/İngilizce anlık dil geçişi (`gettext`)
-- **Arka Plan İş Parçacıkları**: Uzun süreli işlemlerde arayüz donmaz (`threading` + `GLib.idle_add`), anlaşılır hata toast'ları
+### Masaüstü Arayüzü (Python GTK4/Libadwaita — ESXi Tarzı)
+- **Koyu Üst Başlık Çubuğu (`#2c3b4a`)**: Sol başta `librevm.svg` simgesi, `LibreVM` başlığı ve Gezgin daraltma düğmesi; sağda hızlı VM arama, `kullanıcı@bilgisayar` etiketi, anlık `EN`/`TR` dil seçici ve Yardım/Hakkında diyaloğu
+- **Daraltılabilir Sol Gezgin**: `Ana Bilgisayar` (`Yönet` / `İzle`), canlı `çalışan/toplam` rozetli `Sanal Makineler`, `Depolama` ve `Ağ` görünümleri
+- **Eylem Araç Çubuğu**: `+ VM Oluştur / Kaydet`, `Kapat`, `Yeniden Başlat`, `Yenile` ve seçili bir veya birden fazla VM için `İşlemler` menüsü
+- **Çoklu VM Canlı Durum Tablosu**: 8 sütun (`Durum`, `Ad`, `vCPU`, `RAM`, `Disk`, `Konsol / Port`, `Çalışma Süresi`, `Hızlı İşlemler`), çoklu satır seçimi ve 5 saniyelik arka plan telemetri yenilemesi
+- **Son Görevler Paneli**: Alt kısımda sabit, daraltılabilir 6 sütunlu canlı görev izleyici (`Görev`, `Hedef`, `Başlatan`, `Sırada / Başlangıç`, `Sonuç`, `Tamamlandı`)
+- **Konsol & Snapshot Yönetimi**: SPICE üzerinden `remote-viewer`, `spicy`, `virt-viewer` (VNC için `vncviewer`); durdurulmuş VM'lerde Snapshot Oluştur/Geri Yükle/Sil
+- **Yerelleştirme (i18n)**: 201 çevrilmiş ileti ile tam Türkçe/İngilizce anlık geçiş (`gettext`)
 
 ### Sistem Entegrasyonu
 - `usr/bin/librevm`: `shellcheck --severity=style` uyumlu başlatıcı (yerel `target/release|debug` ve sistem yolları)
@@ -141,25 +172,29 @@ librevm/
 │   │   └── hypervisor.rs               # QEMU argümanları, QMP, SPICE, süreç yönetimi
 │   └── tests/integration.rs            # Entegrasyon testleri
 ├── usr/share/librevm/                  # Python GUI modülleri
-│   ├── __init__.py                     # Paket sürümü (0.2.0)
-│   ├── librevm_gui.py                  # Ana GTK4/Libadwaita penceresi
-│   └── librevm_state.py                # Thread-safe durum önbelleği, IPC
-├── usr/bin/librevm                     # POSIX Shell başlatıcı
+│   ├── __init__.py                     # Paket sürümü (1.0.0)
+│   ├── librevm.svg                     # Tek renkli uygulama simgesi
+│   ├── librevm_gui.py                  # ESXi tarzı ana GTK4/Libadwaita penceresi
+│   └── librevm_state.py                # Thread-safe durum önbelleği, görev izleyici, IPC
+├── usr/bin/librevm                     # POSIX Shell başlatıcı (/opt/librevm destekli)
 ├── usr/share/applications/librevm.desktop
 ├── usr/share/icons/hicolor/scalable/apps/librevm.svg
 ├── tests/
-│   ├── gui_smoke.py                    # Headless GUI duman testleri
-│   └── test_state.py                   # Python durum birim testleri
+│   ├── gui_smoke.py                    # Headless ESXi GUI duman testleri
+│   └── test_state.py                   # Python durum ve görev birim testleri
 ├── packaging/
-│   ├── deb/                            # Debian/Ubuntu paketleme
-│   │   ├── control, rules, changelog, copyright
-│   │   └── (debian/ olarak kopyalanıp dpkg-buildpackage ile .deb üretir)
-│   └── arch/PKGBUILD                   # Arch Linux paketleme
+│   ├── deb/                            # Debian/Ubuntu paketleme ve build-offline-deb.sh
+│   │   ├── control, rules, changelog, copyright, build-offline-deb.sh
+│   │   └── (çevrimdışı /opt/librevm .deb veya standart dpkg-buildpackage)
+│   ├── arch/PKGBUILD                   # Arch Linux paketleme
+│   └── windows/                        # Windows Inno Setup (librevm.iss) ve librevm.cmd
 ├── po/
-│   ├── tr.po                           # Türkçe çeviri (gettext)
-│   └── en.po                           # İngilizce şablon
+│   ├── tr.po                           # Türkçe çeviri (201 ileti)
+│   └── en.po                           # İngilizce şablon (201 ileti)
 ├── Dockerfile                          # Konteyner derlemesi
-├── .github/workflows/ci.yml            # GitHub Actions CI
+├── .github/workflows/
+│   ├── ci.yml                          # GitHub Actions CI
+│   └── release.yml                     # Çoklu dağıtım çevrimdışı .deb + Windows sürüm boru hattı
 ├── README.md                           # İngilizce belgeler
 ├── README.tr.md                        # Bu dosya
 └── LICENSE                             # MIT Lisansı

@@ -251,6 +251,7 @@ class LibreVMState:
         self._lock = threading.RLock()
         self._callbacks: List[Callable[[], None]] = []
         self.vm_displays: Dict[str, Dict[str, Any]] = {}
+        self.vm_disk_info: Dict[str, Dict[str, Any]] = {}
         self.vm_started_at: Dict[str, float] = {}
         self.recent_tasks: List[TaskRecord] = []
         self._task_seq: int = 0
@@ -449,6 +450,9 @@ class LibreVMState:
                     for vm_id in list(self.vm_displays.keys()):
                         if vm_id not in valid_ids:
                             self.vm_displays.pop(vm_id, None)
+                    for vm_id in list(self.vm_disk_info.keys()):
+                        if vm_id not in valid_ids:
+                            self.vm_disk_info.pop(vm_id, None)
                     for vm_id, vm in new_vms.items():
                         if vm.status == VmStatus.RUNNING:
                             if vm_id not in self.vm_started_at:
@@ -464,13 +468,13 @@ class LibreVMState:
         threading.Thread(target=worker, daemon=True).start()
 
     def refresh_running_telemetry(self) -> None:
-        """Poll display telemetry for running VMs without overlapping polls."""
+        """Poll display and status telemetry for running VMs without overlapping polls."""
         with self._lock:
             if self._telemetry_poll_in_flight:
                 return
             running_ids = [
                 vm_id for vm_id, vm in self.vms.items()
-                if vm.status == VmStatus.RUNNING
+                if vm.status in (VmStatus.RUNNING, VmStatus.PAUSED)
             ]
             if not running_ids:
                 return
@@ -484,12 +488,42 @@ class LibreVMState:
                             ["telemetry", "--id", vm_id],
                             timeout=10,
                         )
+                        raw_status = telemetry.get("status")
+                        parsed_status: Optional[VmStatus] = None
+                        if isinstance(raw_status, str):
+                            try:
+                                parsed_status = VmStatus(raw_status.lower())
+                            except ValueError:
+                                parsed_status = None
+
                         display = telemetry.get("display")
+                        disk = telemetry.get("disk")
+                        now = time.monotonic()
+
                         with self._lock:
-                            if isinstance(display, dict):
-                                self.vm_displays[vm_id] = display
+                            vm = self.vms.get(vm_id)
+                            if vm is not None and parsed_status is not None:
+                                vm.status = parsed_status
+
+                            effective_status = (
+                                parsed_status
+                                if parsed_status is not None
+                                else (vm.status if vm is not None else VmStatus.STOPPED)
+                            )
+
+                            if isinstance(disk, dict):
+                                self.vm_disk_info[vm_id] = disk
+
+                            if effective_status in (VmStatus.RUNNING, VmStatus.PAUSED):
+                                if isinstance(display, dict):
+                                    self.vm_displays[vm_id] = display
+                                else:
+                                    self.vm_displays.pop(vm_id, None)
+                                if effective_status == VmStatus.RUNNING and vm_id not in self.vm_started_at:
+                                    self.vm_started_at[vm_id] = now
                             else:
                                 self.vm_displays.pop(vm_id, None)
+                                self.vm_started_at.pop(vm_id, None)
                     except RuntimeError:
                         continue
             finally:
@@ -640,11 +674,14 @@ class LibreVMState:
                         self.vms[vm_id].status = VmStatus.STOPPED
                     self.vm_started_at.pop(vm_id, None)
                     self.vm_displays.pop(vm_id, None)
-                self._run_core_command(["start", "--id", vm_id], timeout=30)
+                start_data = self._run_core_command(["start", "--id", vm_id], timeout=30)
                 with self._lock:
                     if vm_id in self.vms:
                         self.vms[vm_id].status = VmStatus.RUNNING
                     self.vm_started_at[vm_id] = time.monotonic()
+                    display = start_data.get("display") if isinstance(start_data, dict) else None
+                    if isinstance(display, dict):
+                        self.vm_displays[vm_id] = display
                 success = True
             except RuntimeError as e:
                 error = str(e)
@@ -671,6 +708,7 @@ class LibreVMState:
                     self.vms.pop(vm_id, None)
                     self.vm_started_at.pop(vm_id, None)
                     self.vm_displays.pop(vm_id, None)
+                    self.vm_disk_info.pop(vm_id, None)
                 success = True
             except RuntimeError as e:
                 error = str(e)

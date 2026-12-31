@@ -184,14 +184,15 @@ impl HostInfo {
 
     pub(crate) fn find_ovmf_paths_in_dirs(search_dirs: &[&Path]) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let mut seen = HashSet::new();
-        let mut raw_codes = Vec::new();
-        let mut raw_vars = Vec::new();
+        let mut raw_codes: Vec<(usize, PathBuf)> = Vec::new();
+        let mut raw_vars: Vec<(usize, PathBuf)> = Vec::new();
 
         fn search_dir_recursive(
             dir: &Path,
+            dir_idx: usize,
             seen: &mut HashSet<PathBuf>,
-            code_paths: &mut Vec<PathBuf>,
-            vars_paths: &mut Vec<PathBuf>,
+            code_paths: &mut Vec<(usize, PathBuf)>,
+            vars_paths: &mut Vec<(usize, PathBuf)>,
         ) {
             if !dir.exists() || !dir.is_dir() {
                 return;
@@ -201,7 +202,7 @@ impl HostInfo {
                     let full_path = entry.path();
                     if full_path.is_dir() {
                         if !is_excluded_ovmf_path(&full_path) {
-                            search_dir_recursive(&full_path, seen, code_paths, vars_paths);
+                            search_dir_recursive(&full_path, dir_idx, seen, code_paths, vars_paths);
                         }
                         continue;
                     }
@@ -216,57 +217,81 @@ impl HostInfo {
                     }
 
                     if file_name.contains("code") {
-                        code_paths.push(full_path);
+                        code_paths.push((dir_idx, full_path));
                     } else if file_name.contains("vars") {
-                        vars_paths.push(full_path);
+                        vars_paths.push((dir_idx, full_path));
                     }
                 }
             }
         }
 
-        for dir in search_dirs {
-            search_dir_recursive(dir, &mut seen, &mut raw_codes, &mut raw_vars);
+        for (dir_idx, dir) in search_dirs.iter().enumerate() {
+            search_dir_recursive(dir, dir_idx, &mut seen, &mut raw_codes, &mut raw_vars);
         }
 
-        let vars_set: HashSet<PathBuf> = raw_vars.iter().cloned().collect();
-        let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let vars_set: HashSet<PathBuf> = raw_vars.iter().map(|(_, p)| p.clone()).collect();
+        let mut pairs: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
 
-        for code in &raw_codes {
+        for (dir_idx, code) in &raw_codes {
             if let Some(matched_vars) = matching_vars_candidates(code)
                 .into_iter()
                 .find(|candidate| vars_set.contains(candidate) || candidate.is_file())
             {
-                pairs.push((code.clone(), matched_vars));
+                pairs.push((*dir_idx, code.clone(), matched_vars));
             }
         }
 
-        // Sort pairs so standard non-secboot x86_64 OVMF CODE/VARS pairs come first
-        pairs.sort_by_key(|a| ovmf_priority_score(&a.0, &a.1));
-        pairs.dedup();
+        // Preserve search directory priority first (e.g. LIBREVM_OVMF_DIR, /opt/librevm before /usr),
+        // then prefer standard non-secboot x86_64 OVMF CODE/VARS pairs within the same directory.
+        pairs.sort_by_key(|(dir_idx, code, vars)| {
+            let (tier, sub_tier, name) = ovmf_priority_score(code, vars);
+            (*dir_idx, tier, sub_tier, name)
+        });
+        pairs.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2);
 
         if !pairs.is_empty() {
-            let (codes, vars): (Vec<PathBuf>, Vec<PathBuf>) = pairs.into_iter().unzip();
+            let (codes, vars): (Vec<PathBuf>, Vec<PathBuf>) =
+                pairs.into_iter().map(|(_, c, v)| (c, v)).unzip();
             return (codes, vars);
         }
 
-        // Fallback if no same-directory pair was matched: keep filtered x86_64 paths sorted
+        // Fallback if no same-directory pair was matched: keep search-dir priority then path order
         raw_codes.sort();
         raw_vars.sort();
-        (raw_codes, raw_vars)
+        (
+            raw_codes.into_iter().map(|(_, p)| p).collect(),
+            raw_vars.into_iter().map(|(_, p)| p).collect(),
+        )
     }
 
     fn find_ovmf_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let search_dirs = [
-            Path::new("/usr/share/OVMF"),
-            Path::new("/usr/share/edk2"),
-            Path::new("/usr/share/edk2/ovmf"),
-            Path::new("/usr/share/edk2/x64"),
-            Path::new("/usr/share/edk2-ovmf"),
-            Path::new("/usr/lib/edk2"),
-            Path::new("/usr/lib/edk2/ovmf"),
-            Path::new("/usr/share/qemu"),
-            Path::new("/usr/share/qemu/firmware"),
-        ];
+        let mut owned_dirs: Vec<PathBuf> = Vec::new();
+
+        if let Some(env_dirs) = std::env::var_os("LIBREVM_OVMF_DIR") {
+            for dir in std::env::split_paths(&env_dirs) {
+                if !dir.as_os_str().is_empty() {
+                    owned_dirs.push(dir);
+                }
+            }
+        }
+
+        for dir in [
+            "/opt/librevm/share/OVMF",
+            "/opt/librevm/share/qemu",
+            "/usr/share/OVMF",
+            "/usr/share/edk2",
+            "/usr/share/edk2/ovmf",
+            "/usr/share/edk2/x64",
+            "/usr/share/edk2-ovmf",
+            "/usr/lib/edk2",
+            "/usr/lib/edk2/ovmf",
+            "/usr/share/qemu",
+            "/usr/share/qemu/firmware",
+        ] {
+            owned_dirs.push(PathBuf::from(dir));
+        }
+
+        let search_dirs: Vec<&Path> = owned_dirs.iter().map(PathBuf::as_path).collect();
         Self::find_ovmf_paths_in_dirs(&search_dirs)
     }
 
@@ -391,4 +416,51 @@ pub struct KvmInfo {
     pub readable: bool,
     pub writable: bool,
     pub mode: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_ovmf_search_dir_priority_and_arch_filtering() {
+        let tmp = tempdir().unwrap();
+        let bundled_dir = tmp.path().join("opt_ovmf");
+        let system_dir = tmp.path().join("usr_ovmf");
+        let arm_dir = bundled_dir.join("aarch64");
+        fs::create_dir_all(&arm_dir).unwrap();
+        fs::create_dir_all(&system_dir).unwrap();
+
+        // Bundled standard pair (non-4M) should still take priority over system 4M pair
+        let bundled_code = bundled_dir.join("OVMF_CODE.fd");
+        let bundled_vars = bundled_dir.join("OVMF_VARS.fd");
+        fs::write(&bundled_code, b"code").unwrap();
+        fs::write(&bundled_vars, b"vars").unwrap();
+
+        // Non-x86_64 firmware should be excluded
+        fs::write(arm_dir.join("QEMU_CODE.fd"), b"arm").unwrap();
+        fs::write(arm_dir.join("QEMU_VARS.fd"), b"arm").unwrap();
+
+        // System dir has both secboot and 4M standard pairs
+        let sys_code = system_dir.join("OVMF_CODE_4M.fd");
+        let sys_vars = system_dir.join("OVMF_VARS_4M.fd");
+        let sys_sb_code = system_dir.join("OVMF_CODE_4M.secboot.fd");
+        let sys_sb_vars = system_dir.join("OVMF_VARS_4M.secboot.fd");
+        fs::write(&sys_code, b"code4m").unwrap();
+        fs::write(&sys_vars, b"vars4m").unwrap();
+        fs::write(&sys_sb_code, b"codesb").unwrap();
+        fs::write(&sys_sb_vars, b"varssb").unwrap();
+
+        let (codes, vars) =
+            HostInfo::find_ovmf_paths_in_dirs(&[bundled_dir.as_path(), system_dir.as_path()]);
+        assert_eq!(codes.len(), 3);
+        assert_eq!(vars.len(), 3);
+        assert_eq!(codes[0], bundled_code);
+        assert_eq!(vars[0], bundled_vars);
+        assert_eq!(codes[1], sys_code);
+        assert_eq!(vars[1], sys_vars);
+        assert_eq!(codes[2], sys_sb_code);
+        assert_eq!(vars[2], sys_sb_vars);
+    }
 }

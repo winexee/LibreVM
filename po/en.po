@@ -5,10 +5,10 @@
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: LibreVM 0.2.0\n"
+"Project-Id-Version: LibreVM 1.0.0\n"
 "Report-Msgid-Bugs-To: https://github.com/winexee/librevm/issues\n"
 "POT-Creation-Date: 2026-12-13 17:00+0000\n"
-"PO-Revision-Date: 2026-12-13 17:00+0000\n"
+"PO-Revision-Date: 2027-01-01 02:30+0300\n"
 "Last-Translator: LibreVM Developers <dev@librevm.org>\n"
 "Language-Team: English\n"
 "Language: en\n"

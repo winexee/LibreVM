@@ -296,11 +296,12 @@ class TestLibreVMStateSubprocess(unittest.TestCase):
         self.assertEqual(vm.status, VmStatus.RUNNING)
 
     def test_create_vm_uses_extended_timeout(self):
-        with patch("librevm_state.subprocess.run") as mock_run:
-            mock_run.side_effect = [
-                _make_completed_process(stdout=json.dumps({"id": "new-vm-id"})),
-                _make_completed_process(stdout=json.dumps({"vms": []})),
-            ]
+        with patch("librevm_state.subprocess.run") as mock_run, patch.object(
+            self.state, "refresh_vms"
+        ):
+            mock_run.return_value = _make_completed_process(
+                stdout=json.dumps({"id": "new-vm-id"})
+            )
             vm_id = self.state.create_vm(
                 name="Created VM",
                 os_type=OsType.LINUX,
@@ -495,7 +496,9 @@ class TestLibreVMStateSubprocess(unittest.TestCase):
                 return _make_completed_process(stdout=json.dumps({"vms": []}))
             return _make_completed_process(stdout=json.dumps({"id": "vm-new"}))
 
-        with patch("librevm_state.subprocess.run", side_effect=create_ok_side_effect):
+        with patch("librevm_state.subprocess.run", side_effect=create_ok_side_effect), patch.object(
+            self.state, "refresh_vms"
+        ):
             self.assertEqual(self.state.create_vm(name="Alpha"), "vm-new")
         self.assertEqual(observed_running, ["running"])
         task = self.state.get_recent_tasks()[0]

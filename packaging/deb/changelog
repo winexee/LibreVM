@@ -1,3 +1,15 @@
+librevm (1.0.0-1) unstable; urgency=medium
+
+  * Release 1.0.0
+  * Redesign desktop UI in VMware ESXi Host Client style with dark slate header bar and collapsible Navigator
+  * Add Multi-VM Live Status Table with multi-row selection, live console ports, per-VM uptimes, and quick actions
+  * Add live Recent Tasks monitor across VM and snapshot operations
+  * Add offline self-contained .deb packaging under /opt/librevm for Ubuntu 24.04, Debian 12, and Debian 13
+  * Add Windows x64 Inno Setup installer and automated GitHub Releases workflow
+  * Synchronize full English and Turkish gettext catalogs (201 translated messages)
+
+ -- LibreVM Developers <dev@librevm.org>  Fri, 01 Jan 2027 02:30:00 +0300
+
 librevm (0.2.0-1) unstable; urgency=medium
 
   * New upstream release 0.2.0

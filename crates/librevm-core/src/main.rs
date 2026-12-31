@@ -150,9 +150,14 @@ async fn handle_snapshot(
     Ok(())
 }
 
-async fn handle_telemetry(vm: &VmConfig, storage: &StoragePaths, qemu_img: &Path) -> Result<()> {
+async fn handle_telemetry(
+    vm: &VmConfig,
+    storage: &StoragePaths,
+    qemu_img: Option<&Path>,
+) -> Result<()> {
     let status = get_vm_status(vm, storage).await?;
-    let disk_info = get_disk_info(qemu_img, &VmConfig::disk_path(vm, storage)).ok();
+    let disk_info =
+        qemu_img.and_then(|bin| get_disk_info(bin, &VmConfig::disk_path(vm, storage)).ok());
     let display = match status {
         VmState::Running | VmState::Paused => read_display_info(&vm.display_path(storage)),
         _ => None,
@@ -372,7 +377,10 @@ async fn main() -> Result<()> {
             vm.last_state = Some(VmState::Running);
             vm.updated_at = Utc::now();
             vm.save(&storage)?;
-            println!("{}", serde_json::to_string(&json!({ "pid": pid }))?);
+            println!(
+                "{}",
+                serde_json::to_string(&json!({ "pid": pid, "display": qemu_args.display }))?
+            );
         }
         Commands::Stop { id, force } => {
             // Acquire VM lock to prevent concurrent operations
@@ -432,9 +440,8 @@ async fn main() -> Result<()> {
             handle_snapshot(&vm, &storage, &qemu_img_binary, action).await?;
         }
         Commands::Telemetry { id } => {
-            let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;
             let vm: VmConfig = VmConfig::load(&storage, &id)?;
-            handle_telemetry(&vm, &storage, &qemu_img_binary).await?;
+            handle_telemetry(&vm, &storage, qemu_img_binary.as_deref()).await?;
         }
         Commands::DiskInfo { id } => {
             let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;

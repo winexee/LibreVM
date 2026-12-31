@@ -27,8 +27,15 @@ from librevm_state import (
     get_storage_usage,
 )
 
+try:
+    from . import __version__ as APP_VERSION
+except ImportError:
+    try:
+        from __init__ import __version__ as APP_VERSION
+    except ImportError:
+        APP_VERSION = "1.0.0"
+
 APP_ID = "org.librevm.LibreVM"
-APP_VERSION = "0.2.0"
 TRANSLATION_DOMAIN = "librevm"
 
 
@@ -71,7 +78,13 @@ class LibreVMWindow(Adw.ApplicationWindow):
                 theme = Gtk.IconTheme.get_for_display(display)
                 share_dir = Path(__file__).parent
                 repo_icons = share_dir.parent.parent / "usr" / "share" / "icons"
-                for candidate in (share_dir, repo_icons, Path("/usr/share/icons")):
+                for candidate in (
+                    share_dir,
+                    repo_icons,
+                    Path("/opt/librevm/share/librevm"),
+                    Path("/opt/librevm/share/icons"),
+                    Path("/usr/share/icons"),
+                ):
                     if candidate.is_dir():
                         theme.add_search_path(str(candidate))
             self.set_icon_name("librevm")
@@ -84,6 +97,8 @@ class LibreVMWindow(Adw.ApplicationWindow):
             here / "librevm.svg",
             here.parent.parent.parent / "usr" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "librevm.svg",
             here.parent / "icons" / "hicolor" / "scalable" / "apps" / "librevm.svg",
+            Path("/opt/librevm/share/librevm/librevm.svg"),
+            Path("/opt/librevm/share/icons/hicolor/scalable/apps/librevm.svg"),
             Path("/usr/share/librevm/librevm.svg"),
             Path("/usr/share/icons/hicolor/scalable/apps/librevm.svg"),
         ]
@@ -2838,6 +2853,7 @@ def _find_locale_dir(lang: Optional[str] = None) -> Optional[str]:
     candidates = [
         Path(__file__).parent.parent.parent / "po" / "locale",
         Path(__file__).parent / "locale",
+        Path("/opt/librevm/share/locale"),
         Path("/usr/share/locale"),
     ]
     languages = [lang] if lang else None

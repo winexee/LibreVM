@@ -1,19 +1,50 @@
 # LibreVM
 
-> **Status:** Active Development (`v0.2.0`) — Core virtualization engine, GTK4/Libadwaita UI, packaging, and localization.
+> **Status:** Release (`v1.0.0`) — Rust virtualization core, VMware ESXi Host Client-style GTK4/Libadwaita UI, offline `.deb` bundles, Windows installer, and EN/TR localization.
 
-**LibreVM** is a modern, offline-first virtual machine manager for Linux built with **Rust** and **GTK4 / Libadwaita**. Inspired by classic hypervisor workflows, it combines a clean, distraction-free monochrome interface with independent multi-VM management and strict local isolation—with zero cloud account requirements.
+**LibreVM** is a modern, offline-first virtual machine manager built with **Rust** and **GTK4 / Libadwaita**. Inspired by the **VMware ESXi Host Client**, it combines a clean dark-slate header, collapsible Navigator, live Multi-VM Status Table, and bottom Recent Tasks monitor with independent multi-VM management and strict local isolation—with zero cloud account requirements.
 
+[![Release: v1.0.0](https://img.shields.io/badge/Release-v1.0.0-1d70b8.svg)](https://github.com/winexee/LibreVM/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/Platform-Linux%20(KVM)-lightgrey.svg)](#system-requirements)
 [![UI: GTK4 / Libadwaita](https://img.shields.io/badge/UI-GTK4%20%2F%20Libadwaita-4a86cf.svg)](#architecture)
 
 ---
 
+## Downloads (`v1.0.0`)
+
+Pre-built offline installers and checksums are published on [GitHub Releases](https://github.com/winexee/LibreVM/releases/latest):
+
+| Platform | Package | Direct Download |
+| :--- | :--- | :--- |
+| **Ubuntu 24.04 LTS (x86_64)** | Offline `.deb` bundle | [`librevm_1.0.0-1_amd64_ubuntu2404.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.0.0-1_amd64_ubuntu2404.deb) |
+| **Debian 12 Bookworm (x86_64)** | Offline `.deb` bundle | [`librevm_1.0.0-1_amd64_debian12.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.0.0-1_amd64_debian12.deb) |
+| **Debian 13 Trixie (x86_64)** | Offline `.deb` bundle | [`librevm_1.0.0-1_amd64_debian13.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.0.0-1_amd64_debian13.deb) |
+| **Windows 10/11 (x64)** | Inno Setup installer | [`LibreVM-1.0.0-windows-x64-setup.exe`](https://github.com/winexee/LibreVM/releases/latest/download/LibreVM-1.0.0-windows-x64-setup.exe) |
+| **Checksums** | SHA-256 manifest | [`SHA256SUMS.txt`](https://github.com/winexee/LibreVM/releases/latest/download/SHA256SUMS.txt) |
+
+### Offline `.deb` Installation (Linux)
+
+```bash
+# Verify download integrity (optional)
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# Install offline bundle (no external download of QEMU/OVMF/xorriso/Libadwaita required)
+sudo dpkg -i librevm_1.0.0-1_amd64_*.deb
+```
+
+### Packaging & Platform Notes
+
+- **Offline `/opt/librevm` Runtime Bundle:** The `.deb` packages bundle `librevm-core`, `qemu-system-x86_64`, `qemu-img`, `xorriso`, SPICE console viewer, OVMF UEFI firmware, QEMU BIOS/ROM data, GTK4/Libadwaita/PyGObject libraries & typelibs, and compiled `.mo` translations under `/opt/librevm`.
+- **Host Components Intentionally Not Bundled:** For ABI and driver compatibility, `libc6`, Linux kernel `/dev/kvm`, host GPU/OpenGL/Vulkan/X11/Wayland drivers, `dbus`, and host `python3` are provided by the target host OS. Note that Debian 12 (Bookworm) ships Libadwaita 1.2 while some modern Libadwaita widgets target `>= 1.5` (Ubuntu 24.04 / Debian 13).
+- **Windows x64 Status:** `LibreVM-1.0.0-windows-x64-setup.exe` installs `librevm-core.exe`, the `librevm.cmd` launcher (`--cli` / `--gui`), GUI modules, icon, and compiled EN/TR translations. Native Windows QEMU+WHPX process lifecycle (`QemuProcess`/QMP/file locking) and a bundled Windows GTK4/PyGObject runtime are still in progress; Linux with KVM remains the primary full-featured runtime.
+
+---
+
 ## Key Design Goals
 
 - **Offline-First & Local-Only:** No online accounts, telemetry, or external cloud dependencies. Virtual machine profiles and credentials remain completely local and isolated from the host environment.
-- **Clean, Monochrome GTK4 / Libadwaita UI:** A structured single-screen system overview dashboard paired with a collapsible sidebar for effortless multi-VM switching, supporting Light, Dark, and System themes.
+- **VMware ESXi Host Client-Style UI:** Dark slate-navy top header bar (`#2c3b4a`), collapsible left **Navigator** (`Host` -> `Manage` / `Monitor`, `Virtual Machines` with live `running/total` badge, `Storage`, `Networking`), global **Action Toolbar** (`+ Create / Register VM`, `Shut down`, `Reboot`, `Refresh`, `Actions`), **Multi-VM Live Status Table** with multi-row selection, live console ports & uptimes, and a pinned collapsible **Recent Tasks** panel.
 - **Direct QEMU / KVM Control:** Hardware-accelerated virtualization powered by QEMU and KVM with granular CPU, RAM, storage, and network configuration per machine.
 - **Safe Host Hygiene:** Strict file permission enforcement, isolated VM storage directories, and clean process lifecycle management without leaving orphaned background processes.
 
@@ -74,26 +105,30 @@ librevm/
 │       └── tests/
 │           └── integration.rs          # Rust integration tests
 ├── usr/
-│   ├── bin/librevm                     # POSIX shell launcher
+│   ├── bin/librevm                     # POSIX shell launcher (supports /opt/librevm bundles)
 │   └── share/
 │       ├── librevm/                    # Python GTK4/Libadwaita GUI
-│       │   ├── __init__.py
-│       │   ├── librevm_state.py        # State management & IPC
-│       │   └── librevm_gui.py          # Adw.NavigationSplitView UI
+│       │   ├── __init__.py             # Package version (1.0.0)
+│       │   ├── librevm.svg             # Monochrome application icon
+│       │   ├── librevm_state.py        # State cache, task tracker & IPC
+│       │   └── librevm_gui.py          # ESXi-style GTK4/Libadwaita UI
 │       ├── applications/
 │       │   └── librevm.desktop         # Desktop entry
 │       └── icons/hicolor/scalable/apps/
-│           └── librevm.svg             # Monochrome application icon
+│           └── librevm.svg             # Hicolor monochrome icon
 ├── packaging/
-│   ├── deb/                            # Debian/Ubuntu packaging (symlink/copy to debian/)
-│   └── arch/PKGBUILD                   # Arch Linux PKGBUILD
+│   ├── deb/                            # Debian/Ubuntu packaging & build-offline-deb.sh
+│   ├── arch/PKGBUILD                   # Arch Linux PKGBUILD
+│   └── windows/                        # Windows Inno Setup (librevm.iss) & librevm.cmd
 ├── po/
-│   ├── en.po                           # English translation catalog
-│   └── tr.po                           # Turkish translation catalog
+│   ├── en.po                           # English translation catalog (201 messages)
+│   └── tr.po                           # Turkish translation catalog (201 messages)
 ├── tests/
-│   ├── gui_smoke.py                    # GTK4 window smoke test
-│   └── test_state.py                   # Python unit tests
-├── .github/workflows/ci.yml            # GitHub Actions CI pipeline
+│   ├── gui_smoke.py                    # GTK4 ESXi UI smoke test
+│   └── test_state.py                   # Python state & task unit tests
+├── .github/workflows/
+│   ├── ci.yml                          # GitHub Actions CI pipeline
+│   └── release.yml                     # Multi-distro offline .deb + Windows release pipeline
 └── Dockerfile                          # Container build
 ```
 
@@ -125,14 +160,15 @@ librevm-core --json telemetry --id <vm-id>
 
 ### `usr/share/librevm` (Python GTK4/Libadwaita)
 
-- `librevm_state.py` – Thread-safe state cache, background `librevm-core` subprocess calls, GLib idle callbacks
-- `librevm_gui.py` – `Adw.NavigationSplitView` with:
-  - **Sidebar:** Searchable VM list with status badges
-  - **Overview:** Host KVM status, VM counts, CPU/Memory/KVM resource cards
-  - **Wizard:** Full VM creation (ISO, CPU/RAM/Disk sliders, Network mode, Local identity)
-  - **Detail:** Start/Stop/Force-Stop/Snapshots/Delete actions, spec grid
-  - **Theming:** Light/Dark/System via `Adw.StyleManager`
-  - **i18n:** Gettext with TR/EN support
+- `librevm_state.py` – Thread-safe state cache, background `librevm-core` subprocess calls, per-VM runtime tracking (`vm_displays`, `vm_started_at`, `reboot_vm`), live `TaskRecord` / `recent_tasks` monitoring, and GLib idle callbacks
+- `librevm_gui.py` – VMware ESXi Host Client-style desktop UI with:
+  - **Top Header Bar:** Dark slate header (`#2c3b4a`) with `librevm.svg` logo, `LibreVM` brand title, Navigator toggle, quick search, `user@hostname` indicator, live `EN`/`TR` language selector, and Help/About dialog
+  - **Collapsible Navigator:** `Host` (`Manage`, `Monitor`), `Virtual Machines` (with live `running/total` badge), `Storage`, and `Networking`
+  - **Action Toolbar:** `+ Create / Register VM`, `Shut down`, `Reboot`, `Refresh`, and `Actions` popover operating on single or multiple selected VMs
+  - **Multi-VM Live Status Table:** 8 columns (`Status`, `Name`, `vCPU`, `RAM`, `Disk`, `Console / Port`, `Uptime`, `Quick Actions`) with multi-row selection (`Gtk.SelectionMode.MULTIPLE`) and 5s background telemetry refresh
+  - **Recent Tasks Panel:** Pinned collapsible 6-column live task log (`Task`, `Target`, `Initiator`, `Queued / Started`, `Result`, `Completed`)
+  - **Wizard, Detail & Snapshots:** Scrollable VM creation wizard, full VM specifications page, and snapshot manager dialog
+  - **i18n:** Full EN/TR gettext catalogs (201 translated messages) with instant runtime switching
 
 ### `usr/bin/librevm` (POSIX Shell)
 
