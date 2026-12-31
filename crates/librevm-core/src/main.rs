@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
+use chrono::Utc;
 use clap::{Parser, Subcommand};
 use librevm_core::{
     disk::{
         apply_snapshot, create_disk, create_snapshot, delete_snapshot, get_disk_info,
         list_snapshots,
     },
-    hypervisor::{build_qemu_args, get_vm_status, QemuProcess},
+    hypervisor::{build_qemu_args, get_vm_status, read_display_info, QemuProcess},
     identity::{generate_password_hash, generate_seed_iso},
     model::{FirmwareType, IdentityProfile, NetworkMode, OsType, VmConfig, VmState},
     storage::{StoragePaths, VmLock},
@@ -14,12 +15,14 @@ use librevm_core::{
 use serde_json::json;
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "librevm-core", version, about = "LibreVM Core CLI")]
 struct Cli {
+    /// Emit JSON output (accepted globally before or after subcommands)
+    #[arg(long, global = true, default_value_t = false)]
+    json: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -50,10 +53,14 @@ enum Commands {
         iso_path: Option<PathBuf>,
         #[arg(long, default_value = "user")]
         username: String,
-        #[arg(long, default_value = "false")]
+        #[arg(long, default_value_t = false)]
         password_stdin: bool,
         #[arg(long, default_value = "librevm")]
         hostname: String,
+        #[arg(long, default_value_t = false)]
+        passwordless_sudo: bool,
+        #[arg(long = "authorized-key")]
+        authorized_keys: Vec<String>,
     },
     #[command(name = "start")]
     Start {
@@ -64,7 +71,7 @@ enum Commands {
     Stop {
         #[arg(long)]
         id: String,
-        #[arg(long, default_value = "false")]
+        #[arg(long, default_value_t = false)]
         force: bool,
     },
     #[command(name = "delete")]
@@ -146,6 +153,10 @@ async fn handle_snapshot(
 async fn handle_telemetry(vm: &VmConfig, storage: &StoragePaths, qemu_img: &Path) -> Result<()> {
     let status = get_vm_status(vm, storage).await?;
     let disk_info = get_disk_info(qemu_img, &VmConfig::disk_path(vm, storage)).ok();
+    let display = match status {
+        VmState::Running | VmState::Paused => read_display_info(&vm.display_path(storage)),
+        _ => None,
+    };
     println!(
         "{}",
         serde_json::to_string(&json!({
@@ -153,6 +164,7 @@ async fn handle_telemetry(vm: &VmConfig, storage: &StoragePaths, qemu_img: &Path
             "name": vm.name,
             "status": status,
             "disk": disk_info,
+            "display": display,
         }))?
     );
     Ok(())
@@ -167,6 +179,8 @@ fn handle_disk_info(vm: &VmConfig, storage: &StoragePaths, qemu_img: &Path) -> R
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let _json_mode = cli.json;
+
     let storage = StoragePaths::new()?;
     storage.ensure_dirs()?;
 
@@ -177,8 +191,6 @@ async fn main() -> Result<()> {
         .as_ref()
         .map(|b| QemuVersion::detect(b))
         .transpose()?;
-
-    let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;
 
     match cli.command {
         Commands::HostInfo => {
@@ -222,8 +234,16 @@ async fn main() -> Result<()> {
                     "disk_size_gb": vm.disk_size_gb,
                     "network_mode": vm.network_mode,
                     "firmware": vm.firmware,
+                    "iso_path": vm.iso_path,
+                    "identity": {
+                        "username": vm.identity.username,
+                        "hostname": vm.identity.hostname,
+                        "authorized_keys": vm.identity.authorized_keys,
+                        "passwordless_sudo": vm.identity.passwordless_sudo,
+                    },
                     "status": status,
                     "created_at": vm.created_at,
+                    "updated_at": vm.updated_at,
                 }));
             }
             println!("{}", serde_json::to_string(&json!({ "vms": list }))?);
@@ -240,7 +260,11 @@ async fn main() -> Result<()> {
             username,
             password_stdin,
             hostname,
+            passwordless_sudo,
+            authorized_keys,
         } => {
+            let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;
+
             let os_type = match os_type.to_lowercase().as_str() {
                 "linux" => OsType::Linux,
                 "windows" => OsType::Windows,
@@ -284,10 +308,11 @@ async fn main() -> Result<()> {
                 username,
                 password_hash,
                 hostname,
-                authorized_keys: Vec::new(),
-                passwordless_sudo: true,
+                authorized_keys,
+                passwordless_sudo,
             };
 
+            vm.validate_iso()?;
             vm.save(&storage)?;
 
             let vm_dir = storage.vm_dir(&vm.id)?;
@@ -296,14 +321,26 @@ async fn main() -> Result<()> {
             let result = (|| -> Result<()> {
                 create_disk(&qemu_img_binary, &vm.disk_path(&storage), vm.disk_size_gb)?;
 
-                let xorriso_path = which::which("xorriso").ok();
-                let genisoimage_path = which::which("genisoimage").ok();
-                generate_seed_iso(
-                    &vm,
-                    &storage,
-                    xorriso_path.as_deref(),
-                    genisoimage_path.as_deref(),
-                )?;
+                // Only generate cloud-init seed.iso for Linux VMs
+                if vm.os_type == OsType::Linux {
+                    let xorriso_path = which::which("xorriso").ok();
+                    let genisoimage_path = which::which("genisoimage").ok();
+                    let has_credentials = !vm.identity.password_hash.is_empty()
+                        || !vm.identity.authorized_keys.is_empty();
+
+                    if xorriso_path.is_some() || genisoimage_path.is_some() {
+                        generate_seed_iso(
+                            &vm,
+                            &storage,
+                            xorriso_path.as_deref(),
+                            genisoimage_path.as_deref(),
+                        )?;
+                    } else if has_credentials {
+                        anyhow::bail!(
+                            "Cloud-init credentials or SSH keys were provided, but neither 'xorriso' nor 'genisoimage' is installed"
+                        );
+                    }
+                }
 
                 Ok(())
             })();
@@ -323,13 +360,17 @@ async fn main() -> Result<()> {
             let qemu_binary = qemu_binary.context("qemu-system-x86_64 not found in PATH")?;
             let qemu_version = qemu_version.context("qemu-system-x86_64 not found in PATH")?;
             let mut vm = VmConfig::load(&storage, &id)?;
+            vm.validate_iso()?;
             let qemu_args =
                 build_qemu_args(&vm, &qemu_binary, &storage, &qemu_version, &host_info)?;
             let qmp_socket = vm.qmp_socket_path(&storage);
             let pid_path = vm.pid_path(&storage);
-            let process = QemuProcess::new(qmp_socket, pid_path.clone(), id.clone());
-            let pid = process.start(&qemu_binary, qemu_args.args).await?;
+            let process = QemuProcess::new(qmp_socket, pid_path, id.clone());
+            let pid = process
+                .start(&qemu_binary, qemu_args.args, qemu_args.display.as_ref())
+                .await?;
             vm.last_state = Some(VmState::Running);
+            vm.updated_at = Utc::now();
             vm.save(&storage)?;
             println!("{}", serde_json::to_string(&json!({ "pid": pid }))?);
         }
@@ -340,13 +381,14 @@ async fn main() -> Result<()> {
             let mut vm = VmConfig::load(&storage, &id)?;
             let qmp_socket = vm.qmp_socket_path(&storage);
             let pid_path = vm.pid_path(&storage);
-            let process = QemuProcess::new(qmp_socket, pid_path.clone(), id.clone());
+            let process = QemuProcess::new(qmp_socket, pid_path, id.clone());
             if force {
                 process.force_kill().await?;
             } else {
                 process.shutdown().await?;
             }
             vm.last_state = Some(VmState::Stopped);
+            vm.updated_at = Utc::now();
             vm.save(&storage)?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
@@ -357,7 +399,7 @@ async fn main() -> Result<()> {
             let vm = VmConfig::load(&storage, &id)?;
             let qmp_socket = vm.qmp_socket_path(&storage);
             let pid_path = vm.pid_path(&storage);
-            let process = QemuProcess::new(qmp_socket, pid_path.clone(), id.clone());
+            let process = QemuProcess::new(qmp_socket, pid_path, id.clone());
 
             // Check if process is still alive before attempting delete
             let status = process.query_status().await?;
@@ -365,7 +407,7 @@ async fn main() -> Result<()> {
                 anyhow::bail!("VM is still running or paused; stop it first before deleting");
             }
 
-            // Double-check with process verification to ensure no stale PID
+            // Double-check with process verification to ensure no running PID
             if let Some(pid) = process.get_pid().await {
                 if QemuProcess::is_process_alive(pid)
                     && QemuProcess::verify_qemu_process_with_vm_id(pid, &[], &id)
@@ -382,6 +424,7 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
         Commands::Snapshot { id, action } => {
+            let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;
             // Acquire VM lock to prevent concurrent operations
             let _lock = VmLock::acquire(&storage, &id)?;
 
@@ -389,10 +432,12 @@ async fn main() -> Result<()> {
             handle_snapshot(&vm, &storage, &qemu_img_binary, action).await?;
         }
         Commands::Telemetry { id } => {
+            let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;
             let vm: VmConfig = VmConfig::load(&storage, &id)?;
             handle_telemetry(&vm, &storage, &qemu_img_binary).await?;
         }
         Commands::DiskInfo { id } => {
+            let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;
             let vm: VmConfig = VmConfig::load(&storage, &id)?;
             handle_disk_info(&vm, &storage, &qemu_img_binary)?;
         }

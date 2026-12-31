@@ -1,41 +1,55 @@
 use crate::model::{FirmwareType, NetworkMode, VmConfig, VmState};
-use crate::storage::StoragePaths;
+use crate::storage::{atomic_write, set_secure_permissions, StoragePaths};
 use crate::sys::{HostInfo, QemuVersion};
-use anyhow::Result;
+use anyhow::{Context, Result};
 #[cfg(target_family = "unix")]
 use nix::sys::signal::{self, Signal};
 #[cfg(target_family = "unix")]
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use std::fs;
-#[cfg(target_family = "unix")]
-use std::os::unix::fs::PermissionsExt;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 #[cfg(target_family = "unix")]
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use std::process::Stdio;
+#[cfg(target_family = "unix")]
+use std::sync::Arc;
+#[cfg(target_family = "unix")]
+use std::time::Duration;
+#[cfg(target_family = "unix")]
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(target_family = "unix")]
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 #[cfg(target_family = "unix")]
 use tokio::net::UnixStream;
+#[cfg(target_family = "unix")]
+use tokio::process::{Child, Command};
+#[cfg(target_family = "unix")]
+use tokio::sync::Mutex;
 
-/// Escape QEMU keyval special characters: comma, equals, backslash, and at-sign
+/// Escape commas for QEMU keyval / QemuOpts arguments (`,` -> `,,`).
+/// Do NOT apply to standalone raw path options like `-cdrom`.
 fn qemu_escape(s: &str) -> String {
-    s.replace('\\', r"\\")
-        .replace(',', r"\,")
-        .replace('=', r"\=")
-        .replace('@', r"\@")
+    s.replace(',', ",,")
 }
 
 /// QMP command IDs for tracking responses
-#[allow(dead_code)]
+#[cfg(target_family = "unix")]
 static QMP_COMMAND_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-#[allow(dead_code)]
+#[cfg(target_family = "unix")]
 fn next_qmp_id() -> u64 {
     QMP_COMMAND_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Allocate a unique SPICE port per VM using a hash of the VM ID
-/// Returns a port in the range 5900-5999
+/// Dynamically allocate a free local TCP port for SPICE, falling back to a hash of `vm_id`.
 fn allocate_spice_port(vm_id: &str) -> u16 {
+    if let Ok(listener) = TcpListener::bind("127.0.0.1:0") {
+        if let Ok(addr) = listener.local_addr() {
+            return addr.port();
+        }
+    }
+
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut hasher = DefaultHasher::new();
@@ -52,12 +66,118 @@ pub struct QemuArgs {
     pub display: Option<DisplayInfo>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DisplayInfo {
     pub protocol: String, // "spice" or "vnc"
     pub host: String,     // "127.0.0.1"
     pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_port: Option<u16>,
+}
+
+pub fn write_display_info(display_path: &Path, display: &DisplayInfo) -> Result<()> {
+    let content = serde_json::to_vec_pretty(display).context("Failed to serialize display info")?;
+    atomic_write(display_path, &content).context("Failed to write display.json")
+}
+
+pub fn read_display_info(display_path: &Path) -> Option<DisplayInfo> {
+    let content = fs::read_to_string(display_path).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+#[cfg(target_family = "unix")]
+async fn qmp_read_response(
+    reader: &mut BufReader<OwnedReadHalf>,
+    expected_id: u64,
+) -> Result<serde_json::Value> {
+    for _ in 0..32 {
+        let mut line = String::new();
+        let bytes = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .context("Timed out waiting for QMP response")?
+            .context("Failed to read QMP response")?;
+        if bytes == 0 {
+            anyhow::bail!("QMP socket closed unexpectedly");
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(trimmed).context("Failed to parse QMP JSON response")?;
+        // Skip asynchronous QMP events
+        if value.get("event").is_some() {
+            continue;
+        }
+        if value.get("id").and_then(|v| v.as_u64()) == Some(expected_id)
+            || value.get("return").is_some()
+            || value.get("error").is_some()
+        {
+            if let Some(err) = value.get("error") {
+                anyhow::bail!("QMP command returned error: {}", err);
+            }
+            return Ok(value);
+        }
+    }
+    anyhow::bail!("Exceeded maximum QMP messages without matching response")
+}
+
+#[cfg(target_family = "unix")]
+async fn qmp_connect_and_handshake(
+    qmp_socket: &Path,
+) -> Result<(BufReader<OwnedReadHalf>, OwnedWriteHalf)> {
+    let stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(qmp_socket))
+        .await
+        .context("Timed out connecting to QMP socket")?
+        .with_context(|| format!("Failed to connect to QMP socket {}", qmp_socket.display()))?;
+
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    // Read QMP greeting
+    let mut greeting = String::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut greeting))
+        .await
+        .context("Timed out waiting for QMP greeting")?
+        .context("Failed to read QMP greeting")?;
+    if !greeting.contains("QMP") {
+        anyhow::bail!("Invalid QMP greeting: {}", greeting.trim());
+    }
+
+    // Send qmp_capabilities handshake
+    let id = next_qmp_id();
+    let cap_cmd = format!("{{\"execute\":\"qmp_capabilities\",\"id\":{}}}\n", id);
+    write_half
+        .write_all(cap_cmd.as_bytes())
+        .await
+        .context("Failed to write qmp_capabilities")?;
+    write_half
+        .flush()
+        .await
+        .context("Failed to flush qmp_capabilities")?;
+
+    let _ = qmp_read_response(&mut reader, id).await?;
+
+    Ok((reader, write_half))
+}
+
+#[cfg(target_family = "unix")]
+async fn qmp_execute(
+    reader: &mut BufReader<OwnedReadHalf>,
+    write_half: &mut OwnedWriteHalf,
+    command: &str,
+) -> Result<serde_json::Value> {
+    let id = next_qmp_id();
+    let payload = format!("{{\"execute\":\"{}\",\"id\":{}}}\n", command, id);
+    write_half
+        .write_all(payload.as_bytes())
+        .await
+        .with_context(|| format!("Failed to send QMP command '{}'", command))?;
+    write_half
+        .flush()
+        .await
+        .with_context(|| format!("Failed to flush QMP command '{}'", command))?;
+    qmp_read_response(reader, id).await
 }
 
 // Unix-specific QEMU process management
@@ -67,39 +187,61 @@ pub struct QemuProcess {
     pid: Arc<Mutex<Option<u32>>>,
     qmp_socket: PathBuf,
     pid_path: PathBuf,
+    display_path: PathBuf,
     vm_id: String,
 }
 
 #[cfg(target_family = "unix")]
 impl QemuProcess {
     pub fn new(qmp_socket: PathBuf, pid_path: PathBuf, vm_id: String) -> Self {
+        let display_path = pid_path.with_file_name("display.json");
         Self {
             child: Arc::new(Mutex::new(None)),
             pid: Arc::new(Mutex::new(None)),
             qmp_socket,
             pid_path,
+            display_path,
             vm_id,
         }
     }
 
-    pub async fn start(&self, qemu_binary: &Path, args: Vec<String>) -> Result<u32> {
-        // Check for stale PID/socket from previous run
-        if self.pid_path.exists() {
-            if let Ok(pid_str) = fs::read_to_string(&self.pid_path) {
-                if let Ok(old_pid) = pid_str.trim().parse::<u32>() {
-                    if Self::is_process_alive(old_pid) {
-                        if Self::verify_qemu_process_with_vm_id(old_pid, &args, &self.vm_id) {
-                            anyhow::bail!("VM is already running with PID {}", old_pid);
-                        }
-                    }
-                }
+    fn read_pid_file(&self) -> Option<u32> {
+        let pid_str = fs::read_to_string(&self.pid_path).ok()?;
+        pid_str.trim().parse::<u32>().ok()
+    }
+
+    /// Resolve a verified running PID from in-memory state or `pid_path` on disk.
+    pub async fn resolve_running_pid(&self) -> Option<u32> {
+        if let Some(p) = *self.pid.lock().await {
+            if Self::is_process_alive(p)
+                && Self::verify_qemu_process_with_vm_id(p, &[], &self.vm_id)
+            {
+                return Some(p);
             }
         }
-
-        // Clean up stale socket if exists
-        if self.qmp_socket.exists() {
-            let _ = fs::remove_file(&self.qmp_socket);
+        if let Some(p) = self.read_pid_file() {
+            if Self::is_process_alive(p)
+                && Self::verify_qemu_process_with_vm_id(p, &[], &self.vm_id)
+            {
+                return Some(p);
+            }
         }
+        None
+    }
+
+    pub async fn start(
+        &self,
+        qemu_binary: &Path,
+        args: Vec<String>,
+        display: Option<&DisplayInfo>,
+    ) -> Result<u32> {
+        // Check if this VM is already running across invocations
+        if let Some(old_pid) = self.resolve_running_pid().await {
+            anyhow::bail!("VM is already running with PID {}", old_pid);
+        }
+
+        // Clean up stale runtime files from a previous crashed run
+        self.cleanup_files().await;
 
         let mut cmd = Command::new(qemu_binary);
         cmd.args(&args)
@@ -108,100 +250,55 @@ impl QemuProcess {
             .stderr(Stdio::null())
             .process_group(0);
 
-        let mut child = cmd.spawn().context("Failed to spawn QEMU process")?;
+        let child = cmd.spawn().context("Failed to spawn QEMU process")?;
         let pid = child.id().context("Failed to get QEMU PID")?;
-
-        if !Self::verify_qemu_process_with_vm_id(pid, &args, &self.vm_id) {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            anyhow::bail!("QEMU process verification failed - command line mismatch");
-        }
-
-        // Write PID file atomically
-        Self::write_pid_file_atomic(&self.pid_path, pid)?;
 
         *self.child.lock().await = Some(child);
         *self.pid.lock().await = Some(pid);
 
+        // Write PID file atomically (Rust is the single writer; -pidfile is not passed to QEMU)
+        if let Err(e) = Self::write_pid_file_atomic(&self.pid_path, pid) {
+            let _ = self.force_kill().await;
+            return Err(e);
+        }
+
         if let Err(e) = self.wait_qmp_ready().await {
-            // Rollback: kill QEMU process and clean up files
             let _ = self.force_kill().await;
             anyhow::bail!("QMP handshake failed: {}", e);
+        }
+
+        // Verify /proc/<pid>/cmdline AFTER QMP handshake so there is no fork/exec race
+        if !Self::verify_qemu_process_with_vm_id(pid, &[], &self.vm_id) {
+            let _ = self.force_kill().await;
+            anyhow::bail!("QEMU process verification failed - command line mismatch");
+        }
+
+        if let Some(display_info) = display {
+            if let Err(e) = write_display_info(&self.display_path, display_info) {
+                let _ = self.force_kill().await;
+                return Err(e);
+            }
         }
 
         Ok(pid)
     }
 
     fn write_pid_file_atomic(pid_path: &Path, pid: u32) -> Result<()> {
-        let temp_path = pid_path.with_extension("tmp");
-        fs::write(&temp_path, pid.to_string()).context("Failed to write temporary PID file")?;
-        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))
-            .context("Failed to set PID file permissions")?;
-        fs::rename(&temp_path, pid_path).context("Failed to rename PID file")?;
-        Ok(())
-    }
-
-    pub fn verify_qemu_process_with_vm_id(pid: u32, expected_args: &[String], vm_id: &str) -> bool {
-        let cmdline_path = format!("/proc/{}/cmdline", pid);
-        let cmdline_bytes = match fs::read(&cmdline_path) {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-
-        // Parse NUL-separated arguments
-        let args: Vec<&[u8]> = cmdline_bytes.split(|&b| b == 0).collect();
-        if args.is_empty() {
-            return false;
-        }
-
-        // First argument should be qemu-system
-        let first_arg = String::from_utf8_lossy(args[0]);
-        if !first_arg.contains("qemu-system") {
-            return false;
-        }
-
-        // Reconstruct full command line for matching
-        let cmdline = String::from_utf8_lossy(&cmdline_bytes);
-
-        // Check for VM ID in process arguments
-        if !cmdline.contains(vm_id) {
-            return false;
-        }
-
-        // Check that expected args are present
-        for arg in expected_args {
-            if !cmdline.contains(arg) {
-                return false;
-            }
-        }
-        true
+        atomic_write(pid_path, pid.to_string().as_bytes()).context("Failed to write PID file")
     }
 
     async fn wait_qmp_ready(&self) -> Result<()> {
         for _ in 0..100 {
-            if self.qmp_socket.exists() {
-                if let Ok(mut stream) = UnixStream::connect(&self.qmp_socket).await {
-                    let mut reader = BufReader::new(&mut stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.is_ok() {
-                        let line = line.trim();
-                        if line.contains("QMP") {
-                            // Send qmp_capabilities and wait for response
-                            let id = next_qmp_id();
-                            let cap_cmd =
-                                format!("{{\"execute\":\"qmp_capabilities\",\"id\":{}}}\n", id);
-                            stream.write_all(cap_cmd.as_bytes()).await?;
-                            stream.flush().await?;
-
-                            // Read response
-                            let mut response = String::new();
-                            let _ = reader.read_line(&mut response).await;
-                            if response.contains("return") {
-                                return Ok(());
-                            }
-                        }
-                    }
+            // Check if the child process exited early
+            if let Some(child) = self.child.lock().await.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    anyhow::bail!("QEMU process exited early with status: {}", status);
                 }
+            }
+
+            if self.qmp_socket.exists() && qmp_connect_and_handshake(&self.qmp_socket).await.is_ok()
+            {
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -209,62 +306,71 @@ impl QemuProcess {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
-        let pid = *self.pid.lock().await;
-        if pid.is_none() {
+        let Some(pid) = self.resolve_running_pid().await else {
+            self.cleanup_files().await;
             return Ok(());
-        }
+        };
 
-        // Try graceful shutdown via QMP
-        if let Ok(mut stream) = UnixStream::connect(&self.qmp_socket).await {
-            let id = next_qmp_id();
-            let shutdown_cmd = format!("{{\"execute\":\"system_powerdown\",\"id\":{}}}\n", id);
-            if stream.write_all(shutdown_cmd.as_bytes()).await.is_ok()
-                && stream.flush().await.is_ok()
+        // Try graceful shutdown via QMP (qmp_capabilities handshake BEFORE system_powerdown)
+        if self.qmp_socket.exists() {
+            if let Ok((mut reader, mut write_half)) =
+                qmp_connect_and_handshake(&self.qmp_socket).await
             {
-                // Read response
-                let mut reader = BufReader::new(&mut stream);
-                let mut response = String::new();
-                let _ = reader.read_line(&mut response).await;
-
-                // Wait for process to exit
-                for _ in 0..60 {
-                    if let Some(p) = *self.pid.lock().await {
-                        if !Self::is_process_alive(p) {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
+                let _ = qmp_execute(&mut reader, &mut write_half, "system_powerdown").await;
             }
         }
 
-        // Check if process exited gracefully
-        if let Some(p) = *self.pid.lock().await {
-            if Self::is_process_alive(p) {
-                anyhow::bail!("VM did not shut down gracefully within timeout; use force stop");
+        // Wait for process to exit
+        for _ in 0..60 {
+            if let Some(child) = self.child.lock().await.as_mut() {
+                let _ = child.try_wait();
             }
+            if !Self::is_process_alive(pid)
+                || !Self::verify_qemu_process_with_vm_id(pid, &[], &self.vm_id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
-        // Clean up files after process exits
+        if Self::is_process_alive(pid)
+            && Self::verify_qemu_process_with_vm_id(pid, &[], &self.vm_id)
+        {
+            anyhow::bail!("VM did not shut down gracefully within timeout; use force stop");
+        }
+
+        if let Some(mut child) = self.child.lock().await.take() {
+            let _ = child.wait().await;
+        }
+        *self.pid.lock().await = None;
         self.cleanup_files().await;
         Ok(())
     }
 
     pub async fn force_kill(&self) -> Result<()> {
-        let pid = *self.pid.lock().await;
-        if let Some(p) = pid {
-            if Self::is_process_alive(p) {
+        // Resolve PID from memory or pid_path and verify /proc/<pid>/cmdline belongs to this VM BEFORE SIGKILL
+        if let Some(p) = self.resolve_running_pid().await {
+            if Self::is_process_alive(p)
+                && Self::verify_qemu_process_with_vm_id(p, &[], &self.vm_id)
+            {
                 let _ = signal::kill(Pid::from_raw(p as i32), Signal::SIGKILL);
-                // Wait a bit for process to die
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                for _ in 0..40 {
+                    if let Some(child) = self.child.lock().await.as_mut() {
+                        let _ = child.try_wait();
+                    }
+                    if !Self::is_process_alive(p) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
             }
         }
+
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+
         *self.pid.lock().await = None;
         self.cleanup_files().await;
         Ok(())
@@ -273,32 +379,55 @@ impl QemuProcess {
     async fn cleanup_files(&self) {
         let _ = fs::remove_file(&self.pid_path);
         let _ = fs::remove_file(&self.qmp_socket);
-    }
-
-    fn is_process_alive(pid: u32) -> bool {
-        std::path::Path::new(&format!("/proc/{}", pid)).exists()
+        let _ = fs::remove_file(&self.display_path);
     }
 }
 
 // Non-Unix stub implementation
 #[cfg(not(target_family = "unix"))]
-pub struct QemuProcess;
+pub struct QemuProcess {
+    qmp_socket: PathBuf,
+    pid_path: PathBuf,
+    display_path: PathBuf,
+    vm_id: String,
+}
 
 #[cfg(not(target_family = "unix"))]
 impl QemuProcess {
-    pub fn new(_qmp_socket: PathBuf, _pid_path: PathBuf, _vm_id: String) -> Self {
-        Self
+    pub fn new(qmp_socket: PathBuf, pid_path: PathBuf, vm_id: String) -> Self {
+        let display_path = pid_path.with_file_name("display.json");
+        Self {
+            qmp_socket,
+            pid_path,
+            display_path,
+            vm_id,
+        }
     }
 
-    pub async fn start(&self, _qemu_binary: &Path, _args: Vec<String>) -> Result<u32> {
+    pub async fn resolve_running_pid(&self) -> Option<u32> {
+        None
+    }
+
+    pub async fn start(
+        &self,
+        _qemu_binary: &Path,
+        _args: Vec<String>,
+        _display: Option<&DisplayInfo>,
+    ) -> Result<u32> {
         anyhow::bail!("QEMU process management is only supported on Unix-like systems");
     }
 
     pub async fn shutdown(&self) -> Result<()> {
+        let _ = fs::remove_file(&self.pid_path);
+        let _ = fs::remove_file(&self.qmp_socket);
+        let _ = fs::remove_file(&self.display_path);
         Ok(())
     }
 
     pub async fn force_kill(&self) -> Result<()> {
+        let _ = fs::remove_file(&self.pid_path);
+        let _ = fs::remove_file(&self.qmp_socket);
+        let _ = fs::remove_file(&self.display_path);
         Ok(())
     }
 }
@@ -306,34 +435,27 @@ impl QemuProcess {
 impl QemuProcess {
     /// Get the QMP socket path
     pub fn qmp_socket(&self) -> &Path {
-        #[cfg(target_family = "unix")]
-        return &self.qmp_socket;
-        #[cfg(not(target_family = "unix"))]
-        return Path::new("");
+        &self.qmp_socket
     }
 
     /// Get the PID path
     pub fn pid_path(&self) -> &Path {
-        #[cfg(target_family = "unix")]
-        return &self.pid_path;
-        #[cfg(not(target_family = "unix"))]
-        return Path::new("");
+        &self.pid_path
+    }
+
+    /// Get the display info path
+    pub fn display_path(&self) -> &Path {
+        &self.display_path
     }
 
     /// Get the VM ID
     pub fn vm_id(&self) -> &str {
-        #[cfg(target_family = "unix")]
-        return &self.vm_id;
-        #[cfg(not(target_family = "unix"))]
-        return "";
+        &self.vm_id
     }
 
-    /// Get current PID
+    /// Get current verified running PID (checks memory and `pid_path`)
     pub async fn pid(&self) -> Option<u32> {
-        #[cfg(target_family = "unix")]
-        return *self.pid.lock().await;
-        #[cfg(not(target_family = "unix"))]
-        return None;
+        self.resolve_running_pid().await
     }
 
     /// Alias for pid() for compatibility
@@ -341,50 +463,69 @@ impl QemuProcess {
         self.pid().await
     }
 
-    /// Query VM status via QMP
+    /// Query VM status using PID verification and QMP
     pub async fn query_status(&self) -> Result<VmState> {
         #[cfg(target_family = "unix")]
         {
-            use crate::hypervisor::get_vm_status;
-            // We need the VM config and storage to call get_vm_status
-            // For now, return the basic state based on PID
-            if let Some(p) = *self.pid.lock().await {
-                if Self::is_process_alive(p) {
-                    return Ok(VmState::Running);
+            if self.resolve_running_pid().await.is_some() {
+                if self.qmp_socket.exists() {
+                    if let Ok(state) = query_qmp_status(&self.qmp_socket).await {
+                        return Ok(state);
+                    }
+                }
+                return Ok(VmState::Running);
+            }
+
+            if self.qmp_socket.exists() {
+                if let Ok(state) = query_qmp_status(&self.qmp_socket).await {
+                    return Ok(state);
                 }
             }
-            if self.qmp_socket.exists() {
-                return Ok(VmState::Unknown);
-            }
+
             Ok(VmState::Stopped)
         }
         #[cfg(not(target_family = "unix"))]
         {
-            Ok(VmState::Unknown)
+            if self.pid_path.exists() || self.qmp_socket.exists() {
+                Ok(VmState::Unknown)
+            } else {
+                Ok(VmState::Stopped)
+            }
         }
     }
 
-    /// Check if a process is alive by checking /proc
-    pub fn is_process_alive(_pid: u32) -> bool {
+    /// Check if a process is alive by checking /proc (treating zombie processes as dead)
+    pub fn is_process_alive(pid: u32) -> bool {
         #[cfg(target_family = "unix")]
         {
-            std::path::Path::new(&format!("/proc/{}", _pid)).exists()
+            let proc_dir = PathBuf::from(format!("/proc/{}", pid));
+            if !proc_dir.exists() {
+                return false;
+            }
+            if let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) {
+                // Process state is the first token after the closing ')' of comm
+                if let Some(after_comm) = stat.rsplit_once(')') {
+                    if let Some(state_char) = after_comm.1.trim_start().chars().next() {
+                        if state_char == 'Z' || state_char == 'X' {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
         }
         #[cfg(not(target_family = "unix"))]
         {
+            let _ = pid;
             false
         }
     }
 
     /// Verify QEMU process belongs to this VM by checking /proc/<pid>/cmdline
-    pub fn verify_qemu_process_with_vm_id(
-        _pid: u32,
-        _expected_args: &[String],
-        _vm_id: &str,
-    ) -> bool {
+    pub fn verify_qemu_process_with_vm_id(pid: u32, expected_args: &[String], vm_id: &str) -> bool {
         #[cfg(target_family = "unix")]
         {
-            let cmdline_path = format!("/proc/{}/cmdline", _pid);
+            let cmdline_path = format!("/proc/{}/cmdline", pid);
             let cmdline_bytes = match fs::read(&cmdline_path) {
                 Ok(c) => c,
                 Err(_) => return false,
@@ -402,16 +543,24 @@ impl QemuProcess {
                 return false;
             }
 
-            // Check for VM ID in process arguments
             let cmdline = String::from_utf8_lossy(&cmdline_bytes);
+
+            // Check for VM ID in process arguments
             if !cmdline.contains(vm_id) {
                 return false;
+            }
+
+            for arg in expected_args {
+                if !cmdline.contains(arg) {
+                    return false;
+                }
             }
 
             true
         }
         #[cfg(not(target_family = "unix"))]
         {
+            let _ = (pid, expected_args, vm_id);
             false
         }
     }
@@ -419,7 +568,7 @@ impl QemuProcess {
 
 pub fn build_qemu_args(
     config: &VmConfig,
-    qemu_binary: &Path,
+    _qemu_binary: &Path,
     storage: &StoragePaths,
     _qemu_version: &QemuVersion,
     host_info: &HostInfo,
@@ -427,18 +576,16 @@ pub fn build_qemu_args(
     let vm_dir = storage.vm_dir(&config.id)?;
     let disk_path = vm_dir.join("disk.qcow2");
     let qmp_socket = vm_dir.join("qmp.sock");
-    let pid_path = vm_dir.join("qemu.pid");
     let seed_iso = vm_dir.join("seed.iso");
     let ovmf_code = host_info.ovmf_code_paths.first().cloned();
     let ovmf_vars = host_info.ovmf_vars_paths.first().cloned();
 
-    // Determine if KVM acceleration is available
-    let use_kvm = host_info.kvm_available && cfg!(target_os = "linux");
+    // Determine if KVM acceleration is available and accessible
+    let use_kvm = host_info.kvm_available && host_info.kvm_accessible && cfg!(target_os = "linux");
 
-    // Allocate SPICE port for display
+    // Dynamically allocate a free SPICE port for display
     let spice_port = allocate_spice_port(&config.id);
 
-    // Build display configuration
     let display = Some(DisplayInfo {
         protocol: "spice".to_string(),
         host: "127.0.0.1".to_string(),
@@ -447,9 +594,6 @@ pub fn build_qemu_args(
     });
 
     let mut args = Vec::new();
-
-    // QEMU binary
-    args.push(qemu_binary.to_string_lossy().to_string());
 
     // Machine type
     if use_kvm {
@@ -462,7 +606,11 @@ pub fn build_qemu_args(
 
     // CPU
     args.push("-cpu".to_string());
-    args.push("host".to_string());
+    if use_kvm {
+        args.push("host".to_string());
+    } else {
+        args.push("max".to_string());
+    }
 
     // SMP
     args.push("-smp".to_string());
@@ -472,15 +620,23 @@ pub fn build_qemu_args(
     args.push("-m".to_string());
     args.push(format!("{}M", config.memory_mb));
 
-    // Dynamic maxmem (double the requested memory, up to 16G)
-    let maxmem_mb = (config.memory_mb * 2).min(16384);
-    args.push("-object".to_string());
-    args.push(format!("memory-backend-ram,size={}M,id=ram", maxmem_mb));
-
     // Firmware
     match config.firmware {
         FirmwareType::UEFI => {
             if let (Some(code), Some(vars)) = (ovmf_code, ovmf_vars) {
+                // Copy host OVMF_VARS.fd to a per-VM writable copy inside vm_dir if not present
+                let vm_ovmf_vars = vm_dir.join("OVMF_VARS.fd");
+                if !vm_ovmf_vars.exists() {
+                    fs::copy(&vars, &vm_ovmf_vars).with_context(|| {
+                        format!(
+                            "Failed to copy OVMF_VARS from {} to {}",
+                            vars.display(),
+                            vm_ovmf_vars.display()
+                        )
+                    })?;
+                    set_secure_permissions(&vm_ovmf_vars, 0o600)?;
+                }
+
                 args.push("-drive".to_string());
                 args.push(format!(
                     "if=pflash,format=raw,readonly=on,file={}",
@@ -489,7 +645,7 @@ pub fn build_qemu_args(
                 args.push("-drive".to_string());
                 args.push(format!(
                     "if=pflash,format=raw,file={}",
-                    qemu_escape(&vars.to_string_lossy())
+                    qemu_escape(&vm_ovmf_vars.to_string_lossy())
                 ));
             } else {
                 anyhow::bail!("UEFI firmware not found. Please install OVMF/edk2 package.");
@@ -516,10 +672,10 @@ pub fn build_qemu_args(
         ));
     }
 
-    // ISO (if provided)
+    // ISO (if provided) - raw path option, do NOT apply qemu_escape
     if let Some(iso) = &config.iso_path {
         args.push("-cdrom".to_string());
-        args.push(qemu_escape(&iso.to_string_lossy()));
+        args.push(iso.to_string_lossy().to_string());
     }
 
     // Network
@@ -533,10 +689,14 @@ pub fn build_qemu_args(
         }
     }
 
-    // SPICE display
+    // Graphics device for SPICE
+    args.push("-device".to_string());
+    args.push("virtio-vga".to_string());
+
+    // SPICE display (localhost only)
     args.push("-spice".to_string());
     args.push(format!(
-        "port={},addr=127.0.0.1,disable-ticketing=off",
+        "port={},addr=127.0.0.1,disable-ticketing=on",
         spice_port
     ));
 
@@ -555,11 +715,7 @@ pub fn build_qemu_args(
         qemu_escape(&qmp_socket.to_string_lossy())
     ));
 
-    // PID file
-    args.push("-pidfile".to_string());
-    args.push(pid_path.to_string_lossy().to_string());
-
-    // No graphical output (headless)
+    // No local GUI window (SPICE provides remote display)
     args.push("-display".to_string());
     args.push("none".to_string());
 
@@ -573,7 +729,9 @@ pub fn build_qemu_args(
     args.push("-rtc".to_string());
     args.push("base=utc,clock=host".to_string());
 
-    // USB tablet for better mouse integration
+    // USB controller + USB tablet for better mouse integration
+    args.push("-device".to_string());
+    args.push("qemu-xhci".to_string());
     args.push("-device".to_string());
     args.push("usb-tablet".to_string());
 
@@ -594,47 +752,16 @@ pub fn build_qemu_args(
 }
 
 /// Handle telemetry command - query QEMU status via QMP
-pub async fn handle_telemetry(_qmp_socket: &Path) -> Result<serde_json::Value> {
+pub async fn handle_telemetry(qmp_socket: &Path) -> Result<serde_json::Value> {
     #[cfg(target_family = "unix")]
     {
         if !qmp_socket.exists() {
             anyhow::bail!("QMP socket not found: {}", qmp_socket.display());
         }
 
-        let mut stream = UnixStream::connect(qmp_socket).await?;
-        let mut reader = BufReader::new(&mut stream);
+        let (mut reader, mut write_half) = qmp_connect_and_handshake(qmp_socket).await?;
+        let json = qmp_execute(&mut reader, &mut write_half, "query-status").await?;
 
-        // Read QMP greeting
-        let mut greeting = String::new();
-        reader.read_line(&mut greeting).await?;
-        if !greeting.contains("QMP") {
-            anyhow::bail!("Invalid QMP greeting");
-        }
-
-        // Send qmp_capabilities
-        let id = next_qmp_id();
-        let cap_cmd = format!("{{\"execute\":\"qmp_capabilities\",\"id\":{}}}\n", id);
-        stream.write_all(cap_cmd.as_bytes()).await?;
-        stream.flush().await?;
-
-        // Read qmp_capabilities response
-        let mut response = String::new();
-        reader.read_line(&mut response).await?;
-
-        // Send query-status
-        let id = next_qmp_id();
-        let status_cmd = format!("{{\"execute\":\"query-status\",\"id\":{}}}\n", id);
-        stream.write_all(status_cmd.as_bytes()).await?;
-        stream.flush().await?;
-
-        // Read query-status response
-        let mut response = String::new();
-        reader.read_line(&mut response).await?;
-
-        // Parse JSON response
-        let json: serde_json::Value = serde_json::from_str(response.trim())?;
-
-        // Extract status
         let status = json
             .get("return")
             .and_then(|r| r.get("status"))
@@ -648,91 +775,28 @@ pub async fn handle_telemetry(_qmp_socket: &Path) -> Result<serde_json::Value> {
     }
     #[cfg(not(target_family = "unix"))]
     {
+        let _ = qmp_socket;
         anyhow::bail!("QMP telemetry is only supported on Unix-like systems");
     }
 }
 
-/// Get VM status by querying QMP
+/// Get VM status by checking verified PID and querying QMP
 pub async fn get_vm_status(vm: &VmConfig, storage: &StoragePaths) -> Result<VmState> {
-    let vm_dir = storage.vm_dir(&vm.id)?;
-    let qmp_socket = vm_dir.join("qmp.sock");
-    let pid_path = vm_dir.join("qemu.pid");
-
-    // First check if PID file exists and process is alive
-    if pid_path.exists() {
-        if let Ok(pid_str) = fs::read_to_string(&pid_path) {
-            if let Ok(_pid) = pid_str.trim().parse::<u32>() {
-                #[cfg(target_family = "unix")]
-                {
-                    if std::path::Path::new(&format!("/proc/{}", _pid)).exists() {
-                        // Try to get status via QMP
-                        if qmp_socket.exists() {
-                            if let Ok(status) = query_qmp_status(&qmp_socket).await {
-                                return Ok(status);
-                            }
-                        }
-                        // Process exists but QMP not available, assume running
-                        return Ok(VmState::Running);
-                    }
-                }
-                #[cfg(not(target_family = "unix"))]
-                {
-                    // On non-Unix, we can't easily check /proc
-                    return Ok(VmState::Unknown);
-                }
-            }
-        }
-    }
-
-    // Check if QMP socket exists (stale)
-    if qmp_socket.exists() {
-        return Ok(VmState::Unknown);
-    }
-
-    Ok(VmState::Stopped)
+    let qmp_socket = vm.qmp_socket_path(storage);
+    let pid_path = vm.pid_path(storage);
+    let process = QemuProcess::new(qmp_socket, pid_path, vm.id.clone());
+    process.query_status().await
 }
 
 #[cfg(target_family = "unix")]
-#[allow(dead_code)]
-async fn query_qmp_status(_qmp_socket: &Path) -> Result<VmState> {
-    if !_qmp_socket.exists() {
+async fn query_qmp_status(qmp_socket: &Path) -> Result<VmState> {
+    if !qmp_socket.exists() {
         anyhow::bail!("QMP socket not found");
     }
 
-    let mut stream = UnixStream::connect(_qmp_socket).await?;
-    let mut reader = BufReader::new(&mut stream);
+    let (mut reader, mut write_half) = qmp_connect_and_handshake(qmp_socket).await?;
+    let json = qmp_execute(&mut reader, &mut write_half, "query-status").await?;
 
-    // Read QMP greeting
-    let mut greeting = String::new();
-    reader.read_line(&mut greeting).await?;
-    if !greeting.contains("QMP") {
-        anyhow::bail!("Invalid QMP greeting");
-    }
-
-    // Send qmp_capabilities
-    let id = next_qmp_id();
-    let cap_cmd = format!("{{\"execute\":\"qmp_capabilities\",\"id\":{}}}\n", id);
-    stream.write_all(cap_cmd.as_bytes()).await?;
-    stream.flush().await?;
-
-    // Read qmp_capabilities response
-    let mut response = String::new();
-    reader.read_line(&mut response).await?;
-
-    // Send query-status
-    let id = next_qmp_id();
-    let status_cmd = format!("{{\"execute\":\"query-status\",\"id\":{}}}\n", id);
-    stream.write_all(status_cmd.as_bytes()).await?;
-    stream.flush().await?;
-
-    // Read query-status response
-    let mut response = String::new();
-    reader.read_line(&mut response).await?;
-
-    // Parse JSON response
-    let json: serde_json::Value = serde_json::from_str(response.trim())?;
-
-    // Extract status
     let status = json
         .get("return")
         .and_then(|r| r.get("status"))
@@ -746,10 +810,4 @@ async fn query_qmp_status(_qmp_socket: &Path) -> Result<VmState> {
         "inmigrate" | "finish-migrate" => VmState::Unknown,
         _ => VmState::Unknown,
     })
-}
-
-#[cfg(not(target_family = "unix"))]
-#[allow(dead_code)]
-async fn query_qmp_status(_qmp_socket: &Path) -> Result<VmState> {
-    Ok(VmState::Unknown)
 }

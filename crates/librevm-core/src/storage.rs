@@ -1,15 +1,13 @@
 use anyhow::{Context, Result};
-use dirs;
 #[cfg(unix)]
-use nix::fcntl::{flock, FlockArg};
+use nix::fcntl::{Flock, FlockArg};
 #[cfg(unix)]
 use nix::sys::stat::Mode;
 use std::fs;
+use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 #[allow(dead_code)]
 const LIBREVM_DIR_MODE: u32 = 0o700;
@@ -40,16 +38,34 @@ impl StoragePaths {
         })
     }
 
+    pub fn locks_dir(&self) -> PathBuf {
+        self.data_dir.join("locks")
+    }
+
     pub fn ensure_dirs(&self) -> Result<()> {
-        Self::create_secure_dir(&self.data_dir)?;
-        Self::create_secure_dir(&self.config_dir)?;
-        Self::create_secure_dir(&self.vms_dir)?;
+        Self::create_secure_dir_under(&self.data_dir, &self.data_dir)?;
+        Self::create_secure_dir_under(&self.config_dir, &self.config_dir)?;
+        let vms_root = if self.vms_dir.starts_with(&self.data_dir) {
+            &self.data_dir
+        } else {
+            &self.vms_dir
+        };
+        Self::create_secure_dir_under(&self.vms_dir, vms_root)?;
+        Self::create_secure_dir_under(&self.locks_dir(), &self.data_dir)?;
         Ok(())
     }
 
     pub fn create_secure_dir(path: &Path) -> Result<()> {
         Self::validate_no_symlinks(path)?;
+        Self::ensure_dir_with_mode(path)
+    }
 
+    pub fn create_secure_dir_under(path: &Path, root: &Path) -> Result<()> {
+        Self::validate_no_symlinks_under(path, root)?;
+        Self::ensure_dir_with_mode(path)
+    }
+
+    fn ensure_dir_with_mode(path: &Path) -> Result<()> {
         if path.exists() {
             #[cfg(unix)]
             {
@@ -77,12 +93,54 @@ impl StoragePaths {
         Ok(())
     }
 
+    /// Validate that no path component within `root` (from `root` down to `path`) is a symlink.
+    /// Does not inspect system ancestors above `root` (e.g. `/home -> /var/home`).
+    pub fn validate_no_symlinks_under(path: &Path, root: &Path) -> Result<()> {
+        let rel = path.strip_prefix(root).with_context(|| {
+            format!(
+                "Path {} is not under root {}",
+                path.display(),
+                root.display()
+            )
+        })?;
+
+        let mut current = root.to_path_buf();
+        if let Ok(metadata) = fs::symlink_metadata(&current) {
+            if metadata.file_type().is_symlink() {
+                anyhow::bail!("Path contains symlink: {}", current.display());
+            }
+        }
+
+        for component in rel.components() {
+            match component {
+                Component::ParentDir => {
+                    anyhow::bail!(
+                        "Path contains parent directory traversal: {}",
+                        path.display()
+                    );
+                }
+                Component::CurDir => continue,
+                Component::Normal(segment) => {
+                    current.push(segment);
+                    if let Ok(metadata) = fs::symlink_metadata(&current) {
+                        if metadata.file_type().is_symlink() {
+                            anyhow::bail!("Path contains symlink: {}", current.display());
+                        }
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    anyhow::bail!("Unexpected absolute component in path: {}", path.display());
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn validate_no_symlinks(path: &Path) -> Result<()> {
         let mut current = path;
         while let Some(parent) = current.parent() {
-            if current.exists() {
-                let metadata =
-                    fs::symlink_metadata(current).context("Failed to read symlink metadata")?;
+            if let Ok(metadata) = fs::symlink_metadata(current) {
                 if metadata.file_type().is_symlink() {
                     anyhow::bail!("Path contains symlink: {}", current.display());
                 }
@@ -95,8 +153,13 @@ impl StoragePaths {
     pub fn vm_dir(&self, vm_id: &str) -> Result<PathBuf> {
         Self::validate_vm_id(vm_id)?;
         let vm_path = self.vms_dir.join(vm_id);
-        Self::create_secure_dir(&vm_path)?;
-        Self::validate_no_symlinks(&vm_path)?;
+        let root = if self.vms_dir.starts_with(&self.data_dir) {
+            &self.data_dir
+        } else {
+            &self.vms_dir
+        };
+        Self::create_secure_dir_under(&vm_path, root)?;
+        Self::validate_no_symlinks_under(&vm_path, root)?;
         Ok(vm_path)
     }
 
@@ -122,19 +185,21 @@ impl StoragePaths {
     }
 
     pub fn resolve_safe_path(&self, base: &Path, relative: &str) -> Result<PathBuf> {
+        let rel_path = Path::new(relative);
+        if rel_path.is_absolute() {
+            anyhow::bail!("Relative path cannot be absolute: {}", relative);
+        }
+
+        let target = base.join(rel_path);
+        // Validate symlink components BEFORE canonicalize()
+        Self::validate_no_symlinks_under(&target, base)?;
+
         let base_canonical = fs::canonicalize(base).context("Failed to canonicalize base path")?;
-        let target = base_canonical.join(relative);
         let target_canonical =
             fs::canonicalize(&target).context("Failed to canonicalize target path")?;
 
         if !target_canonical.starts_with(&base_canonical) {
             anyhow::bail!("Path traversal attempt detected");
-        }
-
-        let metadata = fs::symlink_metadata(&target_canonical)
-            .context("Failed to read target symlink metadata")?;
-        if metadata.file_type().is_symlink() {
-            anyhow::bail!("Target is a symlink");
         }
 
         Ok(target_canonical)
@@ -148,10 +213,10 @@ impl Default for StoragePaths {
 }
 
 /// VM-level lock to prevent concurrent operations on the same VM.
-/// Uses flock(2) on a lock file in the VM directory (Unix only).
+/// Uses flock(2) on a centralized lock file under `<data_dir>/locks/<vm_id>.lock` (Unix only).
 #[cfg(unix)]
 pub struct VmLock {
-    lock_file: fs::File,
+    _lock: Flock<fs::File>,
 }
 
 #[cfg(unix)]
@@ -159,28 +224,30 @@ impl VmLock {
     /// Acquire an exclusive lock for the given VM ID.
     /// Returns the lock guard which releases the lock when dropped.
     pub fn acquire(storage: &StoragePaths, vm_id: &str) -> Result<Self> {
-        let vm_dir = storage.vm_dir(vm_id)?;
-        let lock_path = vm_dir.join(".lock");
+        StoragePaths::validate_vm_id(vm_id)?;
+        let locks_dir = storage.locks_dir();
+        StoragePaths::create_secure_dir_under(&locks_dir, &storage.data_dir)?;
+        let lock_path = locks_dir.join(format!("{}.lock", vm_id));
+        StoragePaths::validate_no_symlinks_under(&lock_path, &storage.data_dir)?;
 
-        // Create lock file if it doesn't exist
         let lock_file = fs::OpenOptions::new()
             .create(true)
             .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&lock_path)
             .context("Failed to open lock file")?;
 
-        // Acquire exclusive lock (non-blocking)
-        flock(lock_file.as_raw_fd(), FlockArg::LockExclusiveNonblock)
-            .context("Failed to acquire VM lock - another operation may be in progress")?;
+        // Acquire exclusive lock (non-blocking); Flock automatically unlocks on drop
+        let lock =
+            Flock::lock(lock_file, FlockArg::LockExclusiveNonblock).map_err(|(_, err)| {
+                anyhow::anyhow!(
+                    "Failed to acquire VM lock - another operation may be in progress: {}",
+                    err
+                )
+            })?;
 
-        Ok(Self { lock_file })
-    }
-}
-
-#[cfg(unix)]
-impl Drop for VmLock {
-    fn drop(&mut self) {
-        let _ = flock(self.lock_file.as_raw_fd(), FlockArg::Unlock);
+        Ok(Self { _lock: lock })
     }
 }
 
@@ -190,22 +257,32 @@ pub struct VmLock;
 
 #[cfg(not(unix))]
 impl VmLock {
-    pub fn acquire(_storage: &StoragePaths, _vm_id: &str) -> Result<Self> {
+    pub fn acquire(_storage: &StoragePaths, vm_id: &str) -> Result<Self> {
+        StoragePaths::validate_vm_id(vm_id)?;
         Ok(Self)
     }
 }
 
 pub fn check_path_safety(path: &Path, base: &Path) -> Result<()> {
+    // Check symlink components BEFORE canonicalize()
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() {
+            anyhow::bail!("Path is a symlink: {}", path.display());
+        }
+    }
+    if path.starts_with(base) {
+        StoragePaths::validate_no_symlinks_under(path, base)?;
+    }
+
     let base_canonical = fs::canonicalize(base).context("Failed to canonicalize base")?;
+    if path.starts_with(&base_canonical) {
+        StoragePaths::validate_no_symlinks_under(path, &base_canonical)?;
+    }
+
     let path_canonical = fs::canonicalize(path).context("Failed to canonicalize path")?;
 
     if !path_canonical.starts_with(&base_canonical) {
         anyhow::bail!("Path escapes base directory");
-    }
-
-    let metadata = fs::symlink_metadata(&path_canonical).context("Failed to read metadata")?;
-    if metadata.file_type().is_symlink() {
-        anyhow::bail!("Path is a symlink");
     }
 
     Ok(())
@@ -223,39 +300,53 @@ pub fn set_secure_permissions(_path: &Path, _mode: u32) -> Result<()> {
     }
 }
 
-/// Atomically write a file with symlink protection.
-/// Creates a temporary file with unique name in the same directory, writes content, then renames.
+/// Atomically write a file with symlink protection and 0600 permissions from creation.
+/// Creates a temporary file with unique name in the same directory, writes content, syncs, then renames.
 pub fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    let parent = path
+        .parent()
+        .context("Target path has no parent directory")?;
 
-    // Validate parent directory has no symlinks
-    if let Some(parent) = path.parent() {
-        StoragePaths::validate_no_symlinks(parent)?;
+    // Check immediate parent and target (if present) for symlinks without breaking on system ancestor symlinks
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("Parent directory is a symlink: {}", parent.display());
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("Target path is a symlink: {}", path.display());
+        }
     }
 
-    // Create temp file with unique name in same directory for atomic rename
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temp_path = path.with_extension(format!("tmp.{}", timestamp));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let temp_path = parent.join(format!(".{}.tmp.{}", file_name, uuid::Uuid::new_v4()));
 
-    // Write to temp file
-    fs::write(&temp_path, content).context("Failed to write temporary file")?;
-    #[cfg(unix)]
-    {
-        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))
-            .context("Failed to set temp file permissions")?;
+    let write_result = (|| -> Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+
+        let mut file = opts
+            .open(&temp_path)
+            .context("Failed to create temporary file securely")?;
+        file.write_all(content)
+            .context("Failed to write temporary file")?;
+        file.sync_all().context("Failed to sync temporary file")?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
     }
 
-    // Atomically rename temp to target (overwrites on Unix)
-    fs::rename(&temp_path, path).context("Failed to rename temp file to target")?;
-
-    // Verify the result is not a symlink
-    let metadata = fs::symlink_metadata(path).context("Failed to read target metadata")?;
-    if metadata.file_type().is_symlink() {
-        let _ = fs::remove_file(path);
-        anyhow::bail!("Target path is a symlink after write");
+    if let Err(e) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e).context("Failed to rename temp file to target");
     }
 
     Ok(())

@@ -1,21 +1,20 @@
 use crate::model::VmConfig;
-use crate::storage::StoragePaths;
+use crate::storage::{atomic_write, set_secure_permissions, StoragePaths};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use sha_crypt::{sha512_simple, Sha512Params};
 use std::fs;
+use std::io::Write;
 #[cfg(target_family = "unix")]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
-use tempfile::tempdir;
 
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct CloudConfig {
     hostname: String,
     users: Vec<User>,
-    // Allow additional fields to be added via serde
 }
 
 #[derive(Serialize)]
@@ -38,13 +37,29 @@ struct MetaData {
     local_hostname: String,
 }
 
+fn write_file_0600_new(path: &Path, content: &[u8]) -> Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(target_family = "unix")]
+    {
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("Failed to create file securely: {}", path.display()))?;
+    file.write_all(content)
+        .with_context(|| format!("Failed to write file: {}", path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("Failed to sync file: {}", path.display()))?;
+    Ok(())
+}
+
 pub fn generate_cloud_init_data(vm: &VmConfig) -> Result<(String, String)> {
     let instance_id = format!("librevm-{}", &vm.id[..8.min(vm.id.len())]);
 
     let has_password = !vm.identity.password_hash.is_empty();
     let lock_passwd = !has_password;
 
-    // If password is empty, set a locked password hash placeholder
     let passwd = if has_password {
         vm.identity.password_hash.clone()
     } else {
@@ -93,11 +108,8 @@ pub fn write_cloud_init_files(
 
     let (user_data, meta_data) = generate_cloud_init_data(vm)?;
 
-    fs::write(&user_data_path, user_data).context("Failed to write user-data")?;
-    fs::write(&meta_data_path, meta_data).context("Failed to write meta-data")?;
-
-    crate::storage::set_secure_permissions(&user_data_path, 0o600)?;
-    crate::storage::set_secure_permissions(&meta_data_path, 0o600)?;
+    atomic_write(&user_data_path, user_data.as_bytes()).context("Failed to write user-data")?;
+    atomic_write(&meta_data_path, meta_data.as_bytes()).context("Failed to write meta-data")?;
 
     Ok((user_data_path, meta_data_path))
 }
@@ -108,75 +120,92 @@ pub fn generate_seed_iso(
     xorriso_path: Option<&Path>,
     genisoimage_path: Option<&Path>,
 ) -> Result<std::path::PathBuf> {
+    let vm_dir = storage.vm_dir(&vm.id)?;
     let iso_path = vm.seed_iso_path(storage);
 
-    let staging_dir = tempdir().context("Failed to create temporary staging directory")?;
+    // Create 0700 staging directory inside vm_dir so the final rename is same-filesystem and atomic
+    let staging_dir = tempfile::Builder::new()
+        .prefix(".seed-staging-")
+        .tempdir_in(&vm_dir)
+        .context("Failed to create temporary staging directory")?;
     let staging_path = staging_dir.path();
+    set_secure_permissions(staging_path, 0o700)?;
+
+    let content_dir = staging_path.join("content");
+    fs::create_dir(&content_dir).context("Failed to create staging content directory")?;
+    set_secure_permissions(&content_dir, 0o700)?;
 
     let (user_data, meta_data) = generate_cloud_init_data(vm)?;
-    fs::write(staging_path.join("user-data"), user_data)
+    write_file_0600_new(&content_dir.join("user-data"), user_data.as_bytes())
         .context("Failed to write user-data to staging")?;
-    fs::write(staging_path.join("meta-data"), meta_data)
+    write_file_0600_new(&content_dir.join("meta-data"), meta_data.as_bytes())
         .context("Failed to write meta-data to staging")?;
+
+    let staging_iso = staging_path.join("seed.iso");
+    let staging_iso_str = staging_iso
+        .to_str()
+        .context("Staging ISO path contains invalid UTF-8")?;
+    let content_dir_str = content_dir
+        .to_str()
+        .context("Staging content path contains invalid UTF-8")?;
 
     let mut last_error = None;
 
     if let Some(xorriso) = xorriso_path {
-        let status = Command::new(xorriso)
+        let output = Command::new(xorriso)
             .args([
                 "-as",
                 "mkisofs",
                 "-output",
-                iso_path
-                    .to_str()
-                    .context("ISO path contains invalid UTF-8")?,
+                staging_iso_str,
                 "-volid",
                 "cidata",
                 "-joliet",
                 "-rock",
-                staging_path
-                    .to_str()
-                    .context("Staging path contains invalid UTF-8")?,
+                content_dir_str,
             ])
-            .status()
+            .output()
             .context("Failed to execute xorriso")?;
 
-        if status.success() {
-            #[cfg(target_family = "unix")]
-            fs::set_permissions(&iso_path, fs::Permissions::from_mode(0o600))
-                .context("Failed to set seed ISO permissions to 0600")?;
+        if output.status.success() {
+            set_secure_permissions(&staging_iso, 0o600)?;
+            fs::rename(&staging_iso, &iso_path)
+                .context("Failed to move seed ISO atomically into VM directory")?;
             return Ok(iso_path);
         }
-        last_error = Some(anyhow::anyhow!("xorriso failed with status: {}", status));
+        let _ = fs::remove_file(&staging_iso);
+        last_error = Some(anyhow::anyhow!(
+            "xorriso failed with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
 
     if let Some(genisoimage) = genisoimage_path {
-        let status = Command::new(genisoimage)
+        let output = Command::new(genisoimage)
             .args([
                 "-output",
-                iso_path
-                    .to_str()
-                    .context("ISO path contains invalid UTF-8")?,
+                staging_iso_str,
                 "-volid",
                 "cidata",
                 "-joliet",
                 "-rock",
-                staging_path
-                    .to_str()
-                    .context("Staging path contains invalid UTF-8")?,
+                content_dir_str,
             ])
-            .status()
+            .output()
             .context("Failed to execute genisoimage")?;
 
-        if status.success() {
-            #[cfg(target_family = "unix")]
-            fs::set_permissions(&iso_path, fs::Permissions::from_mode(0o600))
-                .context("Failed to set seed ISO permissions to 0600")?;
+        if output.status.success() {
+            set_secure_permissions(&staging_iso, 0o600)?;
+            fs::rename(&staging_iso, &iso_path)
+                .context("Failed to move seed ISO atomically into VM directory")?;
             return Ok(iso_path);
         }
+        let _ = fs::remove_file(&staging_iso);
         last_error = Some(anyhow::anyhow!(
-            "genisoimage failed with status: {}",
-            status
+            "genisoimage failed with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
 

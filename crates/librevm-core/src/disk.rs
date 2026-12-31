@@ -31,13 +31,17 @@ pub struct SnapshotInfo {
 pub fn create_disk(qemu_img: &Path, path: &Path, size_gb: u64) -> Result<()> {
     let size_str = format!("{}G", size_gb);
     let path_str = path_to_str(path)?;
-    let status = Command::new(qemu_img)
+    let output = Command::new(qemu_img)
         .args(["create", "-f", "qcow2", path_str, &size_str])
-        .status()
+        .output()
         .context("Failed to execute qemu-img create")?;
 
-    if !status.success() {
-        anyhow::bail!("qemu-img create failed with exit code: {:?}", status.code());
+    if !output.status.success() {
+        anyhow::bail!(
+            "qemu-img create failed with exit code {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
     Ok(())
 }
@@ -45,7 +49,7 @@ pub fn create_disk(qemu_img: &Path, path: &Path, size_gb: u64) -> Result<()> {
 pub fn get_disk_info(qemu_img: &Path, path: &Path) -> Result<DiskInfo> {
     let path_str = path_to_str(path)?;
     let output = Command::new(qemu_img)
-        .args(["info", "--output=json", path_str])
+        .args(["info", "-U", "--output=json", path_str])
         .output()
         .context("Failed to execute qemu-img info")?;
 
@@ -107,13 +111,36 @@ pub fn get_disk_info(qemu_img: &Path, path: &Path) -> Result<DiskInfo> {
 pub fn resize_disk(qemu_img: &Path, path: &Path, new_size_gb: u64) -> Result<()> {
     let size_str = format!("{}G", new_size_gb);
     let path_str = path_to_str(path)?;
-    let status = Command::new(qemu_img)
+    let output = Command::new(qemu_img)
         .args(["resize", path_str, &size_str])
-        .status()
+        .output()
         .context("Failed to execute qemu-img resize")?;
 
-    if !status.success() {
-        anyhow::bail!("qemu-img resize failed with exit code: {:?}", status.code());
+    if !output.status.success() {
+        anyhow::bail!(
+            "qemu-img resize failed with exit code {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_snapshot_name(snapshot_name: &str) -> Result<()> {
+    if snapshot_name.is_empty() {
+        anyhow::bail!("Snapshot name cannot be empty");
+    }
+    if snapshot_name.len() > 128 {
+        anyhow::bail!("Snapshot name too long (max 128 characters)");
+    }
+    if snapshot_name.starts_with('-') {
+        anyhow::bail!("Snapshot name cannot start with '-'");
+    }
+    if !snapshot_name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+    {
+        anyhow::bail!("Snapshot name contains invalid characters (only [A-Za-z0-9._-] allowed)");
     }
     Ok(())
 }
@@ -135,17 +162,19 @@ pub async fn create_snapshot(
     path: &Path,
     snapshot_name: &str,
 ) -> Result<()> {
+    validate_snapshot_name(snapshot_name)?;
     check_vm_not_running(vm, storage).await?;
     let path_str = path_to_str(path)?;
-    let status = Command::new(qemu_img)
+    let output = Command::new(qemu_img)
         .args(["snapshot", "-c", snapshot_name, path_str])
-        .status()
+        .output()
         .context("Failed to execute qemu-img snapshot create")?;
 
-    if !status.success() {
+    if !output.status.success() {
         anyhow::bail!(
-            "qemu-img snapshot create failed with exit code: {:?}",
-            status.code()
+            "qemu-img snapshot create failed with exit code {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
         );
     }
     Ok(())
@@ -163,17 +192,19 @@ pub async fn apply_snapshot(
     path: &Path,
     snapshot_name: &str,
 ) -> Result<()> {
+    validate_snapshot_name(snapshot_name)?;
     check_vm_not_running(vm, storage).await?;
     let path_str = path_to_str(path)?;
-    let status = Command::new(qemu_img)
+    let output = Command::new(qemu_img)
         .args(["snapshot", "-a", snapshot_name, path_str])
-        .status()
+        .output()
         .context("Failed to execute qemu-img snapshot apply")?;
 
-    if !status.success() {
+    if !output.status.success() {
         anyhow::bail!(
-            "qemu-img snapshot apply failed with exit code: {:?}",
-            status.code()
+            "qemu-img snapshot apply failed with exit code {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
         );
     }
     Ok(())
@@ -186,33 +217,19 @@ pub async fn delete_snapshot(
     path: &Path,
     snapshot_name: &str,
 ) -> Result<()> {
+    validate_snapshot_name(snapshot_name)?;
     check_vm_not_running(vm, storage).await?;
     let path_str = path_to_str(path)?;
-    let status = Command::new(qemu_img)
+    let output = Command::new(qemu_img)
         .args(["snapshot", "-d", snapshot_name, path_str])
-        .status()
+        .output()
         .context("Failed to execute qemu-img snapshot delete")?;
 
-    if !status.success() {
+    if !output.status.success() {
         anyhow::bail!(
-            "qemu-img snapshot delete failed with exit code: {:?}",
-            status.code()
-        );
-    }
-    Ok(())
-}
-
-pub fn commit_snapshot(qemu_img: &Path, path: &Path) -> Result<()> {
-    let path_str = path_to_str(path)?;
-    let status = Command::new(qemu_img)
-        .args(["snapshot", "-c", "auto-commit", path_str])
-        .status()
-        .context("Failed to execute qemu-img snapshot commit")?;
-
-    if !status.success() {
-        anyhow::bail!(
-            "qemu-img snapshot commit failed with exit code: {:?}",
-            status.code()
+            "qemu-img snapshot delete failed with exit code {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
         );
     }
     Ok(())

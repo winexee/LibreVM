@@ -22,7 +22,7 @@ pub enum FirmwareType {
     UEFI,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum OsType {
     Linux,
@@ -48,7 +48,7 @@ impl Default for IdentityProfile {
             password_hash: String::new(),
             hostname: "librevm".to_string(),
             authorized_keys: Vec::new(),
-            passwordless_sudo: true,
+            passwordless_sudo: false,
         }
     }
 }
@@ -140,6 +140,10 @@ impl VmConfig {
         if self.identity.hostname.trim().is_empty() {
             anyhow::bail!("Identity hostname cannot be empty");
         }
+        Ok(())
+    }
+
+    pub fn validate_iso(&self) -> Result<()> {
         if let Some(iso) = &self.iso_path {
             if !iso.exists() {
                 anyhow::bail!("ISO file does not exist: {}", iso.display());
@@ -214,6 +218,10 @@ impl VmConfig {
 
     pub fn pid_path(&self, storage: &StoragePaths) -> PathBuf {
         storage.vms_dir.join(&self.id).join("qemu.pid")
+    }
+
+    pub fn display_path(&self, storage: &StoragePaths) -> PathBuf {
+        storage.vms_dir.join(&self.id).join("display.json")
     }
 
     pub fn snapshots_dir(&self, storage: &StoragePaths) -> PathBuf {
