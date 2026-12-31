@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -21,6 +22,13 @@ try:
         OsType,
         IdentityProfile,
         HostInfo,
+        TaskRecord,
+        format_duration,
+        get_host_label,
+        get_host_uptime_seconds,
+        get_host_user,
+        get_hostname,
+        get_storage_usage,
     )
     STATE_AVAILABLE = True
 except ImportError:
@@ -126,6 +134,48 @@ class TestHostInfo(unittest.TestCase):
         self.assertEqual(hi.total_memory_mb, 16384)
         self.assertTrue(hi.kvm_available)
         self.assertTrue(hi.kvm_accessible)
+
+
+@unittest.skipUnless(STATE_AVAILABLE, "librevm_state not available")
+class TestHostHelpers(unittest.TestCase):
+    def test_host_identity_helpers(self):
+        user = get_host_user()
+        host = get_hostname()
+        label = get_host_label()
+
+        self.assertIsInstance(user, str)
+        self.assertTrue(len(user) > 0)
+        self.assertIsInstance(host, str)
+        self.assertTrue(len(host) > 0)
+        self.assertEqual(label, f"{user}@{host}")
+
+    def test_format_duration(self):
+        self.assertEqual(format_duration(None), "—")
+        self.assertEqual(format_duration(-1), "—")
+        self.assertEqual(format_duration(0), "00:00:00")
+        self.assertEqual(format_duration(65), "00:01:05")
+        self.assertEqual(format_duration(3661), "01:01:01")
+        self.assertEqual(format_duration(90061), "1d 01:01:01")
+
+    def test_get_storage_usage_and_uptime(self):
+        usage = get_storage_usage()
+        for key in (
+            "total_bytes",
+            "used_bytes",
+            "free_bytes",
+            "total_gb",
+            "used_gb",
+            "free_gb",
+        ):
+            self.assertIn(key, usage)
+            self.assertIsInstance(usage[key], int)
+        self.assertGreater(usage["total_bytes"], 0)
+        self.assertGreaterEqual(usage["total_bytes"], usage["used_bytes"])
+
+        uptime = get_host_uptime_seconds()
+        if uptime is not None:
+            self.assertIsInstance(uptime, float)
+            self.assertGreaterEqual(uptime, 0.0)
 
 
 @unittest.skipUnless(STATE_AVAILABLE, "librevm_state not available")
@@ -372,6 +422,249 @@ class TestLibreVMStateSubprocess(unittest.TestCase):
                 self.assertFalse(result["success"])
                 self.assertIsNotNone(result["error"])
                 self.assertIn(f"{op_name} boom", result["error"])
+
+    def test_reboot_vm_calls_stop_then_start_and_reports_callbacks(self):
+        # Success path: stop -> start
+        self.state.vms = {
+            "vm-1": VmConfig(id="vm-1", name="Web Server", status=VmStatus.RUNNING)
+        }
+        done = threading.Event()
+        result = {}
+
+        def on_done(success, error):
+            result["success"] = success
+            result["error"] = error
+            done.set()
+
+        with patch("librevm_state.subprocess.run") as mock_run:
+            mock_run.side_effect = [
+                _make_completed_process(stdout=json.dumps({"success": True})),
+                _make_completed_process(stdout=json.dumps({"pid": 4321})),
+            ]
+            self.state.reboot_vm("vm-1", callback=on_done)
+            self.assertTrue(done.wait(timeout=5), "reboot_vm callback timed out")
+
+        self.assertTrue(result["success"])
+        self.assertIsNone(result["error"])
+        self.assertEqual(len(mock_run.call_args_list), 2)
+        self.assertEqual(
+            mock_run.call_args_list[0].args[0],
+            ["/usr/bin/librevm-core", "stop", "--id", "vm-1"],
+        )
+        self.assertGreaterEqual(mock_run.call_args_list[0].kwargs["timeout"], 45)
+        self.assertEqual(
+            mock_run.call_args_list[1].args[0],
+            ["/usr/bin/librevm-core", "start", "--id", "vm-1"],
+        )
+        self.assertEqual(self.state.get_vm("vm-1").status, VmStatus.RUNNING)
+        self.assertIn("vm-1", self.state.vm_started_at)
+
+        # Failure path: stop succeeds, start fails
+        done_fail = threading.Event()
+        fail_res = {}
+
+        def on_fail(success, error):
+            fail_res["success"] = success
+            fail_res["error"] = error
+            done_fail.set()
+
+        with patch("librevm_state.subprocess.run") as mock_run:
+            mock_run.side_effect = [
+                _make_completed_process(stdout=json.dumps({"success": True})),
+                _make_completed_process(stdout="", stderr="start failed after stop", returncode=1),
+            ]
+            self.state.reboot_vm("vm-1", callback=on_fail)
+            self.assertTrue(done_fail.wait(timeout=5), "reboot_vm failure callback timed out")
+
+        self.assertFalse(fail_res["success"])
+        self.assertIn("start failed after stop", fail_res["error"])
+        latest_task = self.state.get_recent_tasks()[0]
+        self.assertEqual(latest_task.task, "Reboot VM")
+        self.assertEqual(latest_task.status, "failed")
+        self.assertIn("start failed after stop", latest_task.result)
+
+    def test_recent_tasks_recording_across_all_operations(self):
+        # 1. create_vm success & failure (verifying running -> succeeded / failed transitions)
+        observed_running = []
+
+        def create_ok_side_effect(*_args, **_kwargs):
+            tasks = self.state.get_recent_tasks()
+            if tasks and tasks[0].task == "Create VM" and tasks[0].status == "running":
+                observed_running.append(tasks[0].status)
+            if "list" in _args[0]:
+                return _make_completed_process(stdout=json.dumps({"vms": []}))
+            return _make_completed_process(stdout=json.dumps({"id": "vm-new"}))
+
+        with patch("librevm_state.subprocess.run", side_effect=create_ok_side_effect):
+            self.assertEqual(self.state.create_vm(name="Alpha"), "vm-new")
+        self.assertEqual(observed_running, ["running"])
+        task = self.state.get_recent_tasks()[0]
+        self.assertIsInstance(task, TaskRecord)
+        self.assertEqual(task.task, "Create VM")
+        self.assertEqual(task.target, "Alpha")
+        self.assertEqual(task.initiator, get_host_user())
+        self.assertEqual(task.status, "succeeded")
+        self.assertEqual(task.result, "Completed")
+        self.assertNotEqual(task.completed_at, "—")
+
+        with patch(
+            "librevm_state.subprocess.run",
+            return_value=_make_completed_process(stderr="disk full", returncode=1),
+        ):
+            self.assertIsNone(self.state.create_vm(name="Beta"))
+        task = self.state.get_recent_tasks()[0]
+        self.assertEqual(task.task, "Create VM")
+        self.assertEqual(task.status, "failed")
+        self.assertIn("disk full", task.result)
+
+        # 2. Async VM & snapshot operations: start, stop, reboot, delete, snapshots
+        async_ops = [
+            ("Power On VM", lambda cb: self.state.start_vm("vm-1", callback=cb), [json.dumps({"pid": 100})]),
+            ("Shut Down VM", lambda cb: self.state.stop_vm("vm-1", force=False, callback=cb), [json.dumps({"success": True})]),
+            ("Reboot VM", lambda cb: self.state.reboot_vm("vm-1", callback=cb), [json.dumps({"success": True}), json.dumps({"pid": 101})]),
+            ("Delete VM", lambda cb: self.state.delete_vm("vm-1", callback=cb), [json.dumps({"success": True})]),
+            ("Create Snapshot", lambda cb: self.state.create_snapshot("vm-1", "s1", callback=cb), [json.dumps({"success": True})]),
+            ("Restore Snapshot", lambda cb: self.state.apply_snapshot("vm-1", "s1", callback=cb), [json.dumps({"success": True})]),
+            ("Delete Snapshot", lambda cb: self.state.delete_snapshot("vm-1", "s1", callback=cb), [json.dumps({"success": True})]),
+        ]
+
+        for expected_task_name, invoker, ok_stdouts in async_ops:
+            # Success transition: running -> succeeded
+            with self.subTest(task=expected_task_name, outcome="succeeded"):
+                self.state.vms = {"vm-1": VmConfig(id="vm-1", name="Node-1", status=VmStatus.RUNNING)}
+                done = threading.Event()
+                seen_running = []
+                responses = iter([_make_completed_process(stdout=s) for s in ok_stdouts])
+
+                def ok_run(*_args, **_kwargs):
+                    cur = self.state.get_recent_tasks()
+                    if cur and cur[0].task == expected_task_name and cur[0].status == "running":
+                        seen_running.append(True)
+                    return next(responses)
+
+                with patch("librevm_state.subprocess.run", side_effect=ok_run):
+                    invoker(lambda _ok, _err: done.set())
+                    self.assertTrue(done.wait(timeout=5))
+
+                self.assertTrue(seen_running, f"{expected_task_name} did not record running state")
+                rec = self.state.get_recent_tasks()[0]
+                self.assertEqual(rec.task, expected_task_name)
+                self.assertIn("Node-1", rec.target)
+                self.assertEqual(rec.status, "succeeded")
+                self.assertEqual(rec.result, "Completed")
+                self.assertNotEqual(rec.completed_at, "—")
+
+            # Failure transition: running -> failed with error detail
+            with self.subTest(task=expected_task_name, outcome="failed"):
+                self.state.vms = {"vm-1": VmConfig(id="vm-1", name="Node-1", status=VmStatus.RUNNING)}
+                done = threading.Event()
+                with patch(
+                    "librevm_state.subprocess.run",
+                    return_value=_make_completed_process(stderr=f"{expected_task_name} err", returncode=1),
+                ):
+                    invoker(lambda _ok, _err: done.set())
+                    self.assertTrue(done.wait(timeout=5))
+
+                rec = self.state.get_recent_tasks()[0]
+                self.assertEqual(rec.task, expected_task_name)
+                self.assertEqual(rec.status, "failed")
+                self.assertIn(f"{expected_task_name} err", rec.result)
+                self.assertNotEqual(rec.completed_at, "—")
+
+        # 3. open_console success & failure
+        self.state.vms = {"vm-1": VmConfig(id="vm-1", name="Node-1", status=VmStatus.RUNNING)}
+        telemetry_ok = json.dumps(
+            {"display": {"protocol": "spice", "host": "127.0.0.1", "port": 5920}}
+        )
+        with patch(
+            "librevm_state.subprocess.run",
+            return_value=_make_completed_process(stdout=telemetry_ok),
+        ), patch("librevm_state.subprocess.Popen"):
+            self.assertTrue(self.state.open_console("vm-1"))
+        rec = self.state.get_recent_tasks()[0]
+        self.assertEqual(rec.task, "Open Console")
+        self.assertEqual(rec.target, "Node-1")
+        self.assertEqual(rec.status, "succeeded")
+        self.assertIn("remote-viewer", rec.result)
+
+        with patch(
+            "librevm_state.subprocess.run",
+            return_value=_make_completed_process(stdout=json.dumps({"display": None})),
+        ):
+            self.assertFalse(self.state.open_console("vm-1"))
+        rec = self.state.get_recent_tasks()[0]
+        self.assertEqual(rec.task, "Open Console")
+        self.assertEqual(rec.status, "failed")
+        self.assertIn("No display info", rec.result)
+
+    def test_multi_vm_independent_runtime_tracking_and_telemetry(self):
+        now = time.monotonic()
+        self.state.vms = {
+            "vm-a": VmConfig(id="vm-a", name="App-A", status=VmStatus.RUNNING),
+            "vm-b": VmConfig(id="vm-b", name="App-B", status=VmStatus.RUNNING),
+            "vm-c": VmConfig(id="vm-c", name="Idle-C", status=VmStatus.STOPPED),
+        }
+        self.state.vm_started_at = {
+            "vm-a": now - 305.0,
+            "vm-b": now - 3723.0,
+        }
+
+        # Verify independent uptimes for 2 running VMs vs stopped VM
+        uptime_a = self.state.get_vm_uptime("vm-a")
+        uptime_b = self.state.get_vm_uptime("vm-b")
+        self.assertTrue(uptime_a.startswith("00:05:"))
+        self.assertTrue(uptime_b.startswith("01:02:"))
+        self.assertNotEqual(uptime_a, uptime_b)
+        self.assertEqual(self.state.get_vm_uptime("vm-c"), "—")
+
+        # Poll telemetry for running VMs and verify independent display labels
+        telemetry_done = threading.Event()
+        self.state.add_callback(telemetry_done.set)
+
+        def telemetry_side_effect(cmd, **_kwargs):
+            if "vm-a" in cmd:
+                return _make_completed_process(
+                    stdout=json.dumps(
+                        {"display": {"protocol": "spice", "host": "127.0.0.1", "port": 5911}}
+                    )
+                )
+            if "vm-b" in cmd:
+                return _make_completed_process(
+                    stdout=json.dumps(
+                        {"display": {"protocol": "vnc", "host": "127.0.0.1", "port": 5905}}
+                    )
+                )
+            raise AssertionError(f"Unexpected telemetry call for non-running VM: {cmd}")
+
+        with patch("librevm_state.subprocess.run", side_effect=telemetry_side_effect):
+            self.state.refresh_running_telemetry()
+            self.assertTrue(telemetry_done.wait(timeout=5))
+
+        self.assertEqual(self.state.get_vm_console_label("vm-a"), "spice:5911")
+        self.assertEqual(self.state.get_vm_console_label("vm-b"), "vnc:5905")
+        self.assertEqual(self.state.get_vm_console_label("vm-c"), "—")
+
+        # Stopping vm-a must NOT clear vm-b's uptime or display info
+        stop_done = threading.Event()
+        with patch(
+            "librevm_state.subprocess.run",
+            return_value=_make_completed_process(stdout=json.dumps({"success": True})),
+        ):
+            self.state.stop_vm("vm-a", callback=lambda _ok, _err: stop_done.set())
+            self.assertTrue(stop_done.wait(timeout=5))
+
+        self.assertEqual(self.state.get_vm("vm-a").status, VmStatus.STOPPED)
+        self.assertNotIn("vm-a", self.state.vm_started_at)
+        self.assertNotIn("vm-a", self.state.vm_displays)
+        self.assertEqual(self.state.get_vm_uptime("vm-a"), "—")
+        self.assertEqual(self.state.get_vm_console_label("vm-a"), "—")
+
+        # vm-b remains running with intact uptime and console label
+        self.assertEqual(self.state.get_vm("vm-b").status, VmStatus.RUNNING)
+        self.assertIn("vm-b", self.state.vm_started_at)
+        self.assertIn("vm-b", self.state.vm_displays)
+        self.assertTrue(self.state.get_vm_uptime("vm-b").startswith("01:02:"))
+        self.assertEqual(self.state.get_vm_console_label("vm-b"), "vnc:5905")
 
     def test_open_console_spice_never_calls_vncviewer(self):
         telemetry_json = json.dumps(

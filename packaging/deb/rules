@@ -22,6 +22,7 @@ override_dh_auto_install:
 	install -Dm644 usr/share/librevm/__init__.py debian/librevm/usr/share/librevm/__init__.py
 	install -Dm755 usr/share/librevm/librevm_gui.py debian/librevm/usr/share/librevm/librevm_gui.py
 	install -Dm644 usr/share/librevm/librevm_state.py debian/librevm/usr/share/librevm/librevm_state.py
+	install -Dm644 usr/share/librevm/librevm.svg debian/librevm/usr/share/librevm/librevm.svg
 	# Install launcher script
 	install -Dm755 usr/bin/librevm debian/librevm/usr/bin/librevm
 	# Install desktop entry and icon

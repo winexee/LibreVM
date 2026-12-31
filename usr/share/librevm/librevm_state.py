@@ -1,10 +1,20 @@
+import ctypes
+import getpass
 import inspect
 import json
+import os
+import shutil
+import socket
 import subprocess
+import sys
 import threading
+import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
 import gi
 gi.require_version('GLib', '2.0')
 from gi.repository import GLib
@@ -83,7 +93,7 @@ class VmConfig:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "VmConfig":
-        identity_data = data.get("identity", {})
+        identity_data = data.get("identity") or {}
         return cls(
             id=data["id"],
             name=data["name"],
@@ -120,7 +130,119 @@ class HostInfo:
     ovmf_vars_paths: List[str] = field(default_factory=list)
 
 
+@dataclass
+class TaskRecord:
+    id: str
+    task: str
+    target: str
+    initiator: str
+    started_at: str
+    result: str = "Running"
+    completed_at: str = "—"
+    status: str = "running"
+
+
+def get_host_user() -> str:
+    """Return the current local username safely across platforms."""
+    try:
+        user = getpass.getuser()
+        if user:
+            return user
+    except Exception:
+        pass
+    return os.environ.get("USER") or os.environ.get("USERNAME") or "user"
+
+
+def get_hostname() -> str:
+    """Return the local hostname safely across platforms."""
+    try:
+        host = socket.gethostname()
+        if host:
+            return host
+    except Exception:
+        pass
+    return "localhost"
+
+
+def get_host_label() -> str:
+    """Return user@hostname label for the top header bar."""
+    return f"{get_host_user()}@{get_hostname()}"
+
+
+def get_host_uptime_seconds() -> Optional[float]:
+    """Return host uptime in seconds using platform-appropriate APIs."""
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/uptime", "r", encoding="utf-8") as fh:
+                first = fh.read().strip().split()[0]
+                return float(first)
+        except (OSError, ValueError, IndexError):
+            return None
+    if sys.platform == "win32":
+        try:
+            get_tick = ctypes.windll.kernel32.GetTickCount64
+            get_tick.restype = ctypes.c_uint64
+            return float(get_tick()) / 1000.0
+        except Exception:
+            return None
+    return None
+
+
+def format_duration(seconds: Optional[float]) -> str:
+    """Format a duration in seconds as HH:MM:SS or Xd HH:MM:SS."""
+    if seconds is None or seconds < 0:
+        return "—"
+    total = int(seconds)
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def get_storage_usage(path: Optional[str] = None) -> Dict[str, int]:
+    """Return host disk storage metrics for the given path or user home."""
+    candidates: List[str] = []
+    if path:
+        candidates.append(path)
+    try:
+        candidates.append(str(Path.home()))
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        candidates.append(os.environ.get("SystemDrive", "C:") + "\\")
+    else:
+        candidates.append("/")
+
+    for target in candidates:
+        try:
+            usage = shutil.disk_usage(target)
+            gib = 1024 ** 3
+            return {
+                "total_bytes": usage.total,
+                "used_bytes": usage.used,
+                "free_bytes": usage.free,
+                "total_gb": int(round(usage.total / gib)),
+                "used_gb": int(round(usage.used / gib)),
+                "free_gb": int(round(usage.free / gib)),
+            }
+        except OSError:
+            continue
+
+    return {
+        "total_bytes": 0,
+        "used_bytes": 0,
+        "free_bytes": 0,
+        "total_gb": 0,
+        "used_gb": 0,
+        "free_gb": 0,
+    }
+
+
 class LibreVMState:
+    MAX_RECENT_TASKS = 50
+
     def __init__(self, core_binary: str = "librevm-core"):
         self.core_binary = core_binary
         self.vms: Dict[str, VmConfig] = {}
@@ -128,6 +250,11 @@ class LibreVMState:
         self._last_error: Optional[str] = None
         self._lock = threading.RLock()
         self._callbacks: List[Callable[[], None]] = []
+        self.vm_displays: Dict[str, Dict[str, Any]] = {}
+        self.vm_started_at: Dict[str, float] = {}
+        self.recent_tasks: List[TaskRecord] = []
+        self._task_seq: int = 0
+        self._telemetry_poll_in_flight: bool = False
 
     @property
     def host_info(self) -> Optional[HostInfo]:
@@ -156,6 +283,70 @@ class LibreVMState:
             callbacks = list(self._callbacks)
         for callback in callbacks:
             GLib.idle_add(callback)
+
+    def _vm_target_label(self, vm_id: str) -> str:
+        with self._lock:
+            vm = self.vms.get(vm_id)
+            return vm.name if vm else vm_id
+
+    def _start_task(self, task: str, target: str) -> TaskRecord:
+        with self._lock:
+            self._task_seq += 1
+            record = TaskRecord(
+                id=f"task-{self._task_seq}",
+                task=task,
+                target=target,
+                initiator=get_host_user(),
+                started_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                result="Running",
+                completed_at="—",
+                status="running",
+            )
+            self.recent_tasks.insert(0, record)
+            if len(self.recent_tasks) > self.MAX_RECENT_TASKS:
+                del self.recent_tasks[self.MAX_RECENT_TASKS:]
+        self._notify()
+        return record
+
+    def _finish_task(
+        self,
+        record: TaskRecord,
+        success: bool,
+        detail: Optional[str] = None,
+    ) -> None:
+        with self._lock:
+            record.completed_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            record.status = "succeeded" if success else "failed"
+            if detail:
+                record.result = detail
+            else:
+                record.result = "Completed" if success else "Failed"
+
+    def get_recent_tasks(self) -> List[TaskRecord]:
+        with self._lock:
+            return list(self.recent_tasks)
+
+    def get_vm_console_label(self, vm_id: str) -> str:
+        with self._lock:
+            vm = self.vms.get(vm_id)
+            if not vm or vm.status != VmStatus.RUNNING:
+                return "—"
+            display = self.vm_displays.get(vm_id)
+            if not display or display.get("port") is None:
+                return "—"
+            protocol = (display.get("protocol") or "spice").lower()
+            return f"{protocol}:{display['port']}"
+
+    def get_vm_uptime(self, vm_id: str) -> str:
+        with self._lock:
+            vm = self.vms.get(vm_id)
+            if not vm or vm.status != VmStatus.RUNNING:
+                return "—"
+            started = self.vm_started_at.get(vm_id)
+            if started is None:
+                return "—"
+            elapsed = max(0.0, time.monotonic() - started)
+            return format_duration(elapsed)
 
     def _dispatch_result_callback(
         self,
@@ -247,11 +438,63 @@ class LibreVMState:
             try:
                 data = self._run_core_command(["list"])
                 vms_data = data.get("vms", [])
+                now = time.monotonic()
                 with self._lock:
-                    self.vms = {vm["id"]: VmConfig.from_dict(vm) for vm in vms_data}
+                    new_vms = {vm["id"]: VmConfig.from_dict(vm) for vm in vms_data}
+                    self.vms = new_vms
+                    valid_ids = set(new_vms.keys())
+                    for vm_id in list(self.vm_started_at.keys()):
+                        if vm_id not in valid_ids:
+                            self.vm_started_at.pop(vm_id, None)
+                    for vm_id in list(self.vm_displays.keys()):
+                        if vm_id not in valid_ids:
+                            self.vm_displays.pop(vm_id, None)
+                    for vm_id, vm in new_vms.items():
+                        if vm.status == VmStatus.RUNNING:
+                            if vm_id not in self.vm_started_at:
+                                self.vm_started_at[vm_id] = now
+                        else:
+                            self.vm_started_at.pop(vm_id, None)
+                            self.vm_displays.pop(vm_id, None)
             except RuntimeError as e:
                 print(f"Failed to refresh VMs: {e}")
             finally:
+                self._notify()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh_running_telemetry(self) -> None:
+        """Poll display telemetry for running VMs without overlapping polls."""
+        with self._lock:
+            if self._telemetry_poll_in_flight:
+                return
+            running_ids = [
+                vm_id for vm_id, vm in self.vms.items()
+                if vm.status == VmStatus.RUNNING
+            ]
+            if not running_ids:
+                return
+            self._telemetry_poll_in_flight = True
+
+        def worker():
+            try:
+                for vm_id in running_ids:
+                    try:
+                        telemetry = self._run_core_command(
+                            ["telemetry", "--id", vm_id],
+                            timeout=10,
+                        )
+                        display = telemetry.get("display")
+                        with self._lock:
+                            if isinstance(display, dict):
+                                self.vm_displays[vm_id] = display
+                            else:
+                                self.vm_displays.pop(vm_id, None)
+                    except RuntimeError:
+                        continue
+            finally:
+                with self._lock:
+                    self._telemetry_poll_in_flight = False
                 self._notify()
 
         threading.Thread(target=worker, daemon=True).start()
@@ -293,16 +536,23 @@ class LibreVMState:
             stdin_input = password
 
         def run_create() -> Optional[str]:
+            task = self._start_task("Create VM", name)
             try:
                 data = self._run_core_command(args, stdin_input=stdin_input, timeout=60)
                 vm_id = data.get("id", "")
                 self._set_last_error(None)
                 if vm_id:
+                    self._finish_task(task, True, "Completed")
                     self.refresh_vms()
-                return vm_id if vm_id else None
+                    return vm_id
+                self._finish_task(task, False, "Empty VM ID returned")
+                self._notify()
+                return None
             except RuntimeError as e:
                 print(f"Failed to create VM: {e}")
                 self._set_last_error(str(e))
+                self._finish_task(task, False, str(e))
+                self._notify()
                 return None
 
         if callback:
@@ -320,6 +570,7 @@ class LibreVMState:
         callback: Optional[Callable[[bool, Optional[str]], None]] = None,
     ) -> None:
         def worker():
+            task = self._start_task("Power On VM", self._vm_target_label(vm_id))
             success = False
             error: Optional[str] = None
             try:
@@ -327,11 +578,13 @@ class LibreVMState:
                 with self._lock:
                     if vm_id in self.vms:
                         self.vms[vm_id].status = VmStatus.RUNNING
+                    self.vm_started_at[vm_id] = time.monotonic()
                 success = True
             except RuntimeError as e:
                 error = str(e)
                 print(f"Failed to start VM: {e}")
             finally:
+                self._finish_task(task, success, None if success else error)
                 self._notify()
                 self._dispatch_result_callback(callback, success, error)
 
@@ -344,6 +597,8 @@ class LibreVMState:
         callback: Optional[Callable[[bool, Optional[str]], None]] = None,
     ) -> None:
         def worker():
+            task_name = "Force Stop VM" if force else "Shut Down VM"
+            task = self._start_task(task_name, self._vm_target_label(vm_id))
             success = False
             error: Optional[str] = None
             try:
@@ -355,11 +610,47 @@ class LibreVMState:
                 with self._lock:
                     if vm_id in self.vms:
                         self.vms[vm_id].status = VmStatus.STOPPED
+                    self.vm_started_at.pop(vm_id, None)
+                    self.vm_displays.pop(vm_id, None)
                 success = True
             except RuntimeError as e:
                 error = str(e)
                 print(f"Failed to stop VM: {e}")
             finally:
+                self._finish_task(task, success, None if success else error)
+                self._notify()
+                self._dispatch_result_callback(callback, success, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def reboot_vm(
+        self,
+        vm_id: str,
+        callback: Optional[Callable[[bool, Optional[str]], None]] = None,
+    ) -> None:
+        """Gracefully stop and restart a VM."""
+        def worker():
+            task = self._start_task("Reboot VM", self._vm_target_label(vm_id))
+            success = False
+            error: Optional[str] = None
+            try:
+                self._run_core_command(["stop", "--id", vm_id], timeout=45)
+                with self._lock:
+                    if vm_id in self.vms:
+                        self.vms[vm_id].status = VmStatus.STOPPED
+                    self.vm_started_at.pop(vm_id, None)
+                    self.vm_displays.pop(vm_id, None)
+                self._run_core_command(["start", "--id", vm_id], timeout=30)
+                with self._lock:
+                    if vm_id in self.vms:
+                        self.vms[vm_id].status = VmStatus.RUNNING
+                    self.vm_started_at[vm_id] = time.monotonic()
+                success = True
+            except RuntimeError as e:
+                error = str(e)
+                print(f"Failed to reboot VM: {e}")
+            finally:
+                self._finish_task(task, success, None if success else error)
                 self._notify()
                 self._dispatch_result_callback(callback, success, error)
 
@@ -371,17 +662,21 @@ class LibreVMState:
         callback: Optional[Callable[..., None]] = None,
     ) -> None:
         def worker():
+            task = self._start_task("Delete VM", self._vm_target_label(vm_id))
             success = False
             error: Optional[str] = None
             try:
                 self._run_core_command(["delete", "--id", vm_id], timeout=30)
                 with self._lock:
                     self.vms.pop(vm_id, None)
+                    self.vm_started_at.pop(vm_id, None)
+                    self.vm_displays.pop(vm_id, None)
                 success = True
             except RuntimeError as e:
                 error = str(e)
                 print(f"Failed to delete VM: {e}")
             finally:
+                self._finish_task(task, success, None if success else error)
                 self._notify()
                 self._dispatch_result_callback(callback, success, error)
 
@@ -406,6 +701,8 @@ class LibreVMState:
         callback: Optional[Callable[[bool, Optional[str]], None]] = None,
     ) -> None:
         def worker():
+            target = f"{self._vm_target_label(vm_id)} ({name})"
+            task = self._start_task("Create Snapshot", target)
             success = False
             error: Optional[str] = None
             try:
@@ -418,6 +715,7 @@ class LibreVMState:
                 error = str(e)
                 print(f"Failed to create snapshot: {e}")
             finally:
+                self._finish_task(task, success, None if success else error)
                 self._notify()
                 self._dispatch_result_callback(callback, success, error)
 
@@ -458,6 +756,8 @@ class LibreVMState:
         callback: Optional[Callable[[bool, Optional[str]], None]] = None,
     ) -> None:
         def worker():
+            target = f"{self._vm_target_label(vm_id)} ({name})"
+            task = self._start_task("Restore Snapshot", target)
             success = False
             error: Optional[str] = None
             try:
@@ -470,6 +770,7 @@ class LibreVMState:
                 error = str(e)
                 print(f"Failed to apply snapshot: {e}")
             finally:
+                self._finish_task(task, success, None if success else error)
                 self._notify()
                 self._dispatch_result_callback(callback, success, error)
 
@@ -482,6 +783,8 @@ class LibreVMState:
         callback: Optional[Callable[[bool, Optional[str]], None]] = None,
     ) -> None:
         def worker():
+            target = f"{self._vm_target_label(vm_id)} ({name})"
+            task = self._start_task("Delete Snapshot", target)
             success = False
             error: Optional[str] = None
             try:
@@ -494,6 +797,7 @@ class LibreVMState:
                 error = str(e)
                 print(f"Failed to delete snapshot: {e}")
             finally:
+                self._finish_task(task, success, None if success else error)
                 self._notify()
                 self._dispatch_result_callback(callback, success, error)
 
@@ -515,13 +819,21 @@ class LibreVMState:
 
     def open_console(self, vm_id: str) -> bool:
         """Open the VM console using an available viewer matching the display protocol."""
+        task = self._start_task("Open Console", self._vm_target_label(vm_id))
         try:
             # Get telemetry to find display info
             telemetry = self.get_telemetry(vm_id)
             display = telemetry.get("display")
             if not display:
-                print("No display info available for VM")
+                msg = "No display info available for VM"
+                print(msg)
+                self._finish_task(task, False, msg)
+                self._notify()
                 return False
+
+            with self._lock:
+                if isinstance(display, dict):
+                    self.vm_displays[vm_id] = display
 
             protocol = (display.get("protocol") or "spice").lower()
             host = display.get("host", "127.0.0.1")
@@ -540,22 +852,33 @@ class LibreVMState:
                     ["vncviewer", vnc_target],
                 ]
             else:
-                print(f"Unsupported console display protocol: {protocol}")
+                msg = f"Unsupported console display protocol: {protocol}"
+                print(msg)
+                self._finish_task(task, False, msg)
+                self._notify()
                 return False
 
             for viewer_args in viewers:
                 try:
                     subprocess.Popen(viewer_args, start_new_session=True)
                     print(f"Launched console viewer: {viewer_args[0]}")
+                    self._finish_task(task, True, f"Opened with {viewer_args[0]}")
+                    self._notify()
                     return True
                 except FileNotFoundError:
                     continue
 
             if protocol == "spice":
-                print("No suitable SPICE viewer found. Install remote-viewer, spicy, or virt-viewer")
+                msg = "No suitable SPICE viewer found. Install remote-viewer, spicy, or virt-viewer"
             else:
-                print("No suitable VNC viewer found. Install vncviewer")
+                msg = "No suitable VNC viewer found. Install vncviewer"
+            print(msg)
+            self._finish_task(task, False, msg)
+            self._notify()
             return False
         except RuntimeError as e:
-            print(f"Failed to open console: {e}")
+            msg = f"Failed to open console: {e}"
+            print(msg)
+            self._finish_task(task, False, msg)
+            self._notify()
             return False
