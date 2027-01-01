@@ -78,14 +78,45 @@ pub fn read_display_info(display_path: &Path) -> Option<DisplayInfo> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceleratorConfig {
     pub name: &'static str,
-    pub machine_arg: &'static str,
+    pub machine_arg: String,
     pub cpu_arg: &'static str,
     pub fallback_warning: Option<&'static str>,
 }
 
-/// Select the machine accelerator and CPU model for the target platform.
-pub fn select_accelerator_for_platform(
+fn build_whpx_machine_arg(
+    qemu_version: Option<&QemuVersion>,
+    whpx_irqchip_override: Option<&str>,
+) -> String {
+    if let Some(raw) = whpx_irqchip_override {
+        let mode = raw.trim().to_ascii_lowercase();
+        match mode.as_str() {
+            "off" | "on" | "split" => return format!("q35,accel=whpx,kernel-irqchip={mode}"),
+            "default" | "auto" | "" => return "q35,accel=whpx".to_string(),
+            _ => {
+                eprintln!(
+                    "Warning: ignoring invalid LIBREVM_WHPX_IRQCHIP='{}' (expected off|on|split|default)",
+                    raw
+                );
+            }
+        }
+    }
+
+    // QEMU 11.0+ on Windows 11 handles WHPX APIC/interrupt controller natively; forcing
+    // `kernel-irqchip=off` is primarily needed for older QEMU (< 11) / Windows 10 hosts
+    // and remains available via `LIBREVM_WHPX_IRQCHIP=off`.
+    if qemu_version.is_some_and(|v| v.major >= 11) {
+        "q35,accel=whpx".to_string()
+    } else {
+        "q35,accel=whpx,kernel-irqchip=off".to_string()
+    }
+}
+
+/// Select the machine accelerator and CPU model for the target platform with optional QEMU version
+/// and `LIBREVM_WHPX_IRQCHIP` override (`off` | `on` | `split` | `default`).
+pub fn select_accelerator_for_platform_with_options(
     host_info: &HostInfo,
+    qemu_version: Option<&QemuVersion>,
+    whpx_irqchip_override: Option<&str>,
     is_linux: bool,
     is_windows: bool,
 ) -> AcceleratorConfig {
@@ -94,14 +125,14 @@ pub fn select_accelerator_for_platform(
         if accel_ready {
             AcceleratorConfig {
                 name: "kvm",
-                machine_arg: "q35,accel=kvm,kernel-irqchip=split",
+                machine_arg: "q35,accel=kvm,kernel-irqchip=split".to_string(),
                 cpu_arg: "host",
                 fallback_warning: None,
             }
         } else {
             AcceleratorConfig {
                 name: "tcg",
-                machine_arg: "q35",
+                machine_arg: "q35".to_string(),
                 cpu_arg: "max",
                 fallback_warning: None,
             }
@@ -110,28 +141,103 @@ pub fn select_accelerator_for_platform(
         if accel_ready {
             AcceleratorConfig {
                 name: "whpx",
-                machine_arg: "q35,accel=whpx,kernel-irqchip=off",
+                machine_arg: build_whpx_machine_arg(qemu_version, whpx_irqchip_override),
                 cpu_arg: "max",
                 fallback_warning: None,
             }
         } else {
             AcceleratorConfig {
                 name: "tcg",
-                machine_arg: "q35,accel=tcg,thread=multi",
+                machine_arg: "q35,accel=tcg,thread=multi".to_string(),
                 cpu_arg: "max",
                 fallback_warning: Some(
-                    "WHPX hardware acceleration is unavailable; falling back to TCG multi-threaded software emulation.",
+                    "WHPX hardware acceleration is unavailable; falling back to TCG multi-threaded software emulation. Enable Windows Hypervisor Platform via optionalfeatures.exe or `DISM /online /Enable-Feature /FeatureName:HypervisorPlatform /All` and reboot.",
                 ),
             }
         }
     } else {
         AcceleratorConfig {
             name: "tcg",
-            machine_arg: "q35",
+            machine_arg: "q35".to_string(),
             cpu_arg: "max",
             fallback_warning: None,
         }
     }
+}
+
+/// Select the machine accelerator and CPU model for the target platform (reads `LIBREVM_WHPX_IRQCHIP` if set).
+pub fn select_accelerator_for_platform(
+    host_info: &HostInfo,
+    is_linux: bool,
+    is_windows: bool,
+) -> AcceleratorConfig {
+    let irqchip = std::env::var("LIBREVM_WHPX_IRQCHIP").ok();
+    select_accelerator_for_platform_with_options(
+        host_info,
+        None,
+        irqchip.as_deref(),
+        is_linux,
+        is_windows,
+    )
+}
+
+/// Pre-flight check before launching a VM: verifies QEMU binary, VM disk read/write access,
+/// UEFI firmware templates (if UEFI), and attached ISO readability.
+pub fn validate_start_prerequisites(
+    config: &VmConfig,
+    storage: &StoragePaths,
+    host_info: &HostInfo,
+    qemu_binary: Option<&Path>,
+) -> Result<PathBuf> {
+    let qemu_bin = qemu_binary.context(
+        "QEMU emulator (qemu-system-x86_64) was not found. Reinstall LibreVM, install QEMU, or set LIBREVM_QEMU_BIN.",
+    )?;
+    if !qemu_bin.is_file() {
+        anyhow::bail!(
+            "QEMU emulator binary does not exist or is not a file: {}",
+            qemu_bin.display()
+        );
+    }
+
+    let disk_path = config.disk_path(storage);
+    if !disk_path.is_file() {
+        anyhow::bail!(
+            "VM disk image is missing: {} (recreate the VM or restore disk.qcow2)",
+            disk_path.display()
+        );
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&disk_path)
+        .with_context(|| {
+            format!(
+                "VM disk image is not readable/writable: {} (check permissions or whether another process holds it)",
+                disk_path.display()
+            )
+        })?;
+
+    if config.firmware == FirmwareType::UEFI {
+        let code = host_info.validate_firmware(FirmwareType::UEFI)?;
+        let vars = host_info.ovmf_vars_paths.first().context(
+            "UEFI firmware variables template (OVMF_VARS.fd / edk2-i386-vars.fd) not found. Install OVMF/EDK2 or set LIBREVM_OVMF_DIR.",
+        )?;
+        fs::File::open(&code).with_context(|| {
+            format!(
+                "UEFI firmware code file is not readable: {}",
+                code.display()
+            )
+        })?;
+        fs::File::open(vars).with_context(|| {
+            format!(
+                "UEFI firmware variables template is not readable: {}",
+                vars.display()
+            )
+        })?;
+    }
+
+    config.validate_iso()?;
+    Ok(qemu_bin.to_path_buf())
 }
 
 pub struct QemuProcess {
@@ -204,11 +310,20 @@ impl QemuProcess {
 
         self.cleanup_files().await;
 
+        let stderr_log_path = self.pid_path.with_file_name("qemu-stderr.log");
+        let stderr_stdio = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&stderr_log_path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+
         let mut cmd = Command::new(qemu_binary);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr_stdio);
 
         #[cfg(target_family = "unix")]
         {
@@ -254,6 +369,13 @@ impl QemuProcess {
 
         if let Err(e) = self.wait_qmp_ready(&endpoint).await {
             let _ = self.force_kill().await;
+            let stderr_excerpt = fs::read_to_string(&stderr_log_path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(excerpt) = stderr_excerpt {
+                anyhow::bail!("QMP handshake failed: {} (QEMU stderr: {})", e, excerpt);
+            }
             anyhow::bail!("QMP handshake failed: {}", e);
         }
 
@@ -662,7 +784,7 @@ pub fn build_qemu_args(
     config: &VmConfig,
     qemu_binary: &Path,
     storage: &StoragePaths,
-    _qemu_version: &QemuVersion,
+    qemu_version: &QemuVersion,
     host_info: &HostInfo,
 ) -> Result<QemuArgs> {
     let win_display = if cfg!(target_os = "windows") {
@@ -671,10 +793,11 @@ pub fn build_qemu_args(
         None
     };
 
-    build_qemu_args_with_options(
+    build_qemu_args_with_version_and_options(
         config,
         storage,
         host_info,
+        Some(qemu_version),
         cfg!(target_os = "linux"),
         cfg!(target_os = "windows"),
         win_display,
@@ -689,6 +812,26 @@ pub fn build_qemu_args_with_options(
     is_windows: bool,
     windows_display: Option<WindowsDisplayBackend>,
 ) -> Result<QemuArgs> {
+    build_qemu_args_with_version_and_options(
+        config,
+        storage,
+        host_info,
+        None,
+        is_linux,
+        is_windows,
+        windows_display,
+    )
+}
+
+pub fn build_qemu_args_with_version_and_options(
+    config: &VmConfig,
+    storage: &StoragePaths,
+    host_info: &HostInfo,
+    qemu_version: Option<&QemuVersion>,
+    is_linux: bool,
+    is_windows: bool,
+    windows_display: Option<WindowsDisplayBackend>,
+) -> Result<QemuArgs> {
     let vm_dir = storage.vm_dir(&config.id)?;
     let disk_path = vm_dir.join("disk.qcow2");
     let qmp_socket = vm_dir.join("qmp.sock");
@@ -696,7 +839,14 @@ pub fn build_qemu_args_with_options(
     let ovmf_code = host_info.ovmf_code_paths.first().cloned();
     let ovmf_vars = host_info.ovmf_vars_paths.first().cloned();
 
-    let accel = select_accelerator_for_platform(host_info, is_linux, is_windows);
+    let whpx_irqchip_override = std::env::var("LIBREVM_WHPX_IRQCHIP").ok();
+    let accel = select_accelerator_for_platform_with_options(
+        host_info,
+        qemu_version,
+        whpx_irqchip_override.as_deref(),
+        is_linux,
+        is_windows,
+    );
     if let Some(warning) = accel.fallback_warning {
         eprintln!("Warning: {warning}");
     }
@@ -705,7 +855,7 @@ pub fn build_qemu_args_with_options(
 
     // Machine & CPU
     args.push("-machine".to_string());
-    args.push(accel.machine_arg.to_string());
+    args.push(accel.machine_arg);
 
     args.push("-cpu".to_string());
     args.push(accel.cpu_arg.to_string());
@@ -731,6 +881,15 @@ pub fn build_qemu_args_with_options(
                             vm_ovmf_vars.display()
                         )
                     })?;
+                    // Clear any read-only bit inherited from a shared Program Files / system template
+                    if let Ok(meta) = fs::metadata(&vm_ovmf_vars) {
+                        let mut perms = meta.permissions();
+                        if perms.readonly() {
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            perms.set_readonly(false);
+                            let _ = fs::set_permissions(&vm_ovmf_vars, perms);
+                        }
+                    }
                     set_secure_permissions(&vm_ovmf_vars, 0o600)?;
                 }
 

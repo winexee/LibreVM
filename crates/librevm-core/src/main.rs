@@ -6,7 +6,10 @@ use librevm_core::{
         apply_snapshot, create_disk, create_snapshot, delete_snapshot, get_disk_info,
         list_snapshots, resize_disk_grow_only,
     },
-    hypervisor::{build_qemu_args, get_vm_status, read_display_info, QemuProcess},
+    hypervisor::{
+        build_qemu_args, get_vm_status, read_display_info, validate_start_prerequisites,
+        QemuProcess,
+    },
     identity::{generate_password_hash, generate_seed_iso},
     model::{FirmwareType, IdentityProfile, NetworkMode, OsType, VmConfig, VmState, VmUpdateSpec},
     storage::{StoragePaths, VmLock},
@@ -393,10 +396,12 @@ async fn main() -> Result<()> {
             // Acquire VM lock to prevent concurrent operations
             let _lock = VmLock::acquire(&storage, &id)?;
 
-            let qemu_binary = qemu_binary.context("qemu-system-x86_64 not found in PATH")?;
-            let qemu_version = qemu_version.context("qemu-system-x86_64 not found in PATH")?;
             let mut vm = VmConfig::load(&storage, &id)?;
-            vm.validate_iso()?;
+            let qemu_binary =
+                validate_start_prerequisites(&vm, &storage, &host_info, qemu_binary.as_deref())?;
+            let qemu_version = qemu_version.context(
+                "QEMU emulator version could not be detected; verify qemu-system-x86_64 works.",
+            )?;
             let qemu_args =
                 build_qemu_args(&vm, &qemu_binary, &storage, &qemu_version, &host_info)?;
             let qmp_socket = vm.qmp_socket_path(&storage);

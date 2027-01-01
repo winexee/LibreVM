@@ -3481,8 +3481,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
                 self.kvm_status_title.set_text(_("WHPX Not Available"))
                 self.kvm_status_subtitle.set_text(
                     _(
-                        "Turn on 'Windows Hypervisor Platform' in Windows Features (optionalfeatures.exe) "
-                        "and reboot, or run with TCG software emulation"
+                        "Turn on 'Windows Hypervisor Platform' in optionalfeatures.exe or run "
+                        "`DISM /online /Enable-Feature /FeatureName:HypervisorPlatform /All` "
+                        "and reboot (otherwise TCG software emulation is used)"
                     )
                 )
         else:

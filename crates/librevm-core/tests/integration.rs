@@ -2,7 +2,8 @@ use chrono::Utc;
 use librevm_core::{
     disk::{create_disk, get_disk_info, resize_disk_grow_only, validate_snapshot_name},
     hypervisor::{
-        build_qemu_args, build_qemu_args_with_options, select_accelerator_for_platform, DisplayInfo,
+        build_qemu_args, build_qemu_args_with_options, select_accelerator_for_platform,
+        select_accelerator_for_platform_with_options, validate_start_prerequisites, DisplayInfo,
     },
     identity::{generate_cloud_init_data, generate_password_hash},
     model::{FirmwareType, IdentityProfile, NetworkMode, VmConfig, VmState, VmUpdateSpec},
@@ -1454,5 +1455,219 @@ fn test_cli_vm_lifecycle_create_update_telemetry_delete() {
         del_out.status.success(),
         "delete failed: {}",
         String::from_utf8_lossy(&del_out.stderr)
+    );
+}
+
+#[test]
+fn test_edk2_i386_vars_copied_writable_per_vm_never_shared_directly() {
+    let temp = TempDir::new().unwrap();
+    let storage = make_storage(&temp);
+
+    let fw_dir = temp.path().join("shared_qemu");
+    fs::create_dir_all(&fw_dir).unwrap();
+    let edk2_code = fw_dir.join("edk2-x86_64-code.fd");
+    let edk2_vars = fw_dir.join("edk2-i386-vars.fd");
+    fs::write(&edk2_code, b"edk2-code-template").unwrap();
+    fs::write(&edk2_vars, b"edk2-vars-template").unwrap();
+
+    // Simulate a read-only shared template file (common under Program Files / /usr/share)
+    let mut ro_perms = fs::metadata(&edk2_vars).unwrap().permissions();
+    ro_perms.set_readonly(true);
+    fs::set_permissions(&edk2_vars, ro_perms).unwrap();
+
+    let (codes, vars) = HostInfo::find_ovmf_paths_in_dirs(&[fw_dir.as_path()]);
+    assert_eq!(codes, vec![edk2_code.clone()]);
+    assert_eq!(vars, vec![edk2_vars.clone()]);
+
+    let host_info = make_host_info(true, true, codes, vars);
+
+    let mut vm1 = make_test_vm("uefi-edk2-vm1");
+    vm1.firmware = FirmwareType::UEFI;
+    vm1.save(&storage).unwrap();
+
+    let args = build_qemu_args_with_options(
+        &vm1,
+        &storage,
+        &host_info,
+        false,
+        true,
+        Some(WindowsDisplayBackend::Gtk),
+    )
+    .unwrap();
+
+    let per_vm_vars = storage.vm_dir(&vm1.id).unwrap().join("OVMF_VARS.fd");
+    assert!(per_vm_vars.is_file(), "per-VM OVMF_VARS.fd must be created");
+    assert_eq!(fs::read(&per_vm_vars).unwrap(), b"edk2-vars-template");
+    assert!(
+        !fs::metadata(&per_vm_vars).unwrap().permissions().readonly(),
+        "per-VM OVMF_VARS.fd copy must be writable even when shared template is read-only"
+    );
+
+    let joined = args.args.join(" ");
+    assert!(
+        joined.contains(&format!(
+            "if=pflash,format=raw,readonly=on,file={}",
+            edk2_code.to_string_lossy()
+        )),
+        "expected read-only edk2-x86_64-code.fd pflash in args: {joined}"
+    );
+    assert!(
+        joined.contains(&format!(
+            "if=pflash,format=raw,file={}",
+            per_vm_vars.to_string_lossy()
+        )),
+        "expected per-VM writable OVMF_VARS.fd pflash in args: {joined}"
+    );
+    assert!(
+        !joined.contains(&edk2_vars.to_string_lossy().to_string()),
+        "shared edk2-i386-vars.fd template must NEVER be passed directly to QEMU: {joined}"
+    );
+
+    // Restore writable permission on template so TempDir cleanup succeeds on Windows
+    let mut rw_perms = fs::metadata(&edk2_vars).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    rw_perms.set_readonly(false);
+    let _ = fs::set_permissions(&edk2_vars, rw_perms);
+}
+
+#[test]
+fn test_whpx_qemu11_and_irqchip_override() {
+    let whpx_host = make_host_info(true, true, vec![], vec![]);
+    let qemu10 = QemuVersion {
+        version: "10.1.0".to_string(),
+        major: 10,
+        minor: 1,
+        patch: 0,
+    };
+    let qemu11 = QemuVersion {
+        version: "11.0.0".to_string(),
+        major: 11,
+        minor: 0,
+        patch: 0,
+    };
+
+    let acc10 =
+        select_accelerator_for_platform_with_options(&whpx_host, Some(&qemu10), None, false, true);
+    assert_eq!(acc10.name, "whpx");
+    assert_eq!(acc10.machine_arg, "q35,accel=whpx,kernel-irqchip=off");
+
+    let acc11 =
+        select_accelerator_for_platform_with_options(&whpx_host, Some(&qemu11), None, false, true);
+    assert_eq!(acc11.name, "whpx");
+    assert_eq!(acc11.machine_arg, "q35,accel=whpx");
+
+    let acc11_off = select_accelerator_for_platform_with_options(
+        &whpx_host,
+        Some(&qemu11),
+        Some("off"),
+        false,
+        true,
+    );
+    assert_eq!(acc11_off.machine_arg, "q35,accel=whpx,kernel-irqchip=off");
+
+    let acc10_default = select_accelerator_for_platform_with_options(
+        &whpx_host,
+        Some(&qemu10),
+        Some("default"),
+        false,
+        true,
+    );
+    assert_eq!(acc10_default.machine_arg, "q35,accel=whpx");
+
+    let acc_on = select_accelerator_for_platform_with_options(
+        &whpx_host,
+        Some(&qemu11),
+        Some("on"),
+        false,
+        true,
+    );
+    assert_eq!(acc_on.machine_arg, "q35,accel=whpx,kernel-irqchip=on");
+
+    // Fallback warning includes DISM enable command
+    let tcg_host = make_host_info(false, false, vec![], vec![]);
+    let tcg =
+        select_accelerator_for_platform_with_options(&tcg_host, Some(&qemu11), None, false, true);
+    assert_eq!(tcg.name, "tcg");
+    assert!(tcg
+        .fallback_warning
+        .unwrap()
+        .contains("DISM /online /Enable-Feature /FeatureName:HypervisorPlatform /All"));
+}
+
+#[test]
+fn test_start_preflight_validation_missing_qemu_ovmf_and_disk() {
+    let temp = TempDir::new().unwrap();
+    let storage = make_storage(&temp);
+
+    let fake_qemu = temp.path().join("qemu-system-x86_64.exe");
+    fs::write(&fake_qemu, b"fake").unwrap();
+
+    let mut vm = make_test_vm("preflight-vm");
+    vm.firmware = FirmwareType::UEFI;
+    vm.save(&storage).unwrap();
+
+    let no_ovmf_host = make_host_info(false, false, vec![], vec![]);
+
+    // 1. Missing QEMU binary
+    let err_no_qemu = validate_start_prerequisites(&vm, &storage, &no_ovmf_host, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_no_qemu.contains("qemu-system-x86_64") && err_no_qemu.contains("LIBREVM_QEMU_BIN"),
+        "unexpected missing-qemu message: {err_no_qemu}"
+    );
+
+    // 2. Missing disk.qcow2
+    let err_no_disk = validate_start_prerequisites(&vm, &storage, &no_ovmf_host, Some(&fake_qemu))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_no_disk.contains("disk image is missing") && err_no_disk.contains("disk.qcow2"),
+        "unexpected missing-disk message: {err_no_disk}"
+    );
+
+    // 3. Disk exists, but OVMF missing for UEFI
+    let disk_path = vm.disk_path(&storage);
+    fs::write(&disk_path, b"dummy-disk").unwrap();
+    let err_no_ovmf = validate_start_prerequisites(&vm, &storage, &no_ovmf_host, Some(&fake_qemu))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_no_ovmf.contains("UEFI firmware"),
+        "unexpected missing-ovmf message: {err_no_ovmf}"
+    );
+
+    // 4. All prerequisites satisfied when OVMF code + vars exist
+    let fw_dir = temp.path().join("ovmf");
+    fs::create_dir_all(&fw_dir).unwrap();
+    let code = fw_dir.join("edk2-x86_64-code.fd");
+    let vars = fw_dir.join("edk2-i386-vars.fd");
+    fs::write(&code, b"code").unwrap();
+    fs::write(&vars, b"vars").unwrap();
+    let good_host = make_host_info(false, false, vec![code], vec![vars]);
+    assert!(validate_start_prerequisites(&vm, &storage, &good_host, Some(&fake_qemu)).is_ok());
+
+    // 5. CLI `start` fails fast with clear error when QEMU binary is missing
+    let cli_storage = StoragePaths {
+        data_dir: temp.path().join("cli_data"),
+        config_dir: temp.path().join("cli_config"),
+        vms_dir: temp.path().join("cli_data").join("vms"),
+    };
+    cli_storage.ensure_dirs().unwrap();
+    vm.save(&cli_storage).unwrap();
+    fs::write(vm.disk_path(&cli_storage), b"dummy-disk").unwrap();
+
+    let cli_out = cli_command(&temp)
+        .env("LIBREVM_DATA_DIR", &cli_storage.data_dir)
+        .env("LIBREVM_CONFIG_DIR", &cli_storage.config_dir)
+        .env("LIBREVM_QEMU_BIN", temp.path().join("nonexistent-qemu"))
+        .args(["start", "--id", &vm.id])
+        .output()
+        .unwrap();
+    assert!(!cli_out.status.success());
+    let stderr = String::from_utf8_lossy(&cli_out.stderr);
+    assert!(
+        stderr.contains("qemu-system-x86_64") || stderr.contains("QEMU emulator"),
+        "unexpected CLI start pre-flight stderr: {stderr}"
     );
 }
