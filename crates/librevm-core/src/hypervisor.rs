@@ -1,4 +1,6 @@
-use crate::model::{BootDevice, FirmwareType, NetworkMode, VmConfig, VmState};
+use crate::model::{
+    validate_mac_address, BootDevice, FirmwareType, NetworkMode, VmConfig, VmState,
+};
 use crate::qmp::{
     read_qmp_tcp_info, resolve_qmp_endpoint, write_qmp_tcp_info, QmpClient, QmpEndpoint,
 };
@@ -988,19 +990,34 @@ pub fn build_qemu_args_with_version_and_options(
         args.push(cd_dev);
     }
 
-    // Network (explicit netdev + device id=nic0 for live QMP `set_link` and optional bootindex)
+    // Network (explicit netdev + device id=nic0 for live QMP `set_link`, NIC model, MAC, hostfwd, bootindex)
     match config.network_mode {
         NetworkMode::UserNat => {
+            let mut netdev = "user,id=net0".to_string();
+            for rule in &config.port_forwards {
+                rule.validate()?;
+                netdev.push_str(",hostfwd=");
+                netdev.push_str(&qemu_escape(&rule.to_qemu_hostfwd()));
+            }
             args.push("-netdev".to_string());
-            args.push("user,id=net0".to_string());
-            let mut nic_dev = "virtio-net-pci,netdev=net0,id=nic0".to_string();
+            args.push(netdev);
+
+            let mut nic_dev = format!("{},netdev=net0,id=nic0", config.nic_model.qemu_device());
+            if let Some(mac) = &config.mac_address {
+                let normalized = validate_mac_address(mac)?;
+                nic_dev.push_str(&format!(",mac={normalized}"));
+            }
             if let Some(idx) = boot_index(BootDevice::Network) {
                 nic_dev.push_str(&format!(",bootindex={idx}"));
             }
             args.push("-device".to_string());
             args.push(nic_dev);
         }
-        NetworkMode::Isolated => {}
+        NetworkMode::Isolated => {
+            if !config.port_forwards.is_empty() {
+                anyhow::bail!("Port forwarding rules cannot be used in 'isolated' network mode");
+            }
+        }
     }
 
     // Graphics device

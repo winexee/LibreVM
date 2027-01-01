@@ -12,8 +12,8 @@ use librevm_core::{
     },
     identity::{generate_password_hash, generate_seed_iso},
     model::{
-        BootDevice, FirmwareType, IdentityProfile, NetworkMode, OsType, VmConfig, VmState,
-        VmUpdateSpec,
+        generate_random_mac, validate_mac_address, BootDevice, FirmwareType, IdentityProfile,
+        NetworkMode, NicModel, OsType, PortForwardRule, VmConfig, VmState, VmUpdateSpec,
     },
     storage::{StoragePaths, VmLock},
     sys::{find_xorriso_binary, get_kvm_info, HostInfo, QemuVersion},
@@ -55,6 +55,12 @@ enum Commands {
         disk_size_gb: u64,
         #[arg(long, default_value = "user-nat")]
         network_mode: String,
+        #[arg(long, default_value = "virtio-net-pci")]
+        nic_model: String,
+        #[arg(long)]
+        mac: Option<String>,
+        #[arg(long = "port-forward")]
+        port_forwards: Vec<String>,
         #[arg(long, default_value = "uefi")]
         firmware: String,
         #[arg(long)]
@@ -131,6 +137,21 @@ enum Commands {
         firmware: Option<String>,
         #[arg(long)]
         network_mode: Option<String>,
+        #[arg(long)]
+        nic_model: Option<String>,
+        /// Set MAC address (`auto` generates a random unicast MAC, `clear` removes custom MAC)
+        #[arg(long)]
+        mac: Option<String>,
+        #[arg(long = "add-port-forward")]
+        add_port_forwards: Vec<String>,
+        #[arg(long = "remove-port-forward")]
+        remove_port_forwards: Vec<String>,
+        #[arg(long, default_value_t = false)]
+        clear_port_forwards: bool,
+        #[arg(long, default_value_t = false)]
+        link_up: bool,
+        #[arg(long, default_value_t = false)]
+        link_down: bool,
         #[arg(long)]
         boot_order: Option<String>,
         #[arg(long, alias = "iso-path")]
@@ -244,6 +265,9 @@ fn vm_to_json(vm: &VmConfig, status: VmState) -> serde_json::Value {
         "memory_mb": vm.memory_mb,
         "disk_size_gb": vm.disk_size_gb,
         "network_mode": vm.network_mode,
+        "nic_model": vm.nic_model,
+        "mac_address": vm.mac_address,
+        "port_forwards": vm.port_forwards,
         "firmware": vm.firmware,
         "boot_order": vm.boot_order,
         "link_up": vm.link_up,
@@ -330,6 +354,9 @@ async fn main() -> Result<()> {
             memory_mb,
             disk_size_gb,
             network_mode,
+            nic_model,
+            mac,
+            port_forwards,
             firmware,
             boot_order,
             iso_path,
@@ -347,10 +374,17 @@ async fn main() -> Result<()> {
                 "bsd" => OsType::Bsd,
                 _ => OsType::Other,
             };
-            let network_mode = match network_mode.to_lowercase().as_str() {
-                "isolated" => NetworkMode::Isolated,
-                _ => NetworkMode::UserNat,
+            let network_mode = NetworkMode::parse(&network_mode)?;
+            let parsed_nic_model = NicModel::parse(&nic_model)?;
+            let parsed_mac = match mac.as_deref().map(str::trim) {
+                None | Some("") | Some("none") | Some("clear") => None,
+                Some("auto") => Some(generate_random_mac()),
+                Some(raw) => Some(validate_mac_address(raw)?),
             };
+            let parsed_port_forwards: Vec<PortForwardRule> = port_forwards
+                .iter()
+                .map(|s| PortForwardRule::parse_spec(s))
+                .collect::<Result<Vec<_>>>()?;
             let firmware = match firmware.to_lowercase().as_str() {
                 "bios" => FirmwareType::BIOS,
                 _ => FirmwareType::UEFI,
@@ -385,6 +419,9 @@ async fn main() -> Result<()> {
             vm.memory_mb = memory_mb;
             vm.disk_size_gb = disk_size_gb;
             vm.network_mode = network_mode;
+            vm.nic_model = parsed_nic_model;
+            vm.mac_address = parsed_mac;
+            vm.port_forwards = parsed_port_forwards;
             vm.firmware = firmware;
             if let Some(order) = parsed_boot_order {
                 vm.boot_order = order;
@@ -625,10 +662,20 @@ async fn main() -> Result<()> {
             disk_size_gb,
             firmware,
             network_mode,
+            nic_model,
+            mac,
+            add_port_forwards,
+            remove_port_forwards,
+            clear_port_forwards,
+            link_up,
+            link_down,
             boot_order,
             iso,
             eject_iso,
         } => {
+            if link_up && link_down {
+                anyhow::bail!("Cannot specify both --link-up and --link-down");
+            }
             let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
             // Acquire VM lock to prevent concurrent operations
             let _lock = VmLock::acquire(&storage, &resolved_id)?;
@@ -656,10 +703,38 @@ async fn main() -> Result<()> {
                 .as_deref()
                 .map(NetworkMode::parse)
                 .transpose()?;
+            let parsed_nic_model = nic_model.as_deref().map(NicModel::parse).transpose()?;
+            let parsed_mac = match mac.as_deref() {
+                None => None,
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("clear")
+                        || trimmed.eq_ignore_ascii_case("none")
+                    {
+                        Some(None)
+                    } else if trimmed.eq_ignore_ascii_case("auto") {
+                        Some(Some(generate_random_mac()))
+                    } else {
+                        Some(Some(validate_mac_address(trimmed)?))
+                    }
+                }
+            };
+            let parsed_add_pf: Vec<PortForwardRule> = add_port_forwards
+                .iter()
+                .map(|s| PortForwardRule::parse_spec(s))
+                .collect::<Result<Vec<_>>>()?;
             let parsed_boot_order = boot_order
                 .as_deref()
                 .map(BootDevice::parse_list)
                 .transpose()?;
+            let parsed_link_up = if link_up {
+                Some(true)
+            } else if link_down {
+                Some(false)
+            } else {
+                None
+            };
 
             let spec = VmUpdateSpec {
                 name,
@@ -669,8 +744,13 @@ async fn main() -> Result<()> {
                 disk_size_gb,
                 firmware: parsed_firmware,
                 network_mode: parsed_network,
+                nic_model: parsed_nic_model,
+                mac_address: parsed_mac,
+                add_port_forwards: parsed_add_pf,
+                remove_port_forwards,
+                clear_port_forwards,
                 boot_order: parsed_boot_order,
-                link_up: None,
+                link_up: parsed_link_up,
                 iso_path: iso,
                 eject_iso,
             };

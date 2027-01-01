@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -11,8 +12,215 @@ fn default_true() -> bool {
     true
 }
 
+fn default_localhost() -> String {
+    "127.0.0.1".to_string()
+}
+
 pub fn default_boot_order() -> Vec<BootDevice> {
     vec![BootDevice::Cdrom, BootDevice::Disk]
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NicModel {
+    #[default]
+    #[serde(rename = "virtio-net-pci")]
+    VirtioNet,
+    #[serde(rename = "e1000e")]
+    E1000e,
+    #[serde(rename = "rtl8139")]
+    Rtl8139,
+}
+
+impl NicModel {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "virtio-net-pci" | "virtio-net" | "virtio" => Ok(Self::VirtioNet),
+            "e1000e" => Ok(Self::E1000e),
+            "rtl8139" => Ok(Self::Rtl8139),
+            other => anyhow::bail!(
+                "Invalid NIC model '{}'; expected 'virtio-net-pci', 'e1000e', or 'rtl8139'",
+                other
+            ),
+        }
+    }
+
+    pub fn qemu_device(self) -> &'static str {
+        match self {
+            Self::VirtioNet => "virtio-net-pci",
+            Self::E1000e => "e1000e",
+            Self::Rtl8139 => "rtl8139",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum PortForwardProtocol {
+    Tcp,
+    Udp,
+}
+
+impl PortForwardProtocol {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "tcp" => Ok(Self::Tcp),
+            "udp" => Ok(Self::Udp),
+            other => anyhow::bail!(
+                "Invalid port forwarding protocol '{}'; expected 'tcp' or 'udp'",
+                other
+            ),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortForwardRule {
+    pub name: String,
+    pub protocol: PortForwardProtocol,
+    #[serde(default = "default_localhost")]
+    pub host_ip: String,
+    pub host_port: u16,
+    pub guest_port: u16,
+}
+
+impl PortForwardRule {
+    pub fn validate(&self) -> Result<()> {
+        if self.name.is_empty() || self.name.len() > 64 {
+            anyhow::bail!("Port forward rule name must be 1..=64 characters");
+        }
+        if !self
+            .name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            anyhow::bail!(
+                "Port forward rule name '{}' contains invalid characters (only [A-Za-z0-9._-] allowed)",
+                self.name
+            );
+        }
+        if self.host_ip.contains(',') || self.host_ip.contains(char::is_whitespace) {
+            anyhow::bail!(
+                "Invalid host IP '{}': whitespace and commas are not allowed",
+                self.host_ip
+            );
+        }
+        self.host_ip.parse::<Ipv4Addr>().with_context(|| {
+            format!(
+                "Invalid port forward host IP '{}' (must be a valid IPv4 address such as 127.0.0.1)",
+                self.host_ip
+            )
+        })?;
+        if self.host_port == 0 {
+            anyhow::bail!("Port forward host_port must be in 1..=65535");
+        }
+        if self.guest_port == 0 {
+            anyhow::bail!("Port forward guest_port must be in 1..=65535");
+        }
+        Ok(())
+    }
+
+    /// Parse CLI spec: `name:proto:host_port:guest_port` (defaults host_ip to 127.0.0.1)
+    /// or `name:proto:host_ip:host_port:guest_port`.
+    pub fn parse_spec(spec: &str) -> Result<Self> {
+        if spec.contains(',') {
+            anyhow::bail!(
+                "Port forward specification must not contain commas: '{}'",
+                spec
+            );
+        }
+        let parts: Vec<&str> = spec.split(':').collect();
+        let (name, proto_str, host_ip, host_port_str, guest_port_str) = match parts.as_slice() {
+            [name, proto, hp, gp] => (*name, *proto, "127.0.0.1", *hp, *gp),
+            [name, proto, hip, hp, gp] => (*name, *proto, *hip, *hp, *gp),
+            _ => anyhow::bail!(
+                "Invalid port forward spec '{}'; expected name:proto:[host_ip:]host_port:guest_port",
+                spec
+            ),
+        };
+        let protocol = PortForwardProtocol::parse(proto_str)?;
+        let host_port: u16 = host_port_str
+            .parse()
+            .with_context(|| format!("Invalid host port '{}'", host_port_str))?;
+        let guest_port: u16 = guest_port_str
+            .parse()
+            .with_context(|| format!("Invalid guest port '{}'", guest_port_str))?;
+        let rule = Self {
+            name: name.to_string(),
+            protocol,
+            host_ip: host_ip.to_string(),
+            host_port,
+            guest_port,
+        };
+        rule.validate()?;
+        Ok(rule)
+    }
+
+    pub fn to_qemu_hostfwd(&self) -> String {
+        format!(
+            "{}:{}:{}-:{}",
+            self.protocol.as_str(),
+            self.host_ip,
+            self.host_port,
+            self.guest_port
+        )
+    }
+}
+
+/// Validate and normalize an Ethernet unicast MAC address (`xx:xx:xx:xx:xx:xx`).
+/// Rejects malformed strings, commas/whitespace, all-zero, broadcast, and multicast MACs.
+pub fn validate_mac_address(mac: &str) -> Result<String> {
+    let trimmed = mac.trim();
+    if trimmed.contains(',') || trimmed.chars().any(char::is_whitespace) {
+        anyhow::bail!(
+            "Invalid MAC address '{}': commas and whitespace are not allowed",
+            mac
+        );
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 6 {
+        anyhow::bail!(
+            "Invalid MAC address '{}': expected 6 colon-separated hex octets (e.g. 52:54:00:12:34:56)",
+            mac
+        );
+    }
+    let mut octets = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        if part.len() != 2 || !part.chars().all(|c| c.is_ascii_hexdigit()) {
+            anyhow::bail!("Invalid MAC address octet '{}' in '{}'", part, mac);
+        }
+        octets[i] = u8::from_str_radix(part, 16)
+            .with_context(|| format!("Invalid hex octet '{}' in MAC '{}'", part, mac))?;
+    }
+    if octets == [0, 0, 0, 0, 0, 0] {
+        anyhow::bail!("MAC address cannot be all zeros (00:00:00:00:00:00)");
+    }
+    if octets == [0xff, 0xff, 0xff, 0xff, 0xff, 0xff] {
+        anyhow::bail!("MAC address cannot be the broadcast address (ff:ff:ff:ff:ff:ff)");
+    }
+    if octets[0] & 0x01 != 0 {
+        anyhow::bail!(
+            "MAC address '{}' has the multicast bit set (first octet must be even/unicast)",
+            mac
+        );
+    }
+    Ok(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    ))
+}
+
+/// Generate a random unicast QEMU-OUI MAC address (`52:54:00:xx:xx:xx`).
+pub fn generate_random_mac() -> String {
+    let bytes = Uuid::new_v4();
+    let b = bytes.as_bytes();
+    format!("52:54:00:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2])
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -108,6 +316,12 @@ pub struct VmUpdateSpec {
     pub disk_size_gb: Option<u64>,
     pub firmware: Option<FirmwareType>,
     pub network_mode: Option<NetworkMode>,
+    pub nic_model: Option<NicModel>,
+    /// `None` = unchanged, `Some(None)` = clear MAC, `Some(Some(mac))` = set MAC
+    pub mac_address: Option<Option<String>>,
+    pub add_port_forwards: Vec<PortForwardRule>,
+    pub remove_port_forwards: Vec<String>,
+    pub clear_port_forwards: bool,
     pub boot_order: Option<Vec<BootDevice>>,
     pub link_up: Option<bool>,
     pub iso_path: Option<PathBuf>,
@@ -156,6 +370,12 @@ pub struct VmConfig {
     pub memory_mb: u64,
     pub disk_size_gb: u64,
     pub network_mode: NetworkMode,
+    #[serde(default)]
+    pub nic_model: NicModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_forwards: Vec<PortForwardRule>,
     pub firmware: FirmwareType,
     #[serde(default = "default_boot_order")]
     pub boot_order: Vec<BootDevice>,
@@ -190,6 +410,9 @@ impl Default for VmConfig {
             memory_mb: 2048,
             disk_size_gb: 20,
             network_mode: NetworkMode::UserNat,
+            nic_model: NicModel::VirtioNet,
+            mac_address: None,
+            port_forwards: Vec::new(),
             firmware: FirmwareType::UEFI,
             boot_order: default_boot_order(),
             link_up: true,
@@ -214,6 +437,9 @@ impl VmConfig {
             memory_mb: 2048,
             disk_size_gb: 20,
             network_mode: NetworkMode::UserNat,
+            nic_model: NicModel::VirtioNet,
+            mac_address: None,
+            port_forwards: Vec::new(),
             firmware: FirmwareType::UEFI,
             boot_order: default_boot_order(),
             link_up: true,
@@ -249,6 +475,40 @@ impl VmConfig {
             if !seen_boot.insert(*dev) {
                 anyhow::bail!("Duplicate boot device in boot_order: {:?}", dev);
             }
+        }
+        if let Some(mac) = &self.mac_address {
+            validate_mac_address(mac)?;
+        }
+        if self.network_mode == NetworkMode::Isolated && !self.port_forwards.is_empty() {
+            anyhow::bail!(
+                "Port forwarding rules are only supported in 'user-nat' network mode (not 'isolated')"
+            );
+        }
+        let mut seen_rule_names = HashSet::new();
+        let mut seen_bindings: Vec<(PortForwardProtocol, String, u16)> = Vec::new();
+        for rule in &self.port_forwards {
+            rule.validate()?;
+            if !seen_rule_names.insert(rule.name.clone()) {
+                anyhow::bail!("Duplicate port forward rule name: '{}'", rule.name);
+            }
+            for (proto, existing_ip, existing_port) in &seen_bindings {
+                if *proto == rule.protocol
+                    && *existing_port == rule.host_port
+                    && (existing_ip == &rule.host_ip
+                        || existing_ip == "0.0.0.0"
+                        || rule.host_ip == "0.0.0.0")
+                {
+                    anyhow::bail!(
+                        "Conflicting port forward binding: {} {}:{} conflicts with existing {}:{}",
+                        rule.protocol.as_str(),
+                        rule.host_ip,
+                        rule.host_port,
+                        existing_ip,
+                        existing_port
+                    );
+                }
+            }
+            seen_bindings.push((rule.protocol, rule.host_ip.clone(), rule.host_port));
         }
         Ok(())
     }
@@ -305,6 +565,27 @@ impl VmConfig {
         }
         if let Some(network_mode) = &spec.network_mode {
             updated.network_mode = network_mode.clone();
+        }
+        if let Some(nic_model) = spec.nic_model {
+            updated.nic_model = nic_model;
+        }
+        if let Some(mac_opt) = &spec.mac_address {
+            updated.mac_address = match mac_opt {
+                Some(raw) => Some(validate_mac_address(raw)?),
+                None => None,
+            };
+        }
+        if spec.clear_port_forwards {
+            updated.port_forwards.clear();
+        }
+        if !spec.remove_port_forwards.is_empty() {
+            updated
+                .port_forwards
+                .retain(|r| !spec.remove_port_forwards.contains(&r.name));
+        }
+        for rule in &spec.add_port_forwards {
+            rule.validate()?;
+            updated.port_forwards.push(rule.clone());
         }
         if let Some(boot_order) = &spec.boot_order {
             if boot_order.is_empty() {

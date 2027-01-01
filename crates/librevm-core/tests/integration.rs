@@ -7,7 +7,8 @@ use librevm_core::{
     },
     identity::{generate_cloud_init_data, generate_password_hash},
     model::{
-        BootDevice, FirmwareType, IdentityProfile, NetworkMode, VmConfig, VmState, VmUpdateSpec,
+        generate_random_mac, validate_mac_address, BootDevice, FirmwareType, IdentityProfile,
+        NetworkMode, NicModel, PortForwardRule, VmConfig, VmState, VmUpdateSpec,
     },
     qmp::{QmpClient, QmpEndpoint},
     storage::{atomic_write, check_path_safety, StoragePaths, VmLock},
@@ -42,6 +43,9 @@ fn make_test_vm(id: &str) -> VmConfig {
         memory_mb: 2048,
         disk_size_gb: 20,
         network_mode: NetworkMode::UserNat,
+        nic_model: NicModel::VirtioNet,
+        mac_address: None,
+        port_forwards: Vec::new(),
         firmware: FirmwareType::BIOS,
         boot_order: vec![BootDevice::Cdrom, BootDevice::Disk],
         link_up: true,
@@ -880,6 +884,9 @@ fn test_cloud_init_generation() {
         memory_mb: 2048,
         disk_size_gb: 20,
         network_mode: NetworkMode::UserNat,
+        nic_model: NicModel::VirtioNet,
+        mac_address: None,
+        port_forwards: Vec::new(),
         firmware: FirmwareType::UEFI,
         boot_order: vec![BootDevice::Cdrom, BootDevice::Disk],
         link_up: true,
@@ -2069,4 +2076,125 @@ fn test_paused_vm_blocks_update_delete_and_snapshot_while_set_link_works() {
         "resume failed: {}",
         String::from_utf8_lossy(&res_out.stderr)
     );
+}
+
+#[test]
+fn test_nic_model_mac_validation_and_hostfwd_security() {
+    let temp = TempDir::new().unwrap();
+    let storage = cli_storage(&temp);
+
+    // 1. NicModel parsing
+    assert_eq!(
+        NicModel::parse("virtio-net-pci").unwrap(),
+        NicModel::VirtioNet
+    );
+    assert_eq!(NicModel::parse("e1000e").unwrap(), NicModel::E1000e);
+    assert_eq!(NicModel::parse("rtl8139").unwrap(), NicModel::Rtl8139);
+    assert!(NicModel::parse("ne2k_pci").is_err());
+
+    // 2. MAC address validation & generator
+    let generated = generate_random_mac();
+    assert!(generated.starts_with("52:54:00:"));
+    assert_eq!(validate_mac_address(&generated).unwrap(), generated);
+    assert_eq!(
+        validate_mac_address("52:54:00:AA:BB:CC").unwrap(),
+        "52:54:00:aa:bb:cc"
+    );
+    assert!(validate_mac_address("01:00:5e:00:00:01").is_err()); // multicast bit set
+    assert!(validate_mac_address("00:00:00:00:00:00").is_err()); // all-zero
+    assert!(validate_mac_address("ff:ff:ff:ff:ff:ff").is_err()); // broadcast
+    assert!(validate_mac_address("52:54:00:11:22:33,hostfwd=tcp::9-:9").is_err()); // comma injection
+
+    // 3. PortForwardRule validation (reject commas, spaces, invalid IP, port 0)
+    assert!(PortForwardRule::parse_spec("ssh,evil:tcp:2222:22").is_err());
+    assert!(PortForwardRule::parse_spec("ssh name:tcp:2222:22").is_err());
+    assert!(PortForwardRule::parse_spec("ssh:tcp:not-an-ip:2222:22").is_err());
+    assert!(PortForwardRule::parse_spec("ssh:tcp:0:22").is_err());
+    assert!(PortForwardRule::parse_spec("ssh:icmp:2222:22").is_err());
+
+    // 4. Conflicting host ports (exact & 0.0.0.0 overlap) and Isolated mode rejection
+    let mut vm = make_test_vm("net-adv-vm");
+    vm.nic_model = NicModel::E1000e;
+    vm.mac_address = Some("52:54:00:aa:bb:cc".to_string());
+    vm.port_forwards = vec![
+        PortForwardRule::parse_spec("ssh:tcp:127.0.0.1:2222:22").unwrap(),
+        PortForwardRule::parse_spec("dns:udp:127.0.0.1:5353:53").unwrap(),
+    ];
+    vm.save(&storage).unwrap();
+
+    // Conflicting binding on same protocol+port with 0.0.0.0 must fail validation
+    let mut conflict_vm = vm.clone();
+    conflict_vm
+        .port_forwards
+        .push(PortForwardRule::parse_spec("ssh2:tcp:0.0.0.0:2222:222").unwrap());
+    assert!(conflict_vm.validate().is_err());
+
+    // Isolated mode with port forwards must fail validation AND build_qemu_args
+    let mut iso_vm = vm.clone();
+    iso_vm.network_mode = NetworkMode::Isolated;
+    assert!(iso_vm.validate().is_err());
+    let host_info = make_host_info(false, false, vec![], vec![]);
+    assert!(
+        build_qemu_args_with_options(&iso_vm, &storage, &host_info, true, false, None).is_err()
+    );
+
+    // Isolated mode WITHOUT port forwards emits zero -netdev and zero NIC devices
+    iso_vm.port_forwards.clear();
+    let iso_args =
+        build_qemu_args_with_options(&iso_vm, &storage, &host_info, true, false, None).unwrap();
+    assert!(!iso_args.args.iter().any(|a| a == "-netdev"));
+    assert!(!iso_args.args.iter().any(|a| a.contains("id=nic0")));
+
+    // User NAT emits -netdev user,id=net0,hostfwd=... + -device e1000e,...,mac=...
+    let nat_args =
+        build_qemu_args_with_options(&vm, &storage, &host_info, true, false, None).unwrap();
+    let netdev = find_flag_value(&nat_args.args, "-netdev").expect("-netdev required");
+    assert_eq!(
+        netdev,
+        "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=udp:127.0.0.1:5353-:53"
+    );
+    let devices = find_all_flag_values(&nat_args.args, "-device");
+    assert!(
+        devices.contains(&"e1000e,netdev=net0,id=nic0,mac=52:54:00:aa:bb:cc"),
+        "expected e1000e NIC with MAC, got {:?}",
+        devices
+    );
+
+    // 5. CLI update roundtrip for --nic-model, --mac auto, --add-port-forward, --remove-port-forward
+    let upd_out = cli_command(&temp)
+        .args([
+            "--json",
+            "update",
+            "--id",
+            &vm.id,
+            "--nic-model",
+            "rtl8139",
+            "--mac",
+            "auto",
+            "--add-port-forward",
+            "http:tcp:8080:80",
+            "--remove-port-forward",
+            "dns",
+            "--link-down",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        upd_out.status.success(),
+        "CLI net update failed: {}",
+        String::from_utf8_lossy(&upd_out.stderr)
+    );
+    let upd: serde_json::Value = serde_json::from_slice(&upd_out.stdout).unwrap();
+    assert_eq!(upd["vm"]["nic_model"], "rtl8139");
+    assert!(upd["vm"]["mac_address"]
+        .as_str()
+        .unwrap()
+        .starts_with("52:54:00:"));
+    assert_eq!(upd["vm"]["link_up"], false);
+    let rules = upd["vm"]["port_forwards"].as_array().unwrap();
+    assert_eq!(rules.len(), 2);
+    assert!(rules.iter().any(|r| r["name"] == "ssh"));
+    assert!(rules
+        .iter()
+        .any(|r| r["name"] == "http" && r["host_port"] == 8080));
 }
