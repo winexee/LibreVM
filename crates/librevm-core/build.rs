@@ -10,7 +10,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
 
-    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.1.0".to_string());
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.2.0".to_string());
     let mut parts = pkg_version
         .split('.')
         .map(|s| s.parse::<u16>().unwrap_or(0));

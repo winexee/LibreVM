@@ -71,7 +71,7 @@ echo     librevm --gui
 exit /b 0
 
 :version
-echo LibreVM 1.1.0
+echo LibreVM 1.2.0
 exit /b 0
 
 :run_cli

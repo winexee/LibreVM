@@ -1,3 +1,14 @@
+librevm (1.2.0-1) unstable; urgency=medium
+
+  * Release 1.2.0
+  * Add real Windows QEMU + WHPX/TCG backend, TCP QMP lifecycle, Win32 LockFileEx locking, and bundled x86_64 QEMU/UEFI runtime
+  * Add windowless Rust Windows launcher (librevm.exe) with multi-size icon, PE VersionInfo, and single-instance shell
+  * Add smart OS profiles with ISO auto-detection, live multi-issue validation banner, unique VM name CLI resolution, and host free space reporting
+  * Add QMP pause/resume, deterministic boot order, interactive Networking editor (NAT port forwarding, NIC model, MAC, live link toggle), in-app log viewer, and redacted diagnostics zip export
+  * Add full/linked VM cloning, VDI/VMDK/VHDX/raw/qcow2 disk import, qemu-img integrity check, and annotated branching snapshot tree UI
+
+ -- LibreVM Developers <dev@librevm.org>  Fri, 01 Jan 2027 18:50:00 +0300
+
 librevm (1.1.0-1) unstable; urgency=medium
 
   * Release 1.1.0

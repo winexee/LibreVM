@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Build a self-contained offline Debian package (.deb) for LibreVM.
 # Usage: packaging/deb/build-offline-deb.sh <version> <distro_tag>
-# Example: packaging/deb/build-offline-deb.sh 1.1.0 ubuntu2404
+# Example: packaging/deb/build-offline-deb.sh 1.2.0 ubuntu2404
 # Output:  dist/librevm_<version>-1_amd64_<distro_tag>.deb
 
 set -euo pipefail
 
-VERSION="${1:-1.1.0}"
+VERSION="${1:-1.2.0}"
 DISTRO_TAG="${2:-ubuntu2404}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -336,11 +336,11 @@ class TestGuiSmoke(unittest.TestCase):
     def test_settings_and_about_pages(self):
         window = self._create_window()
 
-        # About page displays dynamic version LibreVM 1.1.0, license, and GitHub link
+        # About page displays dynamic version LibreVM 1.2.0, license, and GitHub link
         window._select_nav_item("about")
         self.assertEqual(window.content_stack.get_visible_child_name(), "about")
-        self.assertEqual(window.about_title_label.get_text(), "LibreVM 1.1.0")
-        self.assertEqual(window.about_ver_val.get_text(), "1.1.0")
+        self.assertEqual(window.about_title_label.get_text(), "LibreVM 1.2.0")
+        self.assertEqual(window.about_ver_val.get_text(), "1.2.0")
         self.assertIn("MIT", window.about_license_val.get_text())
         self.assertIn("github.com", window.about_repo_link.get_uri())
 

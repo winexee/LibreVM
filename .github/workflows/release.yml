@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without leading v (e.g. 1.1.0)'
+        description: 'Release version without leading v (e.g. 1.2.0)'
         required: false
-        default: '1.1.0'
+        default: '1.2.0'
 
 permissions:
   contents: write
@@ -40,7 +40,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="${{ inputs.version || '1.1.0' }}"
+            VERSION="${{ inputs.version || '1.2.0' }}"
           fi
           echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
           echo "Building offline .deb for LibreVM ${VERSION} (${{ matrix.distro }})"
@@ -120,7 +120,7 @@ jobs:
             $ver = $env:GITHUB_REF_NAME -replace '^v', ''
           } else {
             $ver = "${{ inputs.version }}"
-            if (-not $ver) { $ver = "1.1.0" }
+            if (-not $ver) { $ver = "1.2.0" }
           }
           "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Output "Building Windows installer for LibreVM $ver"
