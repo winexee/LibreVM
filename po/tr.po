@@ -1259,3 +1259,72 @@ msgstr "'{}' anlık görüntüsü için notları güncelleyin:"
 
 msgid "Virtual Disk Images (VDI, VMDK, VHDX, qcow2, raw)"
 msgstr "Sanal Disk Görüntüleri (VDI, VMDK, VHDX, qcow2, raw)"
+
+msgid "16 MB (QEMU VGA) · Console: {} · Accelerator: {}"
+msgstr "16 MB (QEMU VGA) · Konsol: {} · Hızlandırıcı: {}"
+
+msgid "About Virtual Machine"
+msgstr "Sanal Makine Hakkında"
+
+msgid "About Virtual Machine — {}"
+msgstr "Sanal Makine Hakkında — {}"
+
+msgid "Connected"
+msgstr "Bağlı"
+
+msgid "Create Virtual Machine"
+msgstr "Sanal Makine Oluştur"
+
+msgid "Disconnected"
+msgstr "Bağlı Değil"
+
+msgid "Disk (Actual / Virtual)"
+msgstr "Disk (Gerçek / Sanal)"
+
+msgid "Edit"
+msgstr "Düzenle"
+
+msgid "Generic 64-bit operating system profile (UEFI, User NAT)"
+msgstr "Genel 64-bit işletim sistemi profili (UEFI, User NAT)"
+
+msgid "Not specified"
+msgstr "Belirtilmedi"
+
+msgid "Operating System Type"
+msgstr "İşletim Sistemi Türü"
+
+msgid "Processor (vCPU)"
+msgstr "İşlemci (vCPU)"
+
+msgid "Select"
+msgstr "Seçiniz"
+
+msgid "Select a Linux distribution to apply recommended defaults."
+msgstr "Önerilen varsayılanları uygulamak için bir Linux dağıtımı seçin."
+
+msgid "Select a Windows version to apply recommended vCPU, RAM, and disk defaults."
+msgstr "Önerilen vCPU, RAM ve disk varsayılanlarını uygulamak için bir Windows sürümü seçin."
+
+msgid "TCG (Software)"
+msgstr "TCG (Yazılım)"
+
+msgid "Type a VM name (e.g. Debian, Ubuntu, Win11, macOS) or choose OS type and version."
+msgstr "Bir VM adı yazın (ör. Debian, Ubuntu, Win11, macOS) veya işletim sistemi türü ve sürümü seçin."
+
+msgid "VM Actions"
+msgstr "VM İşlemleri"
+
+msgid "Version / Distribution"
+msgstr "Sürüm / Dağıtım"
+
+msgid "Video Memory / Console & Accelerator"
+msgstr "Görüntü Belleği / Konsol ve Hızlandırıcı"
+
+msgid "Virtual Machine Specifications"
+msgstr "Sanal Makine Özellikleri"
+
+msgid "macOS"
+msgstr "macOS"
+
+msgid "macOS guest profile (UEFI, 4 vCPU, 4 GB RAM, 64 GB disk)"
+msgstr "macOS misafir profili (UEFI, 4 vCPU, 4 GB RAM, 64 GB disk)"

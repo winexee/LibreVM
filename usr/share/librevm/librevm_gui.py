@@ -585,6 +585,64 @@ popover > arrow,
     border-color: #d2dae0;
 }
 
+/* Clean borderless flat toolbar buttons */
+.esxi-flat-toolbar-btn {
+    background-color: transparent;
+    color: #1c2732;
+    border: none;
+    box-shadow: none;
+    border-radius: 2px;
+    padding: 5px 10px;
+    min-height: 30px;
+    font-weight: 500;
+}
+.esxi-flat-toolbar-btn:hover {
+    background-color: rgba(29, 112, 184, 0.10);
+    color: #15568f;
+}
+.esxi-flat-toolbar-btn:active {
+    background-color: rgba(29, 112, 184, 0.18);
+}
+.esxi-flat-toolbar-btn:disabled {
+    opacity: 0.42;
+}
+
+/* Hover-revealed '...' row action menu button */
+.vm-row-more-btn,
+.vm-row-more-btn > button {
+    background-color: transparent;
+    color: #34475a;
+    border: none;
+    box-shadow: none;
+    border-radius: 2px;
+    padding: 2px 6px;
+    min-height: 26px;
+    min-width: 26px;
+    opacity: 0;
+    transition: opacity 120ms ease;
+}
+.vm-row-more-btn.vm-row-more-visible,
+.vm-row-more-btn.vm-row-more-visible > button,
+.esxi-table-row:hover .vm-row-more-btn,
+.esxi-table-row:hover .vm-row-more-btn > button,
+.esxi-table-row:selected .vm-row-more-btn,
+.esxi-table-row:selected .vm-row-more-btn > button,
+.esxi-nav-vm-item:hover .vm-row-more-btn,
+.esxi-nav-vm-item:hover .vm-row-more-btn > button,
+.vm-row-more-btn:focus-within,
+.vm-row-more-btn:focus-within > button {
+    opacity: 1;
+}
+.vm-row-more-btn > button:hover {
+    background-color: rgba(29, 112, 184, 0.12);
+    color: #15568f;
+}
+.vm-menu-item {
+    padding: 5px 10px;
+    border-radius: 2px;
+    min-height: 28px;
+}
+
 /* Segmented option buttons (Settings & Dialogs) */
 .esxi-segment-btn {
     background-color: #ffffff;
@@ -926,6 +984,22 @@ popover > arrow,
     color: #ffffff;
     border-color: #4ea1eb;
 }
+.librevm-dark .esxi-flat-toolbar-btn {
+    background-color: transparent;
+    color: #e6eef5;
+}
+.librevm-dark .esxi-flat-toolbar-btn:hover {
+    background-color: rgba(78, 161, 235, 0.16);
+    color: #8bc6ff;
+}
+.librevm-dark .vm-row-more-btn,
+.librevm-dark .vm-row-more-btn > button {
+    color: #c7d6e4;
+}
+.librevm-dark .vm-row-more-btn > button:hover {
+    background-color: rgba(78, 161, 235, 0.18);
+    color: #8bc6ff;
+}
 .librevm-dark .esxi-main,
 .librevm-dark .librevm-modal-body {
     background-color: #151b21;
@@ -1166,6 +1240,17 @@ OS_PROFILES: List[OsProfileSpec] = [
         description="FreeBSD x64 (UEFI or BIOS, User NAT)",
     ),
     OsProfileSpec(
+        profile_id="macos",
+        label="macOS",
+        os_type=OsType.OTHER,
+        default_vcpus=4,
+        default_ram_mb=4096,
+        default_disk_gb=64,
+        default_firmware=FirmwareType.UEFI,
+        default_network=NetworkMode.USER_NAT,
+        description="macOS guest profile (UEFI, 4 vCPU, 4 GB RAM, 64 GB disk)",
+    ),
+    OsProfileSpec(
         profile_id="other-linux",
         label="Other Linux",
         os_type=OsType.LINUX,
@@ -1176,17 +1261,64 @@ OS_PROFILES: List[OsProfileSpec] = [
         default_network=NetworkMode.USER_NAT,
         description="Generic 64-bit Linux distribution (UEFI, cloud-init supported)",
     ),
+    OsProfileSpec(
+        profile_id="other",
+        label="Other",
+        os_type=OsType.OTHER,
+        default_vcpus=2,
+        default_ram_mb=2048,
+        default_disk_gb=20,
+        default_firmware=FirmwareType.UEFI,
+        default_network=NetworkMode.USER_NAT,
+        description="Generic 64-bit operating system profile (UEFI, User NAT)",
+    ),
 ]
 
+OS_TYPE_CATEGORIES: List[Tuple[Optional[str], str]] = [
+    (None, "Select"),
+    ("linux", "Linux"),
+    ("macos", "macOS"),
+    ("windows", "Windows"),
+]
+
+OS_VERSIONS_BY_CATEGORY: Dict[Optional[str], List[str]] = {
+    None: ["ubuntu", "debian", "fedora", "arch", "windows-11", "windows-10", "freebsd", "other"],
+    "linux": ["ubuntu", "debian", "fedora", "arch", "freebsd", "other-linux"],
+    "macos": ["macos", "other"],
+    "windows": ["windows-11", "windows-10", "other"],
+}
+
+_PROFILE_CATEGORY_MAP: Dict[str, str] = {
+    "ubuntu": "linux",
+    "debian": "linux",
+    "fedora": "linux",
+    "arch": "linux",
+    "freebsd": "linux",
+    "other-linux": "linux",
+    "windows-11": "windows",
+    "windows-10": "windows",
+    "macos": "macos",
+}
+
 _ISO_PROFILE_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
-    ("windows-11", ("win11", "win_11", "win-11", "windows11", "windows_11", "windows-11")),
-    ("windows-10", ("win10", "win_10", "win-10", "windows10", "windows_10", "windows-10")),
-    ("ubuntu", ("ubuntu", "kubuntu", "xubuntu", "lubuntu", "edubuntu", "linuxmint", "pop-os")),
-    ("debian", ("debian",)),
-    ("fedora", ("fedora",)),
-    ("arch", ("archlinux", "arch-", "arch_", "endeavouros", "manjaro", "cachyos")),
+    ("windows-11", ("win11", "win 11", "win_11", "win-11", "windows11", "windows 11", "windows_11", "windows-11", "w11")),
+    ("windows-10", ("win10", "win 10", "win_10", "win-10", "windows10", "windows 10", "windows_10", "windows-10", "w10")),
+    ("ubuntu", ("ubunt", "kubuntu", "xubuntu", "lubuntu", "edubuntu", "linuxmint", "mint", "pop-os", "pop_os")),
+    ("debian", ("debi", "debian")),
+    ("fedora", ("fedor", "fedora")),
+    ("arch", ("archlinux", "arch-", "arch_", "arch ", "endeavour", "manjaro", "cachyos")),
+    ("macos", ("macos", "mac os", "osx", "os x", "sonoma", "sequoia", "ventura", "monterey", "bigsur")),
     ("freebsd", ("freebsd",)),
 ]
+
+
+def get_os_profile_by_id(profile_id: Optional[str]) -> Optional[OsProfileSpec]:
+    if not profile_id:
+        return None
+    for spec in OS_PROFILES:
+        if spec.profile_id == profile_id:
+            return spec
+    return None
 
 
 def get_os_profile_index(profile_id: str) -> Optional[int]:
@@ -1196,20 +1328,57 @@ def get_os_profile_index(profile_id: str) -> Optional[int]:
     return None
 
 
+def detect_os_from_text(text: str) -> Tuple[Optional[str], Optional[str]]:
+    """Infer (os_category, profile_id) from a VM name or ISO filename."""
+    cleaned = (text or "").strip().lower()
+    if not cleaned:
+        return None, None
+    for profile_id, keywords in _ISO_PROFILE_PATTERNS:
+        if any(kw in cleaned for kw in keywords):
+            return _PROFILE_CATEGORY_MAP.get(profile_id), profile_id
+    # Broad category-only fallbacks
+    if "windows" in cleaned or re.search(r"\bwin\b", cleaned):
+        return "windows", None
+    if "mac" in cleaned:
+        return "macos", "macos"
+    if "linux" in cleaned:
+        return "linux", None
+    if cleaned == "arch":
+        return "linux", "arch"
+    return None, None
+
+
 def detect_os_profile_from_iso(iso_path: str) -> Optional[OsProfileSpec]:
     """Heuristically infer an OS profile solely from the ISO filename."""
     cleaned = (iso_path or "").strip()
     if not cleaned:
         return None
-    filename = Path(cleaned).name.lower()
+    filename = Path(cleaned).name
     if not filename:
         return None
-    for profile_id, keywords in _ISO_PROFILE_PATTERNS:
-        if any(kw in filename for kw in keywords):
-            idx = get_os_profile_index(profile_id)
-            if idx is not None:
-                return OS_PROFILES[idx]
-    return None
+    _cat, profile_id = detect_os_from_text(filename)
+    return get_os_profile_by_id(profile_id)
+
+
+def describe_vm_os(vm: VmConfig) -> Tuple[str, str]:
+    """Return (os_type_display, os_version_display) for a VM."""
+    spec = get_os_profile_by_id(vm.os_profile)
+    if spec is not None:
+        cat = _PROFILE_CATEGORY_MAP.get(spec.profile_id)
+        if cat == "macos":
+            return "macOS", _(spec.label)
+        if cat == "windows":
+            return "Windows", _(spec.label)
+        if cat == "linux":
+            return "Linux", _(spec.label)
+        return _("Other"), _(spec.label)
+    type_map = {
+        OsType.LINUX: "Linux",
+        OsType.WINDOWS: "Windows",
+        OsType.BSD: "BSD",
+        OsType.OTHER: _("Other"),
+    }
+    return type_map.get(vm.os_type, _("Other")), _("Not specified")
 
 
 def _has_cloud_init_iso_tool() -> bool:
@@ -1348,26 +1517,7 @@ class NewVmDialog(Gtk.Window):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.set_child(root)
 
-        # Modal Header
-        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        header.add_css_class("librevm-modal-header")
-        icon = parent._create_brand_icon(28)
-        header.append(icon)
-
-        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        title_box.set_hexpand(True)
-        title_lbl = Gtk.Label(label=_("Create New Virtual Machine"))
-        title_lbl.add_css_class("librevm-modal-title")
-        title_lbl.set_halign(Gtk.Align.START)
-        subtitle_lbl = Gtk.Label(label=_("Configure general profile, hardware resources, storage, and optional Linux automation"))
-        subtitle_lbl.add_css_class("librevm-modal-subtitle")
-        subtitle_lbl.set_halign(Gtk.Align.START)
-        title_box.append(title_lbl)
-        title_box.append(subtitle_lbl)
-        header.append(title_box)
-        root.append(header)
-
-        # Section Tabs
+        # Section Tabs (starts directly without dark header banner)
         tabs_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         tabs_bar.add_css_class("librevm-modal-tabs")
 
@@ -1475,16 +1625,27 @@ class NewVmDialog(Gtk.Window):
         grid.attach(loc_lbl, 0, 1, 1, 1)
         grid.attach(self.location_preview_label, 1, 1, 1, 1)
 
-        # OS Profile
-        os_lbl = Gtk.Label(label=_("OS Type / Profile"))
-        os_lbl.set_halign(Gtk.Align.START)
-        profile_names = [_(p.label) for p in OS_PROFILES]
-        self.os_profile_dropdown = Gtk.DropDown.new_from_strings(profile_names)
-        self.os_profile_dropdown.set_selected(0)
-        self.os_profile_dropdown.set_hexpand(True)
-        self.os_profile_dropdown.connect("notify::selected", self._on_profile_changed)
-        grid.attach(os_lbl, 0, 2, 1, 1)
-        grid.attach(self.os_profile_dropdown, 1, 2, 1, 1)
+        # Dual OS Selection: 1) Operating System Type  2) Version / Distribution
+        os_type_lbl = Gtk.Label(label=_("Operating System Type"))
+        os_type_lbl.set_halign(Gtk.Align.START)
+        self.os_type_dropdown = Gtk.DropDown.new_from_strings(
+            [_(label) for _key, label in OS_TYPE_CATEGORIES]
+        )
+        self.os_type_dropdown.set_selected(0)
+        self.os_type_dropdown.set_hexpand(True)
+        self.os_type_dropdown.connect("notify::selected", self._on_os_type_changed)
+        grid.attach(os_type_lbl, 0, 2, 1, 1)
+        grid.attach(self.os_type_dropdown, 1, 2, 1, 1)
+
+        os_ver_lbl = Gtk.Label(label=_("Version / Distribution"))
+        os_ver_lbl.set_halign(Gtk.Align.START)
+        self._version_option_ids: List[Optional[str]] = [None]
+        self.os_version_dropdown = Gtk.DropDown.new_from_strings([_("Select")])
+        self.os_version_dropdown.set_hexpand(True)
+        self.os_version_dropdown.connect("notify::selected", self._on_os_version_changed)
+        self._rebuild_version_options(None, preserve_profile_id=None)
+        grid.attach(os_ver_lbl, 0, 3, 1, 1)
+        grid.attach(self.os_version_dropdown, 1, 3, 1, 1)
 
         # Profile description hint
         self.profile_note_label = Gtk.Label(label="")
@@ -1492,7 +1653,7 @@ class NewVmDialog(Gtk.Window):
         self.profile_note_label.set_halign(Gtk.Align.START)
         self.profile_note_label.set_xalign(0.0)
         self.profile_note_label.set_wrap(True)
-        grid.attach(self.profile_note_label, 1, 3, 1, 1)
+        grid.attach(self.profile_note_label, 1, 4, 1, 1)
 
         # Network Mode
         net_lbl = Gtk.Label(label=_("Network Mode"))
@@ -1503,8 +1664,8 @@ class NewVmDialog(Gtk.Window):
         self.network_dropdown.set_selected(0)
         self.network_dropdown.set_hexpand(True)
         self.network_dropdown.connect("notify::selected", self._on_network_changed)
-        grid.attach(net_lbl, 0, 4, 1, 1)
-        grid.attach(self.network_dropdown, 1, 4, 1, 1)
+        grid.attach(net_lbl, 0, 5, 1, 1)
+        grid.attach(self.network_dropdown, 1, 5, 1, 1)
 
         # ISO Image Selector
         iso_lbl = Gtk.Label(label=_("ISO Image (Optional)"))
@@ -1528,8 +1689,8 @@ class NewVmDialog(Gtk.Window):
         iso_clear_btn.connect("clicked", lambda _: self.iso_entry.set_text(""))
         iso_box.append(iso_clear_btn)
 
-        grid.attach(iso_lbl, 0, 5, 1, 1)
-        grid.attach(iso_box, 1, 5, 1, 1)
+        grid.attach(iso_lbl, 0, 6, 1, 1)
+        grid.attach(iso_box, 1, 6, 1, 1)
 
         # ISO Auto-Detection Info Banner (hidden until filename matches a profile)
         self.iso_detect_label = Gtk.Label(label="")
@@ -1538,7 +1699,7 @@ class NewVmDialog(Gtk.Window):
         self.iso_detect_label.set_xalign(0.0)
         self.iso_detect_label.set_wrap(True)
         self.iso_detect_label.set_visible(False)
-        grid.attach(self.iso_detect_label, 1, 6, 1, 1)
+        grid.attach(self.iso_detect_label, 1, 7, 1, 1)
 
         box.append(grid)
         return self._wrap_tab_page(box)
@@ -1805,19 +1966,121 @@ class NewVmDialog(Gtk.Window):
         box.append(self.identity_fields_grid)
         return self._wrap_tab_page(box)
 
-    def _selected_profile(self) -> OsProfileSpec:
-        idx = int(self.os_profile_dropdown.get_selected())
-        if 0 <= idx < len(OS_PROFILES):
-            return OS_PROFILES[idx]
-        return OS_PROFILES[0]
+    def _selected_os_category(self) -> Optional[str]:
+        idx = int(self.os_type_dropdown.get_selected())
+        if 0 <= idx < len(OS_TYPE_CATEGORIES):
+            return OS_TYPE_CATEGORIES[idx][0]
+        return None
+
+    def _category_index(self, category: Optional[str]) -> int:
+        for idx, (key, _label) in enumerate(OS_TYPE_CATEGORIES):
+            if key == category:
+                return idx
+        return 0
+
+    def _selected_profile_id(self) -> Optional[str]:
+        idx = int(self.os_version_dropdown.get_selected())
+        if 0 <= idx < len(self._version_option_ids):
+            return self._version_option_ids[idx]
+        return None
+
+    def _selected_profile(self) -> Optional[OsProfileSpec]:
+        return get_os_profile_by_id(self._selected_profile_id())
+
+    def _effective_os_type(self) -> OsType:
+        profile = self._selected_profile()
+        if profile is not None:
+            return profile.os_type
+        cat = self._selected_os_category()
+        if cat == "windows":
+            return OsType.WINDOWS
+        if cat == "macos":
+            return OsType.OTHER
+        return OsType.LINUX
+
+    def _rebuild_version_options(
+        self, category: Optional[str], preserve_profile_id: Optional[str] = None
+    ) -> None:
+        option_ids: List[Optional[str]] = [None]
+        labels: List[str] = [_("Select")]
+        for pid in OS_VERSIONS_BY_CATEGORY.get(category, OS_VERSIONS_BY_CATEGORY[None]):
+            spec = get_os_profile_by_id(pid)
+            if spec is not None:
+                option_ids.append(pid)
+                labels.append(_(spec.label))
+
+        prev_prog = self._programmatic_update
+        self._programmatic_update = True
+        try:
+            self._version_option_ids = option_ids
+            self.os_version_dropdown.set_model(Gtk.StringList.new(labels))
+            if preserve_profile_id and preserve_profile_id in option_ids:
+                self.os_version_dropdown.set_selected(option_ids.index(preserve_profile_id))
+            else:
+                self.os_version_dropdown.set_selected(0)
+        finally:
+            self._programmatic_update = prev_prog
+
+    def _set_os_selection_programmatically(
+        self, category: Optional[str], profile_id: Optional[str]
+    ) -> None:
+        prev_prog = self._programmatic_update
+        self._programmatic_update = True
+        try:
+            if "os_type" not in self._user_modified:
+                self.os_type_dropdown.set_selected(self._category_index(category))
+                self._rebuild_version_options(category, preserve_profile_id=None)
+            active_cat = self._selected_os_category()
+            if "os_version" not in self._user_modified:
+                if profile_id and profile_id in self._version_option_ids:
+                    self.os_version_dropdown.set_selected(self._version_option_ids.index(profile_id))
+                elif profile_id is None:
+                    self.os_version_dropdown.set_selected(0)
+                elif active_cat is None:
+                    self._rebuild_version_options(None, preserve_profile_id=profile_id)
+        finally:
+            self._programmatic_update = prev_prog
 
     def _update_profile_note(self) -> None:
         profile = self._selected_profile()
-        self.profile_note_label.set_text(_(profile.description))
+        if profile is not None:
+            self.profile_note_label.set_text(_(profile.description))
+        elif self._selected_os_category() == "macos":
+            self.profile_note_label.set_text(
+                _("macOS guest profile (UEFI, 4 vCPU, 4 GB RAM, 64 GB disk)")
+            )
+        elif self._selected_os_category() == "windows":
+            self.profile_note_label.set_text(
+                _("Select a Windows version to apply recommended vCPU, RAM, and disk defaults.")
+            )
+        elif self._selected_os_category() == "linux":
+            self.profile_note_label.set_text(
+                _("Select a Linux distribution to apply recommended defaults.")
+            )
+        else:
+            self.profile_note_label.set_text(
+                _("Type a VM name (e.g. Debian, Ubuntu, Win11, macOS) or choose OS type and version.")
+            )
 
     def _on_name_changed(self, _entry: Gtk.Entry) -> None:
         if not self._programmatic_update:
             self._user_modified.add("name")
+        name_text = self.name_entry.get_text().strip()
+        if not name_text:
+            if "os_type" not in self._user_modified and "os_version" not in self._user_modified:
+                self._set_os_selection_programmatically(None, None)
+                self._update_profile_note()
+                self._update_identity_sensitivity()
+        else:
+            cat, pid = detect_os_from_text(name_text)
+            if cat is not None or pid is not None:
+                self._set_os_selection_programmatically(cat, pid)
+                spec = get_os_profile_by_id(pid)
+                if spec is not None:
+                    self._apply_profile_defaults(spec, respect_user_overrides=True)
+                self._update_profile_note()
+                self._update_identity_sensitivity()
+                self._update_ram_visuals()
         self._update_location_preview()
         self._validate()
 
@@ -1868,11 +2131,38 @@ class NewVmDialog(Gtk.Window):
         finally:
             self._programmatic_update = False
 
-    def _on_profile_changed(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
+    def _on_os_type_changed(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
         if not self._programmatic_update:
-            self._user_modified.add("os_profile")
+            self._user_modified.add("os_type")
+            self._user_modified.discard("os_version")
+        cat = self._selected_os_category()
+        current_pid = self._selected_profile_id()
+        self._rebuild_version_options(cat, preserve_profile_id=current_pid)
         profile = self._selected_profile()
-        self._apply_profile_defaults(profile, respect_user_overrides=self._programmatic_update)
+        if profile is not None:
+            self._apply_profile_defaults(profile, respect_user_overrides=True)
+        self._update_profile_note()
+        self._update_identity_sensitivity()
+        self._update_ram_visuals()
+        self._validate()
+
+    def _on_os_version_changed(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
+        if not self._programmatic_update:
+            self._user_modified.add("os_version")
+        pid = self._selected_profile_id()
+        profile = get_os_profile_by_id(pid)
+        if profile is not None:
+            # If user picked a version while OS Type was still "Select", sync OS Type automatically
+            if self._selected_os_category() is None and pid in _PROFILE_CATEGORY_MAP:
+                target_cat = _PROFILE_CATEGORY_MAP[pid]
+                prev_prog = self._programmatic_update
+                self._programmatic_update = True
+                try:
+                    self.os_type_dropdown.set_selected(self._category_index(target_cat))
+                    self._rebuild_version_options(target_cat, preserve_profile_id=pid)
+                finally:
+                    self._programmatic_update = prev_prog
+            self._apply_profile_defaults(profile, respect_user_overrides=self._programmatic_update)
         self._update_profile_note()
         self._update_identity_sensitivity()
         self._update_ram_visuals()
@@ -1890,20 +2180,15 @@ class NewVmDialog(Gtk.Window):
             self.iso_detect_label.set_text("")
             return
 
-        idx = get_os_profile_index(detected.profile_id)
-        if idx is None:
-            return
-
         preserved_custom = bool(
-            self._user_modified.intersection({"os_profile", "vcpus", "ram", "disk", "firmware", "network"})
+            self._user_modified.intersection(
+                {"os_type", "os_version", "vcpus", "ram", "disk", "firmware", "network"}
+            )
         )
 
-        if "os_profile" not in self._user_modified:
-            self._programmatic_update = True
-            try:
-                self.os_profile_dropdown.set_selected(idx)
-            finally:
-                self._programmatic_update = False
+        if "os_type" not in self._user_modified and "os_version" not in self._user_modified:
+            cat = _PROFILE_CATEGORY_MAP.get(detected.profile_id)
+            self._set_os_selection_programmatically(cat, detected.profile_id)
             self._apply_profile_defaults(detected, respect_user_overrides=True)
             self._update_profile_note()
             self._update_identity_sensitivity()
@@ -1924,8 +2209,7 @@ class NewVmDialog(Gtk.Window):
         self.iso_detect_label.set_visible(True)
 
     def _update_identity_sensitivity(self) -> None:
-        profile = self._selected_profile()
-        is_linux = profile.os_type == OsType.LINUX
+        is_linux = self._effective_os_type() == OsType.LINUX
         self.identity_fields_grid.set_sensitive(is_linux)
         if is_linux:
             self.identity_note_label.set_text(
@@ -2024,6 +2308,7 @@ class NewVmDialog(Gtk.Window):
                 errors.append(_("Source disk image does not exist: {}").format(import_path))
 
         profile = self._selected_profile()
+        eff_os_type = self._effective_os_type()
         firmware = FirmwareType.UEFI if self.firmware_dropdown.get_selected() == 0 else FirmwareType.BIOS
         ram_mb = int(self.ram_adj.get_value())
         vcpus = int(self.vcpu_adj.get_value())
@@ -2063,14 +2348,14 @@ class NewVmDialog(Gtk.Window):
                         _("KVM hardware acceleration is unavailable; VM will run with slower TCG software emulation.")
                     )
 
-        if profile.profile_id == "windows-11":
+        if profile is not None and profile.profile_id == "windows-11":
             warnings.append(
                 _("Windows 11: TPM 2.0 and Secure Boot are not yet attached automatically by LibreVM.")
             )
 
-        if profile.os_type != OsType.LINUX and self.password_entry.get_text():
+        if eff_os_type != OsType.LINUX and self.password_entry.get_text():
             warnings.append(_("Cloud-init identity automation is only used for Linux VMs."))
-        elif profile.os_type == OsType.LINUX and self.password_entry.get_text() and not _has_cloud_init_iso_tool():
+        elif eff_os_type == OsType.LINUX and self.password_entry.get_text() and not _has_cloud_init_iso_tool():
             warnings.append(
                 _("Cloud-init password was set, but 'xorriso' or 'genisoimage' was not found on this host.")
             )
@@ -2093,7 +2378,8 @@ class NewVmDialog(Gtk.Window):
             return
 
         profile = self._selected_profile()
-        os_type = profile.os_type
+        os_type = self._effective_os_type()
+        os_profile_id = profile.profile_id if profile is not None else self._selected_os_category()
         firmware = FirmwareType.UEFI if self.firmware_dropdown.get_selected() == 0 else FirmwareType.BIOS
         network_mode = NetworkMode.USER_NAT if self.network_dropdown.get_selected() == 0 else NetworkMode.ISOLATED
 
@@ -2119,7 +2405,7 @@ class NewVmDialog(Gtk.Window):
         self.parent_window.state.create_vm(
             name=self.name_entry.get_text().strip(),
             os_type=os_type,
-            os_profile=profile.profile_id,
+            os_profile=os_profile_id,
             vcpus=int(self.vcpu_adj.get_value()),
             memory_mb=int(self.ram_adj.get_value()),
             disk_size_gb=int(self.disk_adj.get_value()),
@@ -3278,6 +3564,156 @@ class CloneVmDialog(Gtk.Window):
         )
 
 
+# ------------------------------------------------------------------
+# Modal Window: About Virtual Machine
+# ------------------------------------------------------------------
+
+class AboutVmDialog(Gtk.Window):
+    """Structured read-only specification sheet for a virtual machine."""
+
+    def __init__(self, parent: "LibreVMWindow", vm: VmConfig):
+        super().__init__(transient_for=parent, modal=True)
+        self.parent_window = parent
+        self.vm = vm
+        self.set_title(_("About Virtual Machine — {}").format(vm.name))
+        self.set_default_size(560, 480)
+        self.set_resizable(True)
+        if parent.has_css_class("librevm-dark"):
+            self.add_css_class("librevm-dark")
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_child(root)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_vexpand(True)
+        scrolled.add_css_class("librevm-modal-body")
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        body.set_margin_top(18)
+        body.set_margin_bottom(18)
+        body.set_margin_start(20)
+        body.set_margin_end(20)
+
+        # Title strip with logo, VM name, and live status badge
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        top_row.append(parent._create_brand_icon(36))
+
+        name_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        name_col.set_hexpand(True)
+        title_lbl = Gtk.Label(label=vm.name)
+        title_lbl.add_css_class("title-3")
+        title_lbl.set_halign(Gtk.Align.START)
+        name_col.append(title_lbl)
+
+        id_lbl = Gtk.Label(label=f"ID: {vm.id}")
+        id_lbl.add_css_class("monospace")
+        id_lbl.add_css_class("dim-label")
+        id_lbl.set_halign(Gtk.Align.START)
+        id_lbl.set_selectable(True)
+        name_col.append(id_lbl)
+        top_row.append(name_col)
+
+        status_badge = Gtk.Label(label=_(vm.status.value.capitalize()))
+        status_badge.add_css_class(f"status-{vm.status.value}")
+        status_badge.set_valign(Gtk.Align.CENTER)
+        top_row.append(status_badge)
+        body.append(top_row)
+
+        # Specification grid
+        os_type_str, os_ver_str = describe_vm_os(vm)
+        os_display = f"{os_type_str} — {os_ver_str}" if os_ver_str else os_type_str
+
+        disk_cache = parent.state.vm_disk_info.get(vm.id) or {}
+        actual_bytes = disk_cache.get("actual_size_bytes", disk_cache.get("actual_size"))
+        virtual_bytes = disk_cache.get("virtual_size_bytes", disk_cache.get("virtual_size"))
+        if actual_bytes is not None and virtual_bytes is not None:
+            disk_display = f"{_format_bytes_gb(int(actual_bytes))} / {_format_bytes_gb(int(virtual_bytes))} (qcow2)"
+        else:
+            disk_display = f"— / {vm.disk_size_gb} GB (qcow2)"
+        if vm.backing_vm_id:
+            disk_display += f" · {_('Linked clone backed by VM {}').format(vm.backing_vm_id[:8])}"
+
+        hi = parent.state.host_info
+        if hi and hi.kvm_available and hi.kvm_accessible:
+            accel_str = "WHPX" if sys.platform == "win32" else "KVM"
+        else:
+            accel_str = _("TCG (Software)")
+        console_label = parent.state.get_vm_console_label(vm.id)
+        video_console_display = _("16 MB (QEMU VGA) · Console: {} · Accelerator: {}").format(
+            console_label if console_label != "—" else _("Stopped"),
+            accel_str,
+        )
+
+        fw_display = f"{vm.firmware.value.upper()} ({' → '.join(vm.boot_order) if vm.boot_order else 'cdrom → disk'})"
+
+        if vm.network_mode == NetworkMode.USER_NAT:
+            link_str = _("Connected") if vm.link_up else _("Disconnected")
+            net_display = (
+                f"{_('User NAT')} · {vm.nic_model.value} · "
+                f"MAC: {vm.mac_address or _('Auto')} · {link_str}"
+            )
+            if vm.port_forwards:
+                net_display += f" · {_('{} rule(s)').format(len(vm.port_forwards))}"
+        else:
+            net_display = _("Isolated (No network)")
+
+        self.spec_rows: List[Tuple[str, str]] = [
+            (_("Operating System"), os_display),
+            (_("Disk (Actual / Virtual)"), disk_display),
+            (_("Memory (RAM)"), f"{vm.memory_mb} MB ({_format_ram(vm.memory_mb)})"),
+            (_("Processor (vCPU)"), f"{vm.vcpus} vCPU"),
+            (_("Video Memory / Console & Accelerator"), video_console_display),
+            (_("Firmware"), fw_display),
+            (_("Network"), net_display),
+            (_("ISO Image"), vm.iso_path or _("None")),
+        ]
+
+        grid = Gtk.Grid()
+        grid.set_row_spacing(10)
+        grid.set_column_spacing(18)
+        for row_idx, (key, val) in enumerate(self.spec_rows):
+            kl = Gtk.Label(label=key)
+            kl.add_css_class("esxi-metric-title")
+            kl.set_halign(Gtk.Align.START)
+            kl.set_valign(Gtk.Align.START)
+            vl = Gtk.Label(label=val)
+            vl.set_halign(Gtk.Align.START)
+            vl.set_xalign(0.0)
+            vl.set_wrap(True)
+            vl.set_selectable(True)
+            vl.set_hexpand(True)
+            grid.attach(kl, 0, row_idx, 1, 1)
+            grid.attach(vl, 1, row_idx, 1, 1)
+
+        card = parent._create_esxi_card(_("Virtual Machine Specifications"), grid)
+        body.append(card)
+        scrolled.set_child(body)
+        root.append(scrolled)
+
+        # Footer
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        footer.add_css_class("librevm-modal-footer")
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        footer.append(spacer)
+
+        self.edit_btn = Gtk.Button(label=_("Edit"))
+        self.edit_btn.add_css_class("esxi-toolbar-btn")
+        self.edit_btn.connect("clicked", self._on_edit_clicked)
+        footer.append(self.edit_btn)
+
+        self.close_btn = Gtk.Button(label=_("Close"))
+        self.close_btn.add_css_class("esxi-primary-btn")
+        self.close_btn.connect("clicked", lambda _: self.close())
+        footer.append(self.close_btn)
+        root.append(footer)
+
+    def _on_edit_clicked(self, _btn: Gtk.Button) -> None:
+        vm = self.vm
+        self.close()
+        self.parent_window._open_edit_vm_dialog(vm)
+
+
 def build_snapshot_tree_rows(snapshots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Build deterministic depth-first display rows with box-drawing prefixes and Current State."""
     by_name: Dict[str, Dict[str, Any]] = {
@@ -3370,6 +3806,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._active_edit_dialog: Optional[EditVmDialog] = None
         self._active_network_dialog: Optional[NetworkEditDialog] = None
         self._active_clone_dialog: Optional[CloneVmDialog] = None
+        self._active_about_vm_dialog: Optional[AboutVmDialog] = None
         self._log_source_ids: List[str] = ["startup", "tasks"]
         self._updating_settings_controls: bool = False
         self._style_manager = Adw.StyleManager.get_default()
@@ -3419,11 +3856,16 @@ class LibreVMWindow(Adw.ApplicationWindow):
     def _resolve_brand_icon_path(self) -> Optional[Path]:
         here = Path(__file__).resolve().parent
         candidates = [
+            here / "librevm.png",
             here / "librevm.svg",
+            here.parent.parent.parent / "usr" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "librevm.png",
             here.parent.parent.parent / "usr" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "librevm.svg",
+            here.parent / "icons" / "hicolor" / "256x256" / "apps" / "librevm.png",
             here.parent / "icons" / "hicolor" / "scalable" / "apps" / "librevm.svg",
+            Path("/opt/librevm/share/librevm/librevm.png"),
             Path("/opt/librevm/share/librevm/librevm.svg"),
             Path("/opt/librevm/share/icons/hicolor/scalable/apps/librevm.svg"),
+            Path("/usr/share/librevm/librevm.png"),
             Path("/usr/share/librevm/librevm.svg"),
             Path("/usr/share/icons/hicolor/scalable/apps/librevm.svg"),
         ]
@@ -3453,6 +3895,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
             self._active_edit_dialog,
             self._active_network_dialog,
             self._active_clone_dialog,
+            self._active_about_vm_dialog,
         ]
         for target in targets:
             if target is None:
@@ -3841,12 +4284,12 @@ class LibreVMWindow(Adw.ApplicationWindow):
                 self.nav_vm_list_box.append(rail_btn)
                 continue
 
-            item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             item.vm_id = vm.id
             item.add_css_class("esxi-nav-vm-item")
             item.set_tooltip_text(tooltip)
 
-            # Row 1: status dot + VM name
+            # Row 1: status dot + VM name + hover '...' action menu
             top_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             dot = Gtk.Label(label="●")
             dot.add_css_class(f"dot-{vm.status.value}")
@@ -3861,6 +4304,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
             name_btn.set_child(name_lbl)
             name_btn.connect("clicked", lambda _btn, vid=vm.id: self._show_vm_detail(vid))
             top_line.append(name_btn)
+
+            more_btn = self._build_vm_action_menu_button(vm)
+            top_line.append(more_btn)
             item.append(top_line)
 
             # Row 2: vCPU / RAM / Disk directly visible
@@ -3871,36 +4317,8 @@ class LibreVMWindow(Adw.ApplicationWindow):
             specs_lbl.set_ellipsize(3)
             item.append(specs_lbl)
 
-            # Row 3: Quick actions (Start/Stop, Console, Edit Settings)
-            btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-            if vm.status == VmStatus.RUNNING:
-                power_btn = Gtk.Button.new_from_icon_name("media-playback-stop-symbolic")
-                power_btn.add_css_class("esxi-nav-vm-btn")
-                power_btn.add_css_class("esxi-row-btn-stop")
-                power_btn.set_tooltip_text(_("Stop"))
-                power_btn.connect("clicked", lambda btn, vid=vm.id: self._on_stop_vm(vid, False, btn))
-            else:
-                power_btn = Gtk.Button.new_from_icon_name("media-playback-start-symbolic")
-                power_btn.add_css_class("esxi-nav-vm-btn")
-                power_btn.add_css_class("esxi-row-btn-start")
-                power_btn.set_tooltip_text(_("Start"))
-                power_btn.connect("clicked", lambda btn, vid=vm.id: self._on_start_vm(vid, btn))
-            btn_row.append(power_btn)
-
-            console_btn = Gtk.Button.new_from_icon_name("utilities-terminal-symbolic")
-            console_btn.add_css_class("esxi-nav-vm-btn")
-            console_btn.set_tooltip_text(_("Open Console"))
-            console_btn.set_sensitive(vm.status == VmStatus.RUNNING)
-            console_btn.connect("clicked", lambda btn, vid=vm.id: self._on_open_console(vid, btn))
-            btn_row.append(console_btn)
-
-            edit_btn = Gtk.Button.new_from_icon_name("emblem-system-symbolic")
-            edit_btn.add_css_class("esxi-nav-vm-btn")
-            edit_btn.set_tooltip_text(_("Edit Settings"))
-            edit_btn.connect("clicked", lambda _btn, v=vm: self._open_edit_vm_dialog(v))
-            btn_row.append(edit_btn)
-
-            item.append(btn_row)
+            self._attach_row_hover_reveal(item, more_btn)
+            item.more_menu_btn = more_btn
             self.nav_vm_list_box.append(item)
 
     # ------------------------------------------------------------------
@@ -3939,24 +4357,26 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._update_toolbar_sensitivity()
 
     def _setup_action_toolbar(self) -> Gtk.Widget:
-        self.action_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.action_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.action_toolbar.add_css_class("esxi-toolbar")
 
         self.toolbar_create_btn = Gtk.Button()
         create_box, _create_icon, self.toolbar_create_label = _create_icon_button_content(
-            "list-add-symbolic", _("+ Create / Register VM")
+            "list-add-symbolic", _("Create Virtual Machine")
         )
         self.toolbar_create_btn.set_child(create_box)
-        self.toolbar_create_btn.add_css_class("esxi-primary-btn")
+        self.toolbar_create_btn.add_css_class("flat")
+        self.toolbar_create_btn.add_css_class("esxi-flat-toolbar-btn")
         self.toolbar_create_btn.connect("clicked", self._on_new_vm)
         self.action_toolbar.append(self.toolbar_create_btn)
 
         self.toolbar_shutdown_btn = Gtk.Button()
         sd_box, _sd_icon, self.toolbar_shutdown_label = _create_icon_button_content(
-            "system-shutdown-symbolic", _("Shut down")
+            "system-shutdown-symbolic", _("Stop")
         )
         self.toolbar_shutdown_btn.set_child(sd_box)
-        self.toolbar_shutdown_btn.add_css_class("esxi-toolbar-btn")
+        self.toolbar_shutdown_btn.add_css_class("flat")
+        self.toolbar_shutdown_btn.add_css_class("esxi-flat-toolbar-btn")
         self.toolbar_shutdown_btn.connect("clicked", self._on_toolbar_shutdown)
         self.action_toolbar.append(self.toolbar_shutdown_btn)
 
@@ -3965,104 +4385,10 @@ class LibreVMWindow(Adw.ApplicationWindow):
             "system-reboot-symbolic", _("Reboot")
         )
         self.toolbar_reboot_btn.set_child(rb_box)
-        self.toolbar_reboot_btn.add_css_class("esxi-toolbar-btn")
+        self.toolbar_reboot_btn.add_css_class("flat")
+        self.toolbar_reboot_btn.add_css_class("esxi-flat-toolbar-btn")
         self.toolbar_reboot_btn.connect("clicked", self._on_toolbar_reboot)
         self.action_toolbar.append(self.toolbar_reboot_btn)
-
-        self.toolbar_pause_btn = Gtk.Button()
-        pr_box, self.toolbar_pause_icon, self.toolbar_pause_label = _create_icon_button_content(
-            "media-playback-pause-symbolic", _("Pause")
-        )
-        self.toolbar_pause_btn.set_child(pr_box)
-        self.toolbar_pause_btn.add_css_class("esxi-toolbar-btn")
-        self.toolbar_pause_btn.connect("clicked", self._on_toolbar_pause_resume)
-        self.action_toolbar.append(self.toolbar_pause_btn)
-
-        self.toolbar_refresh_btn = Gtk.Button()
-        rf_box, _rf_icon, self.toolbar_refresh_label = _create_icon_button_content(
-            "view-refresh-symbolic", _("Refresh")
-        )
-        self.toolbar_refresh_btn.set_child(rf_box)
-        self.toolbar_refresh_btn.add_css_class("esxi-toolbar-btn")
-        self.toolbar_refresh_btn.connect("clicked", self._on_toolbar_refresh)
-        self.action_toolbar.append(self.toolbar_refresh_btn)
-
-        # Actions MenuButton + Popover
-        self.toolbar_actions_btn = Gtk.MenuButton(label=_("Actions"))
-        self.toolbar_actions_btn.add_css_class("esxi-toolbar-btn")
-        self.actions_popover = Gtk.Popover()
-        popover_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        popover_box.set_margin_top(6)
-        popover_box.set_margin_bottom(6)
-        popover_box.set_margin_start(6)
-        popover_box.set_margin_end(6)
-
-        self.action_start_btn = Gtk.Button(label=_("Start"))
-        self.action_start_btn.add_css_class("flat")
-        self.action_start_btn.set_halign(Gtk.Align.FILL)
-        self.action_start_btn.connect("clicked", self._on_action_start)
-        popover_box.append(self.action_start_btn)
-
-        self.action_pause_btn = Gtk.Button(label=_("Pause"))
-        self.action_pause_btn.add_css_class("flat")
-        self.action_pause_btn.set_halign(Gtk.Align.FILL)
-        self.action_pause_btn.connect("clicked", self._on_action_pause)
-        popover_box.append(self.action_pause_btn)
-
-        self.action_resume_btn = Gtk.Button(label=_("Resume"))
-        self.action_resume_btn.add_css_class("flat")
-        self.action_resume_btn.set_halign(Gtk.Align.FILL)
-        self.action_resume_btn.connect("clicked", self._on_action_resume)
-        popover_box.append(self.action_resume_btn)
-
-        self.action_force_stop_btn = Gtk.Button(label=_("Force Stop"))
-        self.action_force_stop_btn.add_css_class("flat")
-        self.action_force_stop_btn.set_halign(Gtk.Align.FILL)
-        self.action_force_stop_btn.connect("clicked", self._on_action_force_stop)
-        popover_box.append(self.action_force_stop_btn)
-
-        self.action_console_btn = Gtk.Button(label=_("Open Console"))
-        self.action_console_btn.add_css_class("flat")
-        self.action_console_btn.set_halign(Gtk.Align.FILL)
-        self.action_console_btn.connect("clicked", self._on_action_console)
-        popover_box.append(self.action_console_btn)
-
-        self.action_edit_btn = Gtk.Button(label=_("Edit Settings"))
-        self.action_edit_btn.add_css_class("flat")
-        self.action_edit_btn.set_halign(Gtk.Align.FILL)
-        self.action_edit_btn.connect("clicked", self._on_action_edit)
-        popover_box.append(self.action_edit_btn)
-
-        self.action_clone_btn = Gtk.Button(label=_("Clone"))
-        self.action_clone_btn.add_css_class("flat")
-        self.action_clone_btn.set_halign(Gtk.Align.FILL)
-        self.action_clone_btn.connect("clicked", self._on_action_clone)
-        popover_box.append(self.action_clone_btn)
-
-        self.action_snapshots_btn = Gtk.Button(label=_("Snapshots"))
-        self.action_snapshots_btn.add_css_class("flat")
-        self.action_snapshots_btn.set_halign(Gtk.Align.FILL)
-        self.action_snapshots_btn.connect("clicked", self._on_action_snapshots)
-        popover_box.append(self.action_snapshots_btn)
-
-        self.action_details_btn = Gtk.Button(label=_("View Details"))
-        self.action_details_btn.add_css_class("flat")
-        self.action_details_btn.set_halign(Gtk.Align.FILL)
-        self.action_details_btn.connect("clicked", self._on_action_details)
-        popover_box.append(self.action_details_btn)
-
-        popover_box.append(Gtk.Separator())
-
-        self.action_delete_btn = Gtk.Button(label=_("Delete"))
-        self.action_delete_btn.add_css_class("flat")
-        self.action_delete_btn.add_css_class("destructive-action")
-        self.action_delete_btn.set_halign(Gtk.Align.FILL)
-        self.action_delete_btn.connect("clicked", self._on_action_delete)
-        popover_box.append(self.action_delete_btn)
-
-        self.actions_popover.set_child(popover_box)
-        self.toolbar_actions_btn.set_popover(self.actions_popover)
-        self.action_toolbar.append(self.toolbar_actions_btn)
 
         spacer = Gtk.Box()
         spacer.set_hexpand(True)
@@ -4175,13 +4501,13 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         col_defs = [
             (_("Status"), 105, False),
-            (_("Name"), 170, True),
+            (_("Name"), 200, True),
             (_("vCPU"), 52, False),
             (_("RAM"), 72, False),
             (_("Disk"), 68, False),
             (_("Console / Port"), 110, False),
             (_("Uptime"), 90, False),
-            (_("Quick Actions"), 255, False),
+            ("", 40, False),
         ]
         col_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         col_header.add_css_class("esxi-table-header")
@@ -4212,6 +4538,184 @@ class LibreVMWindow(Adw.ApplicationWindow):
         card.list_box = list_box
         return card
 
+    def _build_vm_action_menu_button(self, vm: VmConfig) -> Gtk.MenuButton:
+        """Create a hover/focus-revealed '...' action menu button for a VM row."""
+        more_btn = Gtk.MenuButton()
+        more_btn.set_icon_name("view-more-symbolic")
+        more_btn.add_css_class("flat")
+        more_btn.add_css_class("vm-row-more-btn")
+        more_btn.set_tooltip_text(_("VM Actions"))
+        more_btn.set_valign(Gtk.Align.CENTER)
+
+        popover = Gtk.Popover()
+        popover.set_has_arrow(False)
+        menu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        menu_box.set_margin_top(6)
+        menu_box.set_margin_bottom(6)
+        menu_box.set_margin_start(6)
+        menu_box.set_margin_end(6)
+
+        is_running = vm.status == VmStatus.RUNNING
+        is_paused = vm.status == VmStatus.PAUSED
+        is_active = is_running or is_paused
+        is_stopped = vm.status == VmStatus.STOPPED
+
+        menu_items: Dict[str, Gtk.Button] = {}
+
+        def _add_item(
+            key: str,
+            icon_name: str,
+            label_text: str,
+            sensitive: bool,
+            on_click: Callable[[], None],
+            destructive: bool = False,
+        ) -> Gtk.Button:
+            btn = Gtk.Button()
+            btn.add_css_class("flat")
+            btn.add_css_class("vm-menu-item")
+            if destructive:
+                btn.add_css_class("destructive-action")
+            btn.set_halign(Gtk.Align.FILL)
+            content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            img = Gtk.Image.new_from_icon_name(icon_name)
+            img.set_pixel_size(15)
+            lbl = Gtk.Label(label=label_text)
+            lbl.set_halign(Gtk.Align.START)
+            content.append(img)
+            content.append(lbl)
+            btn.set_child(content)
+            btn.set_sensitive(sensitive)
+
+            def _wrapped(_b: Gtk.Button) -> None:
+                popover.popdown()
+                on_click()
+
+            btn.connect("clicked", _wrapped)
+            btn._menu_label = label_text
+            menu_box.append(btn)
+            menu_items[key] = btn
+            return btn
+
+        _add_item(
+            "start",
+            "media-playback-start-symbolic",
+            _("Start"),
+            is_stopped,
+            lambda vid=vm.id: self._start_vm_by_id(vid),
+        )
+        if is_paused:
+            _add_item(
+                "pause_resume",
+                "media-playback-start-symbolic",
+                _("Resume"),
+                True,
+                lambda vid=vm.id: self._resume_vm_by_id(vid),
+            )
+        else:
+            _add_item(
+                "pause_resume",
+                "media-playback-pause-symbolic",
+                _("Pause"),
+                is_running,
+                lambda vid=vm.id: self._pause_vm_by_id(vid),
+            )
+        _add_item(
+            "console",
+            "utilities-terminal-symbolic",
+            _("Open Console"),
+            is_active,
+            lambda vid=vm.id: self._open_console_by_id(vid),
+        )
+        _add_item(
+            "shutdown",
+            "system-shutdown-symbolic",
+            _("Shut down"),
+            is_active,
+            lambda vid=vm.id: self._stop_vm_by_id(vid, force=False),
+        )
+        _add_item(
+            "reboot",
+            "system-reboot-symbolic",
+            _("Reboot"),
+            is_running,
+            lambda vid=vm.id: self._reboot_vm_by_id(vid),
+        )
+
+        menu_box.append(Gtk.Separator())
+
+        _add_item(
+            "clone",
+            "edit-copy-symbolic",
+            _("Clone"),
+            is_stopped,
+            lambda v=vm: self._open_clone_vm_dialog(v),
+        )
+        _add_item(
+            "snapshots",
+            "document-save-symbolic",
+            _("Snapshots"),
+            True,
+            lambda v=vm: self._show_snapshots(v),
+        )
+        _add_item(
+            "edit",
+            "emblem-system-symbolic",
+            _("Edit"),
+            True,
+            lambda v=vm: self._open_edit_vm_dialog(v),
+        )
+        _add_item(
+            "about_vm",
+            "dialog-information-symbolic",
+            _("About Virtual Machine"),
+            True,
+            lambda v=vm: self._open_about_vm_dialog(v),
+        )
+
+        menu_box.append(Gtk.Separator())
+
+        _add_item(
+            "delete",
+            "user-trash-symbolic",
+            _("Delete"),
+            is_stopped,
+            lambda v=vm: self._confirm_delete(v),
+            destructive=True,
+        )
+
+        popover.set_child(menu_box)
+        more_btn.set_popover(popover)
+        more_btn.vm_menu_popover = popover
+        more_btn.vm_menu_items = menu_items
+        return more_btn
+
+    def _attach_row_hover_reveal(self, container: Gtk.Widget, more_btn: Gtk.MenuButton) -> None:
+        """Show the '...' button on row hover, keyboard focus, or while its popover is open."""
+        state = {"hover": False, "focus": False, "open": False}
+
+        def _sync() -> None:
+            if state["hover"] or state["focus"] or state["open"]:
+                more_btn.add_css_class("vm-row-more-visible")
+            else:
+                more_btn.remove_css_class("vm-row-more-visible")
+
+        motion = Gtk.EventControllerMotion.new()
+        motion.connect("enter", lambda *_a: (state.__setitem__("hover", True), _sync()))
+        motion.connect("leave", lambda *_a: (state.__setitem__("hover", False), _sync()))
+        container.add_controller(motion)
+
+        focus_ctrl = Gtk.EventControllerFocus.new()
+        focus_ctrl.connect("enter", lambda *_a: (state.__setitem__("focus", True), _sync()))
+        focus_ctrl.connect("leave", lambda *_a: (state.__setitem__("focus", False), _sync()))
+        container.add_controller(focus_ctrl)
+
+        pop = more_btn.get_popover()
+        if pop is not None:
+            pop.connect(
+                "notify::visible",
+                lambda p, _ps: (state.__setitem__("open", bool(p.get_visible())), _sync()),
+            )
+
     def _create_vm_table_row(self, vm: VmConfig) -> Gtk.ListBoxRow:
         row = Gtk.ListBoxRow()
         row.add_css_class("esxi-table-row")
@@ -4238,14 +4742,16 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         # 2. Name
         name_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-        name_box.set_size_request(170, -1)
+        name_box.set_size_request(200, -1)
         name_box.set_hexpand(True)
         name_lbl = Gtk.Label(label=vm.name)
         name_lbl.add_css_class("esxi-vm-name")
         name_lbl.set_halign(Gtk.Align.START)
         name_lbl.set_ellipsize(3)
         name_box.append(name_lbl)
-        sub = f"{vm.os_type.value.capitalize()} · {vm.firmware.value.upper()} · {vm.network_mode.value}"
+        os_type_str, os_ver_str = describe_vm_os(vm)
+        os_short = os_ver_str if (vm.os_profile and os_ver_str) else os_type_str
+        sub = f"{os_short} · {vm.firmware.value.upper()} · {vm.network_mode.value}"
         sub_lbl = Gtk.Label(label=sub)
         sub_lbl.add_css_class("dim-label")
         sub_lbl.add_css_class("esxi-vm-sub")
@@ -4285,51 +4791,16 @@ class LibreVMWindow(Adw.ApplicationWindow):
         uptime_lbl.add_css_class("monospace")
         box.append(uptime_lbl)
 
-        # 8. Quick Actions
-        actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        actions_box.set_size_request(255, -1)
+        # 8. Hover/Focus '...' Action Menu
+        actions_slot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        actions_slot.set_size_request(40, -1)
+        actions_slot.set_halign(Gtk.Align.END)
+        more_btn = self._build_vm_action_menu_button(vm)
+        actions_slot.append(more_btn)
+        box.append(actions_slot)
 
-        start_btn = Gtk.Button.new_from_icon_name("media-playback-start-symbolic")
-        start_btn.add_css_class("esxi-row-btn")
-        start_btn.add_css_class("esxi-row-btn-start")
-        start_btn.set_tooltip_text(_("Start"))
-        start_btn.set_sensitive(vm.status != VmStatus.RUNNING)
-        start_btn.connect("clicked", lambda btn, vid=vm.id: self._on_start_vm(vid, btn))
-        actions_box.append(start_btn)
-
-        stop_btn = Gtk.Button.new_from_icon_name("media-playback-stop-symbolic")
-        stop_btn.add_css_class("esxi-row-btn")
-        stop_btn.add_css_class("esxi-row-btn-stop")
-        stop_btn.set_tooltip_text(_("Stop"))
-        stop_btn.set_sensitive(vm.status == VmStatus.RUNNING)
-        stop_btn.connect("clicked", lambda btn, vid=vm.id: self._on_stop_vm(vid, False, btn))
-        actions_box.append(stop_btn)
-
-        console_btn = Gtk.Button.new_from_icon_name("utilities-terminal-symbolic")
-        console_btn.add_css_class("esxi-row-btn")
-        console_btn.set_tooltip_text(_("Open Console"))
-        console_btn.set_sensitive(vm.status == VmStatus.RUNNING)
-        console_btn.connect("clicked", lambda btn, vid=vm.id: self._on_open_console(vid, btn))
-        actions_box.append(console_btn)
-
-        edit_btn = Gtk.Button.new_from_icon_name("emblem-system-symbolic")
-        edit_btn.add_css_class("esxi-row-btn")
-        edit_btn.set_tooltip_text(_("Edit Settings"))
-        edit_btn.connect("clicked", lambda _btn, v=vm: self._open_edit_vm_dialog(v))
-        actions_box.append(edit_btn)
-
-        snap_btn = Gtk.Button.new_from_icon_name("document-save-symbolic")
-        snap_btn.add_css_class("esxi-row-btn")
-        snap_btn.set_tooltip_text(_("Snapshots"))
-        snap_btn.connect("clicked", lambda _btn, v=vm: self._show_snapshots(v))
-        actions_box.append(snap_btn)
-
-        details_btn = Gtk.Button(label=_("Details"))
-        details_btn.add_css_class("esxi-row-btn")
-        details_btn.connect("clicked", lambda _btn, vid=vm.id: self._show_vm_detail(vid))
-        actions_box.append(details_btn)
-
-        box.append(actions_box)
+        self._attach_row_hover_reveal(row, more_btn)
+        row.more_menu_btn = more_btn
         row.set_child(box)
         return row
 
@@ -4381,30 +4852,10 @@ class LibreVMWindow(Adw.ApplicationWindow):
         selected = self._get_selected_vms()
         has_any = len(selected) > 0
         has_running = any(vm.status == VmStatus.RUNNING for vm in selected)
-        has_paused = any(vm.status == VmStatus.PAUSED for vm in selected)
-        has_active = has_running or has_paused
-        has_stopped = any(vm.status == VmStatus.STOPPED for vm in selected)
+        has_active = any(vm.status in (VmStatus.RUNNING, VmStatus.PAUSED) for vm in selected)
 
-        self.toolbar_shutdown_btn.set_sensitive(has_running)
+        self.toolbar_shutdown_btn.set_sensitive(has_active)
         self.toolbar_reboot_btn.set_sensitive(has_running)
-        self.toolbar_pause_btn.set_sensitive(has_active)
-        if has_paused and not has_running:
-            self.toolbar_pause_label.set_text(_("Resume"))
-            self.toolbar_pause_icon.set_from_icon_name("media-playback-start-symbolic")
-        else:
-            self.toolbar_pause_label.set_text(_("Pause"))
-            self.toolbar_pause_icon.set_from_icon_name("media-playback-pause-symbolic")
-
-        self.action_start_btn.set_sensitive(has_stopped)
-        self.action_pause_btn.set_sensitive(has_running)
-        self.action_resume_btn.set_sensitive(has_paused)
-        self.action_force_stop_btn.set_sensitive(has_active)
-        self.action_console_btn.set_sensitive(has_active)
-        self.action_edit_btn.set_sensitive(has_any)
-        self.action_clone_btn.set_sensitive(has_any and not has_active)
-        self.action_snapshots_btn.set_sensitive(has_any)
-        self.action_details_btn.set_sensitive(has_any)
-        self.action_delete_btn.set_sensitive(has_any and not has_active)
 
         if has_any:
             self.toolbar_selection_label.set_text(_("{} VM(s) selected").format(len(selected)))
@@ -5713,8 +6164,11 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.state.refresh_running_telemetry()
 
     def _on_toolbar_shutdown(self, _button: Gtk.Button) -> None:
-        running = [vm for vm in self._get_selected_vms() if vm.status == VmStatus.RUNNING]
-        for vm in running:
+        active = [
+            vm for vm in self._get_selected_vms()
+            if vm.status in (VmStatus.RUNNING, VmStatus.PAUSED)
+        ]
+        for vm in active:
             self._stop_vm_by_id(vm.id, force=False)
 
     def _on_toolbar_reboot(self, _button: Gtk.Button) -> None:
@@ -5722,81 +6176,30 @@ class LibreVMWindow(Adw.ApplicationWindow):
         for vm in running:
             self._reboot_vm_by_id(vm.id)
 
-    def _on_toolbar_pause_resume(self, _button: Gtk.Button) -> None:
-        selected = self._get_selected_vms()
-        running = [vm for vm in selected if vm.status == VmStatus.RUNNING]
-        paused = [vm for vm in selected if vm.status == VmStatus.PAUSED]
-        if paused and not running:
-            for vm in paused:
-                self._resume_vm_by_id(vm.id)
-        else:
-            for vm in running:
-                self._pause_vm_by_id(vm.id)
+    def _open_about_vm_dialog(self, vm: VmConfig) -> AboutVmDialog:
+        """Open the structured About Virtual Machine dialog."""
+        latest = self.state.get_vm(vm.id) or vm
+        if latest.id not in self.state.vm_disk_info:
+            self.state.refresh_disk_info(latest.id)
+        if self._active_about_vm_dialog is not None:
+            try:
+                self._active_about_vm_dialog.close()
+            except Exception:
+                pass
+            self._active_about_vm_dialog = None
 
-    def _on_action_start(self, _button: Gtk.Button) -> None:
-        self.actions_popover.popdown()
-        stopped = [vm for vm in self._get_selected_vms() if vm.status == VmStatus.STOPPED]
-        for vm in stopped:
-            self._start_vm_by_id(vm.id)
+        dialog = AboutVmDialog(self, latest)
+        self._active_about_vm_dialog = dialog
 
-    def _on_action_pause(self, _button: Gtk.Button) -> None:
-        self.actions_popover.popdown()
-        for vm in self._get_selected_vms():
-            if vm.status == VmStatus.RUNNING:
-                self._pause_vm_by_id(vm.id)
+        def _on_close(_dlg: Gtk.Window) -> bool:
+            if self._active_about_vm_dialog is dialog:
+                self._active_about_vm_dialog = None
+            return False
 
-    def _on_action_resume(self, _button: Gtk.Button) -> None:
-        self.actions_popover.popdown()
-        for vm in self._get_selected_vms():
-            if vm.status == VmStatus.PAUSED:
-                self._resume_vm_by_id(vm.id)
-
-    def _on_action_force_stop(self, _button: Gtk.Button) -> None:
-        self.actions_popover.popdown()
-        active = [
-            vm for vm in self._get_selected_vms()
-            if vm.status in (VmStatus.RUNNING, VmStatus.PAUSED)
-        ]
-        for vm in active:
-            self._stop_vm_by_id(vm.id, force=True)
-
-    def _on_action_console(self, _button: Gtk.Button) -> None:
-        self.actions_popover.popdown()
-        running = [vm for vm in self._get_selected_vms() if vm.status == VmStatus.RUNNING]
-        for vm in running:
-            self._open_console_by_id(vm.id)
-
-    def _on_action_edit(self, _button: Gtk.Button) -> None:
-        self.actions_popover.popdown()
-        selected = self._get_selected_vms()
-        if selected:
-            self._open_edit_vm_dialog(selected[0])
-
-    def _on_action_clone(self, _button: Gtk.Button) -> None:
-        self.actions_popover.popdown()
-        selected = self._get_selected_vms()
-        if selected:
-            self._open_clone_vm_dialog(selected[0])
-
-    def _on_action_snapshots(self, _button: Gtk.Button) -> None:
-        self.actions_popover.popdown()
-        selected = self._get_selected_vms()
-        if selected:
-            self._show_snapshots(selected[0])
-
-    def _on_action_details(self, _button: Gtk.Button) -> None:
-        self.actions_popover.popdown()
-        selected = self._get_selected_vms()
-        if selected:
-            self._show_vm_detail(selected[0].id)
-
-    def _on_action_delete(self, _button: Gtk.Button) -> None:
-        self.actions_popover.popdown()
-        selected = self._get_selected_vms()
-        if len(selected) == 1:
-            self._confirm_delete(selected[0])
-        elif len(selected) > 1:
-            self._confirm_delete_multiple(selected)
+        dialog.connect("close-request", _on_close)
+        dialog.connect("destroy", lambda _dlg: setattr(self, "_active_about_vm_dialog", None))
+        dialog.present()
+        return dialog
 
     def _on_new_vm(self, _button: Optional[Gtk.Button] = None) -> NewVmDialog:
         """Open the separate VirtualBox-style modal Create New VM window."""
@@ -6067,21 +6470,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
             if nav_id in self._nav_rows:
                 self._nav_rows[nav_id].set_tooltip_text(text)
 
-        self.toolbar_create_label.set_text(_("+ Create / Register VM"))
-        self.toolbar_shutdown_label.set_text(_("Shut down"))
+        self.toolbar_create_label.set_text(_("Create Virtual Machine"))
+        self.toolbar_shutdown_label.set_text(_("Stop"))
         self.toolbar_reboot_label.set_text(_("Reboot"))
-        self.toolbar_refresh_label.set_text(_("Refresh"))
-        self.toolbar_actions_btn.set_label(_("Actions"))
-        self.action_start_btn.set_label(_("Start"))
-        self.action_pause_btn.set_label(_("Pause"))
-        self.action_resume_btn.set_label(_("Resume"))
-        self.action_force_stop_btn.set_label(_("Force Stop"))
-        self.action_console_btn.set_label(_("Open Console"))
-        self.action_edit_btn.set_label(_("Edit Settings"))
-        self.action_clone_btn.set_label(_("Clone"))
-        self.action_snapshots_btn.set_label(_("Snapshots"))
-        self.action_details_btn.set_label(_("View Details"))
-        self.action_delete_btn.set_label(_("Delete"))
         self._update_toolbar_sensitivity()
 
         self.host_summary_card.header_label.set_text(_("Host Summary"))
@@ -6105,7 +6496,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
             _("Disk"),
             _("Console / Port"),
             _("Uptime"),
-            _("Quick Actions"),
+            "",
         ]
         for labels in self._table_header_labels:
             for lbl, text in zip(labels, col_titles):

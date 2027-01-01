@@ -310,8 +310,12 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertIn("4 vCPU · 4 GB · 40 GB", sidebar_vm_texts)
         self.assertIn("Debian Dev", sidebar_vm_texts)
         self.assertIn("2 vCPU · 2 GB · 25 GB", sidebar_vm_texts)
-        # Each sidebar VM card has name + Start/Stop + Console + Edit Settings buttons
-        self.assertGreaterEqual(len(_collect_buttons(window.nav_vm_list_box)), 8)
+        # Each sidebar VM card has name button and hover '...' action menu button
+        sidebar_cards = _direct_children(window.nav_vm_list_box)
+        self.assertEqual(len(sidebar_cards), 2)
+        for card in sidebar_cards:
+            self.assertTrue(hasattr(card, "more_menu_btn"))
+            self.assertIn("about_vm", card.more_menu_btn.vm_menu_items)
 
         # Collapse to icon-only rail (~54px): sidebar stays VISIBLE, labels hide, tooltips remain
         self.assertTrue(window.navigator_box.get_visible())
@@ -371,7 +375,7 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertEqual(window._nav_labels["vms"].get_text(), "Sanal Makineler")
         self.assertEqual(window._nav_labels["settings"].get_text(), "Ayarlar")
         self.assertEqual(window._nav_labels["about"].get_text(), "Hakkında")
-        self.assertEqual(window.toolbar_create_label.get_text(), "+ VM Oluştur / Kaydet")
+        self.assertEqual(window.toolbar_create_label.get_text(), "Sanal Makine Oluştur")
 
         # Switch back to English
         window.lang_buttons["en"].set_active(True)
@@ -406,7 +410,7 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertEqual(window._nav_labels["vms"].get_text(), "Sanal Makineler")
         self.assertEqual(window._nav_labels["settings"].get_text(), "Ayarlar")
         self.assertEqual(window._nav_labels["about"].get_text(), "Hakkında")
-        self.assertEqual(window.toolbar_create_label.get_text(), "+ VM Oluştur / Kaydet")
+        self.assertEqual(window.toolbar_create_label.get_text(), "Sanal Makine Oluştur")
         self.assertTrue(window.lang_buttons["tr"].get_active())
 
     def test_modal_create_vm_dialog(self):
@@ -420,32 +424,52 @@ class TestGuiSmoke(unittest.TestCase):
             kvm_accessible=True,
         )
 
-        # Clicking '+ Create / Register VM' opens a separate modal Gtk.Window
+        # Clicking 'Create Virtual Machine' opens a separate modal Gtk.Window without dark banner
         window.toolbar_create_btn.emit("clicked")
         dialog = window._active_create_dialog
         self.assertIsNotNone(dialog)
         self.assertIsInstance(dialog, Gtk.Window)
         self.assertTrue(dialog.get_modal())
         self.assertEqual(dialog.get_transient_for(), window)
+        # First child of dialog root is tabs bar (no dark librevm-modal-header banner)
+        root_children = _direct_children(dialog.get_child())
+        self.assertTrue(root_children[0].has_css_class("librevm-modal-tabs"))
 
-        # Empty name disables Create button; passwordless sudo defaults to False
+        # Empty name => both OS dropdowns default to 'Select', Create disabled
+        self.assertEqual(dialog.os_type_dropdown.get_selected(), 0)
+        self.assertEqual(dialog.os_version_dropdown.get_selected(), 0)
         self.assertFalse(dialog.create_btn.get_sensitive())
         self.assertFalse(dialog.passwordless_sudo_check.get_active())
 
-        # Enter name -> location preview updates and Create button activates
+        # Enter name -> live OS detection matches Linux + Ubuntu, location preview updates, Create activates
         dialog.name_entry.set_text("Prod Ubuntu")
+        self.assertEqual(dialog._selected_os_category(), "linux")
+        self.assertEqual(dialog._selected_profile_id(), "ubuntu")
         self.assertIn("prod-ubuntu", dialog.location_preview_label.get_text())
         self.assertTrue(dialog.create_btn.get_sensitive())
 
-        # Selecting Windows profile disables Linux cloud-init fields
-        win10_idx = librevm_gui.get_os_profile_index("windows-10")
-        self.assertIsNotNone(win10_idx)
-        dialog.os_profile_dropdown.set_selected(win10_idx)
-        self.assertFalse(dialog.identity_fields_grid.get_sensitive())
+        # Clearing name returns untouched OS dropdowns back to Select
+        dialog.name_entry.set_text("")
+        self.assertEqual(dialog.os_type_dropdown.get_selected(), 0)
+        self.assertEqual(dialog.os_version_dropdown.get_selected(), 0)
 
-        # Selecting Ubuntu re-enables Linux cloud-init fields
-        dialog.os_profile_dropdown.set_selected(0)  # Ubuntu
+        # Live name matching for Debian, Fedora, Win11, macOS
+        dialog.name_entry.set_text("debi-srv")
+        self.assertEqual((dialog._selected_os_category(), dialog._selected_profile_id()), ("linux", "debian"))
+        dialog.name_entry.set_text("fedor-ws")
+        self.assertEqual((dialog._selected_os_category(), dialog._selected_profile_id()), ("linux", "fedora"))
+        dialog.name_entry.set_text("win11-lab")
+        self.assertEqual((dialog._selected_os_category(), dialog._selected_profile_id()), ("windows", "windows-11"))
+        self.assertFalse(dialog.identity_fields_grid.get_sensitive())
+        dialog.name_entry.set_text("macos-dev")
+        self.assertEqual((dialog._selected_os_category(), dialog._selected_profile_id()), ("macos", "macos"))
+
+        # Manual OS selection must NOT be overwritten when name changes later
+        dialog.os_type_dropdown.set_selected(1)  # Linux
+        dialog.os_version_dropdown.set_selected(dialog._version_option_ids.index("ubuntu"))
         self.assertTrue(dialog.identity_fields_grid.get_sensitive())
+        dialog.name_entry.set_text("win10-renamed")
+        self.assertEqual((dialog._selected_os_category(), dialog._selected_profile_id()), ("linux", "ubuntu"))
 
         # High RAM updates safety bar CSS class
         dialog.ram_adj.set_value(28672)
@@ -476,7 +500,9 @@ class TestGuiSmoke(unittest.TestCase):
             "windows-10",
             "windows-11",
             "freebsd",
+            "macos",
             "other-linux",
+            "other",
         ]
         self.assertEqual([p.profile_id for p in librevm_gui.OS_PROFILES], expected_ids)
 
@@ -501,8 +527,8 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertIn("preserved", dialog.iso_detect_label.get_text())
 
         # User manually picks Debian profile -> ISO change MUST NOT override manual profile choice
-        debian_idx = librevm_gui.get_os_profile_index("debian")
-        dialog.os_profile_dropdown.set_selected(debian_idx)
+        dialog.os_type_dropdown.set_selected(1)  # Linux
+        dialog.os_version_dropdown.set_selected(dialog._version_option_ids.index("debian"))
         dialog.iso_entry.set_text("/isos/ubuntu-24.04-desktop-amd64.iso")
         self.assertEqual(dialog._selected_profile().profile_id, "debian")
 
@@ -510,7 +536,6 @@ class TestGuiSmoke(unittest.TestCase):
         dialog.destroy()
 
     def test_live_multi_issue_validation_banner_and_windows11_warning(self):
-        import librevm_gui
         window = self._create_window()
         window.state.host_info = HostInfo(
             cpu_cores=4,
@@ -532,10 +557,9 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertFalse(dialog.create_btn.get_sensitive())
         self.assertGreaterEqual(len(dialog.validation_banner.errors), 1)
 
-        # Valid name + Windows 11 profile => Create enabled, multi-warning yellow banner
+        # Typing 'Win11 Test' auto-selects Windows + Windows 11 => Create enabled, multi-warning banner
         dialog.name_entry.set_text("Win11 Test")
-        win11_idx = librevm_gui.get_os_profile_index("windows-11")
-        dialog.os_profile_dropdown.set_selected(win11_idx)
+        self.assertEqual(dialog._selected_profile_id(), "windows-11")
         self.assertTrue(dialog.create_btn.get_sensitive())
         self.assertTrue(dialog.validation_banner.has_css_class("validation-warning"))
 
@@ -577,43 +601,67 @@ class TestGuiSmoke(unittest.TestCase):
         edit_dlg.close()
         edit_dlg.destroy()
 
-    def test_pause_resume_toolbar_and_actions_states(self):
+    def test_pause_resume_and_hover_row_action_menu_states(self):
         window = self._create_window()
         running_vm = VmConfig(id="vm-p-run", name="Running VM", status=VmStatus.RUNNING)
         paused_vm = VmConfig(id="vm-p-pau", name="Paused VM", status=VmStatus.PAUSED)
-        window.state.vms = {running_vm.id: running_vm, paused_vm.id: paused_vm}
+        stopped_vm = VmConfig(id="vm-p-stop", name="Stopped VM", status=VmStatus.STOPPED)
+        window.state.vms = {
+            running_vm.id: running_vm,
+            paused_vm.id: paused_vm,
+            stopped_vm.id: stopped_vm,
+        }
         window._update_ui()
 
-        # Select running VM -> Pause enabled, label is Pause, Delete disabled
         rows = {r.vm_id: r for r in list(window.host_vm_table.list_box)}
-        window.host_vm_table.list_box.unselect_all()
-        window.host_vm_table.list_box.select_row(rows["vm-p-run"])
-        window._update_toolbar_sensitivity()
-        self.assertTrue(window.toolbar_pause_btn.get_sensitive())
-        self.assertEqual(window.toolbar_pause_label.get_text(), "Pause")
-        self.assertTrue(window.action_pause_btn.get_sensitive())
-        self.assertFalse(window.action_resume_btn.get_sensitive())
-        self.assertFalse(window.action_delete_btn.get_sensitive())
+
+        # Running VM row '...' menu: Pause enabled, Start/Clone/Delete disabled
+        run_items = rows["vm-p-run"].more_menu_btn.vm_menu_items
+        self.assertTrue(run_items["pause_resume"].get_sensitive())
+        self.assertEqual(run_items["pause_resume"]._menu_label, "Pause")
+        self.assertFalse(run_items["start"].get_sensitive())
+        self.assertFalse(run_items["delete"].get_sensitive())
+        self.assertFalse(run_items["clone"].get_sensitive())
+        self.assertTrue(run_items["about_vm"].get_sensitive())
 
         with patch.object(window.state, "pause_vm") as mock_pause:
-            window.toolbar_pause_btn.emit("clicked")
+            run_items["pause_resume"].emit("clicked")
             mock_pause.assert_called_once()
             self.assertEqual(mock_pause.call_args.args[0], "vm-p-run")
 
-        # Select paused VM -> toolbar button switches to Resume, Delete still disabled
-        window.host_vm_table.list_box.unselect_all()
-        window.host_vm_table.list_box.select_row(rows["vm-p-pau"])
-        window._update_toolbar_sensitivity()
-        self.assertTrue(window.toolbar_pause_btn.get_sensitive())
-        self.assertEqual(window.toolbar_pause_label.get_text(), "Resume")
-        self.assertFalse(window.action_pause_btn.get_sensitive())
-        self.assertTrue(window.action_resume_btn.get_sensitive())
-        self.assertFalse(window.action_delete_btn.get_sensitive())
+        # Paused VM row '...' menu: Resume enabled, Delete disabled
+        pau_items = rows["vm-p-pau"].more_menu_btn.vm_menu_items
+        self.assertTrue(pau_items["pause_resume"].get_sensitive())
+        self.assertEqual(pau_items["pause_resume"]._menu_label, "Resume")
+        self.assertFalse(pau_items["delete"].get_sensitive())
 
         with patch.object(window.state, "resume_vm") as mock_resume:
-            window.toolbar_pause_btn.emit("clicked")
+            pau_items["pause_resume"].emit("clicked")
             mock_resume.assert_called_once()
             self.assertEqual(mock_resume.call_args.args[0], "vm-p-pau")
+
+        # Stopped VM row '...' menu: Start, Clone, Edit, Snapshots, About VM, Delete enabled
+        stop_items = rows["vm-p-stop"].more_menu_btn.vm_menu_items
+        self.assertTrue(stop_items["start"].get_sensitive())
+        self.assertTrue(stop_items["clone"].get_sensitive())
+        self.assertTrue(stop_items["delete"].get_sensitive())
+        self.assertTrue(stop_items["about_vm"].get_sensitive())
+        self.assertFalse(stop_items["shutdown"].get_sensitive())
+
+        # Clicking 'About Virtual Machine' opens AboutVmDialog with full specs
+        stop_items["about_vm"].emit("clicked")
+        about_dlg = window._active_about_vm_dialog
+        self.assertIsNotNone(about_dlg)
+        spec_keys = [k for k, _v in about_dlg.spec_rows]
+        self.assertIn("Operating System", spec_keys)
+        self.assertIn("Disk (Actual / Virtual)", spec_keys)
+        self.assertIn("Memory (RAM)", spec_keys)
+        self.assertIn("Processor (vCPU)", spec_keys)
+        self.assertIn("Video Memory / Console & Accelerator", spec_keys)
+        self.assertIn("Firmware", spec_keys)
+        self.assertIn("Network", spec_keys)
+        about_dlg.close()
+        about_dlg.destroy()
 
     def test_interactive_networking_page_and_network_edit_dialog(self):
         window = self._create_window()
@@ -792,20 +840,17 @@ class TestGuiSmoke(unittest.TestCase):
         window = self._create_window()
 
         self.assertIsNotNone(window.action_toolbar)
-        self.assertEqual(window.toolbar_create_label.get_text(), "+ Create / Register VM")
-        self.assertEqual(window.toolbar_shutdown_label.get_text(), "Shut down")
+        # Simplified flat toolbar has ONLY 3 icon+label actions
+        toolbar_buttons = _collect_buttons(window.action_toolbar)
+        self.assertEqual(len(toolbar_buttons), 3)
+        for btn in toolbar_buttons:
+            self.assertTrue(btn.has_css_class("flat"))
+            self.assertTrue(btn.has_css_class("esxi-flat-toolbar-btn"))
+        self.assertEqual(window.toolbar_create_label.get_text(), "Create Virtual Machine")
+        self.assertEqual(window.toolbar_shutdown_label.get_text(), "Stop")
         self.assertEqual(window.toolbar_reboot_label.get_text(), "Reboot")
-        self.assertEqual(window.toolbar_refresh_label.get_text(), "Refresh")
-        self.assertEqual(window.toolbar_actions_btn.get_label(), "Actions")
-
-        # Popover actions exist
-        self.assertEqual(window.action_start_btn.get_label(), "Start")
-        self.assertEqual(window.action_force_stop_btn.get_label(), "Force Stop")
-        self.assertEqual(window.action_console_btn.get_label(), "Open Console")
-        self.assertEqual(window.action_edit_btn.get_label(), "Edit Settings")
-        self.assertEqual(window.action_snapshots_btn.get_label(), "Snapshots")
-        self.assertEqual(window.action_details_btn.get_label(), "View Details")
-        self.assertEqual(window.action_delete_btn.get_label(), "Delete")
+        self.assertFalse(hasattr(window, "toolbar_actions_btn"))
+        self.assertFalse(hasattr(window, "toolbar_refresh_btn"))
 
     def test_esxi_multi_vm_status_tables_and_multi_selection(self):
         window = self._create_window()
@@ -856,7 +901,6 @@ class TestGuiSmoke(unittest.TestCase):
             "Disk",
             "Console / Port",
             "Uptime",
-            "Quick Actions",
         ]
 
         for table_name, table_card in (
@@ -883,7 +927,8 @@ class TestGuiSmoke(unittest.TestCase):
                 self.assertIn("40 GB", r1_texts)
                 self.assertIn("spice:5911", r1_texts)
                 self.assertTrue(any(t.startswith("00:05:") for t in r1_texts))
-                self.assertGreaterEqual(len(_collect_buttons(rows_by_id["vm-r1"])), 5)
+                self.assertTrue(hasattr(rows_by_id["vm-r1"], "more_menu_btn"))
+                self.assertIn("about_vm", rows_by_id["vm-r1"].more_menu_btn.vm_menu_items)
 
                 r2_texts = _collect_label_texts(rows_by_id["vm-r2"])
                 self.assertIn("Running", r2_texts)

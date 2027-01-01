@@ -1259,3 +1259,72 @@ msgstr "Update notes for snapshot '{}':"
 
 msgid "Virtual Disk Images (VDI, VMDK, VHDX, qcow2, raw)"
 msgstr "Virtual Disk Images (VDI, VMDK, VHDX, qcow2, raw)"
+
+msgid "16 MB (QEMU VGA) · Console: {} · Accelerator: {}"
+msgstr "16 MB (QEMU VGA) · Console: {} · Accelerator: {}"
+
+msgid "About Virtual Machine"
+msgstr "About Virtual Machine"
+
+msgid "About Virtual Machine — {}"
+msgstr "About Virtual Machine — {}"
+
+msgid "Connected"
+msgstr "Connected"
+
+msgid "Create Virtual Machine"
+msgstr "Create Virtual Machine"
+
+msgid "Disconnected"
+msgstr "Disconnected"
+
+msgid "Disk (Actual / Virtual)"
+msgstr "Disk (Actual / Virtual)"
+
+msgid "Edit"
+msgstr "Edit"
+
+msgid "Generic 64-bit operating system profile (UEFI, User NAT)"
+msgstr "Generic 64-bit operating system profile (UEFI, User NAT)"
+
+msgid "Not specified"
+msgstr "Not specified"
+
+msgid "Operating System Type"
+msgstr "Operating System Type"
+
+msgid "Processor (vCPU)"
+msgstr "Processor (vCPU)"
+
+msgid "Select"
+msgstr "Select"
+
+msgid "Select a Linux distribution to apply recommended defaults."
+msgstr "Select a Linux distribution to apply recommended defaults."
+
+msgid "Select a Windows version to apply recommended vCPU, RAM, and disk defaults."
+msgstr "Select a Windows version to apply recommended vCPU, RAM, and disk defaults."
+
+msgid "TCG (Software)"
+msgstr "TCG (Software)"
+
+msgid "Type a VM name (e.g. Debian, Ubuntu, Win11, macOS) or choose OS type and version."
+msgstr "Type a VM name (e.g. Debian, Ubuntu, Win11, macOS) or choose OS type and version."
+
+msgid "VM Actions"
+msgstr "VM Actions"
+
+msgid "Version / Distribution"
+msgstr "Version / Distribution"
+
+msgid "Video Memory / Console & Accelerator"
+msgstr "Video Memory / Console & Accelerator"
+
+msgid "Virtual Machine Specifications"
+msgstr "Virtual Machine Specifications"
+
+msgid "macOS"
+msgstr "macOS"
+
+msgid "macOS guest profile (UEFI, 4 vCPU, 4 GB RAM, 64 GB disk)"
+msgstr "macOS guest profile (UEFI, 4 vCPU, 4 GB RAM, 64 GB disk)"
