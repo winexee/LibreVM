@@ -376,6 +376,8 @@ pub struct VmConfig {
     pub mac_address: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub port_forwards: Vec<PortForwardRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing_vm_id: Option<String>,
     pub firmware: FirmwareType,
     #[serde(default = "default_boot_order")]
     pub boot_order: Vec<BootDevice>,
@@ -413,6 +415,7 @@ impl Default for VmConfig {
             nic_model: NicModel::VirtioNet,
             mac_address: None,
             port_forwards: Vec::new(),
+            backing_vm_id: None,
             firmware: FirmwareType::UEFI,
             boot_order: default_boot_order(),
             link_up: true,
@@ -440,6 +443,7 @@ impl VmConfig {
             nic_model: NicModel::VirtioNet,
             mac_address: None,
             port_forwards: Vec::new(),
+            backing_vm_id: None,
             firmware: FirmwareType::UEFI,
             boot_order: default_boot_order(),
             link_up: true,
@@ -696,6 +700,15 @@ impl VmConfig {
             fs::remove_dir_all(&vm_dir).context("Failed to remove VM directory")?;
         }
         Ok(())
+    }
+
+    /// Return all VMs that reference `vm_id` as their linked-clone backing VM.
+    pub fn dependent_linked_clones(storage: &StoragePaths, vm_id: &str) -> Result<Vec<Self>> {
+        let all = Self::list_all(storage)?;
+        Ok(all
+            .into_iter()
+            .filter(|vm| vm.id != vm_id && vm.backing_vm_id.as_deref() == Some(vm_id))
+            .collect())
     }
 
     pub fn disk_path(&self, storage: &StoragePaths) -> PathBuf {

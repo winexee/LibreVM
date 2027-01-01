@@ -23,7 +23,10 @@ Options:
 Commands (CLI mode; --id accepts a VM UUID or unique exact VM name):
     host-info       Show host system information (CPU, RAM, storage free space, hypervisor)
     list            List all virtual machines
-    create          Create a new virtual machine (--os-profile supported)
+    create          Create a new virtual machine (--os-profile, --import-disk supported)
+    clone           Clone a stopped virtual machine (full or --linked)
+    import-disk     Import VDI/VMDK/VHDX/raw/qcow2 disk into a stopped VM
+    check-disk      Check (or repair) VM qcow2 disk integrity
     start           Start a virtual machine
     stop            Stop a virtual machine
     reboot          Reboot a running virtual machine

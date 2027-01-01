@@ -3,8 +3,9 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use librevm_core::{
     disk::{
-        apply_snapshot, create_disk, create_snapshot, delete_snapshot, get_disk_info,
-        list_snapshots, resize_disk_grow_only,
+        apply_snapshot, check_disk, clone_disk_full, clone_disk_linked, create_disk,
+        create_snapshot, delete_snapshot, get_disk_info, import_disk, list_snapshots,
+        resize_disk_grow_only,
     },
     hypervisor::{
         build_qemu_args, get_vm_status, read_display_info, validate_start_prerequisites,
@@ -15,7 +16,7 @@ use librevm_core::{
         generate_random_mac, validate_mac_address, BootDevice, FirmwareType, IdentityProfile,
         NetworkMode, NicModel, OsType, PortForwardRule, VmConfig, VmState, VmUpdateSpec,
     },
-    storage::{StoragePaths, VmLock},
+    storage::{set_secure_permissions, StoragePaths, VmLock},
     sys::{find_xorriso_binary, get_kvm_info, HostInfo, QemuVersion},
 };
 use serde_json::json;
@@ -65,6 +66,8 @@ enum Commands {
         firmware: String,
         #[arg(long)]
         boot_order: Option<String>,
+        #[arg(long)]
+        import_disk: Option<PathBuf>,
         #[arg(long)]
         iso_path: Option<PathBuf>,
         #[arg(long, default_value = "user")]
@@ -118,6 +121,29 @@ enum Commands {
     Delete {
         #[arg(long)]
         id: String,
+    },
+    #[command(name = "clone")]
+    Clone {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value_t = false)]
+        linked: bool,
+    },
+    #[command(name = "import-disk")]
+    ImportDisk {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        source: PathBuf,
+    },
+    #[command(name = "check-disk")]
+    CheckDisk {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        repair: Option<String>,
     },
     #[command(name = "update")]
     Update {
@@ -199,6 +225,28 @@ enum SnapshotAction {
     },
 }
 
+fn ensure_no_dependent_clones(
+    storage: &StoragePaths,
+    vm: &VmConfig,
+    operation: &str,
+) -> Result<()> {
+    let dependents = VmConfig::dependent_linked_clones(storage, &vm.id)?;
+    if !dependents.is_empty() {
+        let list: Vec<String> = dependents
+            .iter()
+            .map(|c| format!("'{}' ({})", c.name, c.id))
+            .collect();
+        anyhow::bail!(
+            "Cannot {} VM '{}' ({}) because linked clone(s) depend on its backing disk: {}. Delete or fully clone them first.",
+            operation,
+            vm.name,
+            vm.id,
+            list.join(", ")
+        );
+    }
+    Ok(())
+}
+
 async fn handle_snapshot(
     vm: &VmConfig,
     storage: &StoragePaths,
@@ -219,6 +267,7 @@ async fn handle_snapshot(
             );
         }
         SnapshotAction::Apply { name } => {
+            ensure_no_dependent_clones(storage, vm, "apply snapshot on")?;
             apply_snapshot(vm, storage, qemu_img, &disk_path, &name).await?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
@@ -268,6 +317,7 @@ fn vm_to_json(vm: &VmConfig, status: VmState) -> serde_json::Value {
         "nic_model": vm.nic_model,
         "mac_address": vm.mac_address,
         "port_forwards": vm.port_forwards,
+        "backing_vm_id": vm.backing_vm_id,
         "firmware": vm.firmware,
         "boot_order": vm.boot_order,
         "link_up": vm.link_up,
@@ -359,6 +409,7 @@ async fn main() -> Result<()> {
             port_forwards,
             firmware,
             boot_order,
+            import_disk: import_disk_src,
             iso_path,
             username,
             password_stdin,
@@ -442,7 +493,14 @@ async fn main() -> Result<()> {
 
             // Rollback cleanup on failure
             let result = (|| -> Result<()> {
-                create_disk(&qemu_img_binary, &vm.disk_path(&storage), vm.disk_size_gb)?;
+                if let Some(ref src_disk) = import_disk_src {
+                    let imported_gb =
+                        import_disk(&qemu_img_binary, src_disk, &vm.disk_path(&storage))?;
+                    vm.disk_size_gb = imported_gb;
+                    vm.save(&storage)?;
+                } else {
+                    create_disk(&qemu_img_binary, &vm.disk_path(&storage), vm.disk_size_gb)?;
+                }
 
                 // Only generate cloud-init seed.iso for Linux VMs
                 if vm.os_type == OsType::Linux {
@@ -649,9 +707,154 @@ async fn main() -> Result<()> {
                 }
             }
 
+            ensure_no_dependent_clones(&storage, &vm, "delete")?;
+
             let _ = process.force_kill().await;
             VmConfig::delete(&storage, &resolved_id)?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
+        }
+        Commands::Clone { id, name, linked } => {
+            let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;
+            let src_id = VmConfig::resolve_vm_id(&storage, &id)?;
+            let _src_lock = VmLock::acquire(&storage, &src_id)?;
+
+            let src_vm = VmConfig::load(&storage, &src_id)?;
+            let src_status = get_vm_status(&src_vm, &storage).await?;
+            match src_status {
+                VmState::Running | VmState::Paused => {
+                    anyhow::bail!(
+                        "Cannot clone VM '{}' while it is running or paused; shut it down first",
+                        src_vm.name
+                    );
+                }
+                VmState::Unknown => {
+                    anyhow::bail!(
+                        "Cannot clone VM '{}' while its status is unknown; shut it down first",
+                        src_vm.name
+                    );
+                }
+                _ => {}
+            }
+
+            let now = Utc::now();
+            let mut dst_vm = src_vm.clone();
+            dst_vm.id = uuid::Uuid::new_v4().to_string();
+            dst_vm.name = name;
+            dst_vm.mac_address = if dst_vm.network_mode == NetworkMode::UserNat {
+                Some(generate_random_mac())
+            } else {
+                None
+            };
+            dst_vm.backing_vm_id = if linked {
+                Some(src_vm.id.clone())
+            } else {
+                None
+            };
+            dst_vm.created_at = now;
+            dst_vm.updated_at = now;
+            dst_vm.last_state = Some(VmState::Stopped);
+            dst_vm.validate()?;
+
+            let _dst_lock = VmLock::acquire(&storage, &dst_vm.id)?;
+            let dst_dir = storage.vm_dir(&dst_vm.id)?;
+
+            let result = (|| -> Result<()> {
+                let src_disk = src_vm.disk_path(&storage);
+                let dst_disk = dst_vm.disk_path(&storage);
+                if linked {
+                    clone_disk_linked(&qemu_img_binary, &src_disk, &dst_disk)?;
+                } else {
+                    clone_disk_full(&qemu_img_binary, &src_disk, &dst_disk)?;
+                }
+
+                // Copy per-VM UEFI NVRAM if present and ensure writable
+                let src_vars = storage.vm_dir(&src_vm.id)?.join("OVMF_VARS.fd");
+                if src_vars.is_file() {
+                    let dst_vars = dst_dir.join("OVMF_VARS.fd");
+                    fs::copy(&src_vars, &dst_vars).context("Failed to copy OVMF_VARS.fd")?;
+                    if let Ok(meta) = fs::metadata(&dst_vars) {
+                        let mut perms = meta.permissions();
+                        if perms.readonly() {
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            perms.set_readonly(false);
+                            let _ = fs::set_permissions(&dst_vars, perms);
+                        }
+                    }
+                    set_secure_permissions(&dst_vars, 0o600)?;
+                }
+
+                dst_vm.save(&storage)?;
+                Ok(())
+            })();
+
+            if let Err(e) = result {
+                let _ = fs::remove_dir_all(&dst_dir);
+                return Err(e);
+            }
+
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "id": dst_vm.id,
+                    "linked": linked,
+                    "vm": vm_to_json(&dst_vm, VmState::Stopped),
+                }))?
+            );
+        }
+        Commands::ImportDisk { id, source } => {
+            let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
+            let _lock = VmLock::acquire(&storage, &resolved_id)?;
+
+            let mut vm = VmConfig::load(&storage, &resolved_id)?;
+            let status = get_vm_status(&vm, &storage).await?;
+            if matches!(
+                status,
+                VmState::Running | VmState::Paused | VmState::Unknown
+            ) {
+                anyhow::bail!(
+                    "Cannot import disk while VM '{}' is active; shut it down first",
+                    vm.name
+                );
+            }
+            ensure_no_dependent_clones(&storage, &vm, "replace disk on")?;
+
+            let imported_gb = import_disk(&qemu_img_binary, &source, &vm.disk_path(&storage))?;
+            vm.disk_size_gb = imported_gb;
+            vm.updated_at = Utc::now();
+            vm.save(&storage)?;
+            let disk_info = get_disk_info(&qemu_img_binary, &vm.disk_path(&storage))?;
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "success": true,
+                    "disk_size_gb": imported_gb,
+                    "disk": disk_info,
+                    "vm": vm_to_json(&vm, VmState::Stopped),
+                }))?
+            );
+        }
+        Commands::CheckDisk { id, repair } => {
+            let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
+            let _lock = VmLock::acquire(&storage, &resolved_id)?;
+
+            let vm = VmConfig::load(&storage, &resolved_id)?;
+            let status = get_vm_status(&vm, &storage).await?;
+            if matches!(
+                status,
+                VmState::Running | VmState::Paused | VmState::Unknown
+            ) {
+                anyhow::bail!(
+                    "Cannot run disk integrity check while VM '{}' is active; shut it down first",
+                    vm.name
+                );
+            }
+            if repair.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+                ensure_no_dependent_clones(&storage, &vm, "repair disk on")?;
+            }
+            let check = check_disk(&qemu_img_binary, &vm.disk_path(&storage), repair.as_deref())?;
+            println!("{}", serde_json::to_string(&json!({ "check": check }))?);
         }
         Commands::Update {
             id,
@@ -758,6 +961,7 @@ async fn main() -> Result<()> {
             let updated_vm = vm.with_update(&spec)?;
 
             if updated_vm.disk_size_gb > vm.disk_size_gb {
+                ensure_no_dependent_clones(&storage, &vm, "resize disk on")?;
                 let qemu_img_binary = qemu_img_binary
                     .context("qemu-img not found in PATH; required to resize disk")?;
                 resize_disk_grow_only(

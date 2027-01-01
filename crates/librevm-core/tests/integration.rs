@@ -1,6 +1,9 @@
 use chrono::Utc;
 use librevm_core::{
-    disk::{create_disk, get_disk_info, resize_disk_grow_only, validate_snapshot_name},
+    disk::{
+        create_disk, get_disk_info, resize_disk_grow_only, validate_import_source,
+        validate_snapshot_name,
+    },
     hypervisor::{
         build_qemu_args, build_qemu_args_with_options, select_accelerator_for_platform,
         select_accelerator_for_platform_with_options, validate_start_prerequisites, DisplayInfo,
@@ -46,6 +49,7 @@ fn make_test_vm(id: &str) -> VmConfig {
         nic_model: NicModel::VirtioNet,
         mac_address: None,
         port_forwards: Vec::new(),
+        backing_vm_id: None,
         firmware: FirmwareType::BIOS,
         boot_order: vec![BootDevice::Cdrom, BootDevice::Disk],
         link_up: true,
@@ -887,6 +891,7 @@ fn test_cloud_init_generation() {
         nic_model: NicModel::VirtioNet,
         mac_address: None,
         port_forwards: Vec::new(),
+        backing_vm_id: None,
         firmware: FirmwareType::UEFI,
         boot_order: vec![BootDevice::Cdrom, BootDevice::Disk],
         link_up: true,
@@ -2197,4 +2202,260 @@ fn test_nic_model_mac_validation_and_hostfwd_security() {
     assert!(rules
         .iter()
         .any(|r| r["name"] == "http" && r["host_port"] == 8080));
+}
+
+#[test]
+fn test_clone_full_and_linked_with_dependency_guards_import_and_check_disk() {
+    let temp = TempDir::new().unwrap();
+
+    // 1. validate_import_source rejects missing, directory, and empty 0-byte files
+    assert!(validate_import_source(&temp.path().join("missing.vdi")).is_err());
+    assert!(validate_import_source(temp.path()).is_err());
+    let empty_file = temp.path().join("empty.vmdk");
+    fs::write(&empty_file, b"").unwrap();
+    assert!(validate_import_source(&empty_file).is_err());
+
+    let Ok(qemu_img) = which::which("qemu-img") else {
+        return;
+    };
+    let _ = qemu_img;
+
+    // 2. Create base VM
+    let create_out = cli_command(&temp)
+        .args([
+            "--json",
+            "create",
+            "--name",
+            "Base Box",
+            "--vcpus",
+            "2",
+            "--memory-mb",
+            "1024",
+            "--disk-size-gb",
+            "1",
+            "--firmware",
+            "bios",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        create_out.status.success(),
+        "create failed: {}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+    let base_id = serde_json::from_slice::<serde_json::Value>(&create_out.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Place a per-VM OVMF_VARS.fd and a snapshot on Base Box
+    let storage = cli_storage(&temp);
+    let base_vars = storage.vm_dir(&base_id).unwrap().join("OVMF_VARS.fd");
+    fs::write(&base_vars, b"nvram-data").unwrap();
+
+    let snap_out = cli_command(&temp)
+        .args([
+            "--json",
+            "snapshot",
+            "--id",
+            "Base Box",
+            "create",
+            "--name",
+            "base-snap",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        snap_out.status.success(),
+        "snapshot create failed: {}",
+        String::from_utf8_lossy(&snap_out.stderr)
+    );
+
+    // 3. Full clone (independent qcow2, fresh MAC, OVMF_VARS copied)
+    let full_out = cli_command(&temp)
+        .args([
+            "--json",
+            "clone",
+            "--id",
+            "Base Box",
+            "--name",
+            "Full Clone",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        full_out.status.success(),
+        "full clone failed: {}",
+        String::from_utf8_lossy(&full_out.stderr)
+    );
+    let full_json: serde_json::Value = serde_json::from_slice(&full_out.stdout).unwrap();
+    let full_id = full_json["id"].as_str().unwrap().to_string();
+    assert_eq!(full_json["linked"], false);
+    assert!(full_json["vm"]["backing_vm_id"].is_null());
+    assert!(full_json["vm"]["mac_address"]
+        .as_str()
+        .unwrap()
+        .starts_with("52:54:00:"));
+    assert_eq!(
+        fs::read(storage.vm_dir(&full_id).unwrap().join("OVMF_VARS.fd")).unwrap(),
+        b"nvram-data"
+    );
+
+    // 4. Linked clone (backing_vm_id set, backing_filename present in disk-info)
+    let linked_out = cli_command(&temp)
+        .args([
+            "--json",
+            "clone",
+            "--id",
+            "Base Box",
+            "--name",
+            "Linked Clone",
+            "--linked",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        linked_out.status.success(),
+        "linked clone failed: {}",
+        String::from_utf8_lossy(&linked_out.stderr)
+    );
+    let linked_json: serde_json::Value = serde_json::from_slice(&linked_out.stdout).unwrap();
+    let linked_id = linked_json["id"].as_str().unwrap().to_string();
+    assert_eq!(linked_json["linked"], true);
+    assert_eq!(linked_json["vm"]["backing_vm_id"], base_id);
+
+    let di_out = cli_command(&temp)
+        .args(["--json", "disk-info", "--id", "Linked Clone"])
+        .output()
+        .unwrap();
+    assert!(di_out.status.success());
+    let di: serde_json::Value = serde_json::from_slice(&di_out.stdout).unwrap();
+    assert!(di["disk"]["backing_filename"].as_str().is_some());
+    assert!(di["disk"]["virtual_size_bytes"].as_u64().unwrap() > 0);
+    assert!(di["disk"]["actual_size_bytes"].as_u64().unwrap() > 0);
+
+    // 5. Critical integrity guards: Base Box CANNOT be deleted, resized, or snapshot-applied
+    let del_blocked = cli_command(&temp)
+        .args(["--json", "delete", "--id", "Base Box"])
+        .output()
+        .unwrap();
+    assert!(!del_blocked.status.success());
+    assert!(String::from_utf8_lossy(&del_blocked.stderr).contains("Linked Clone"));
+
+    let resize_blocked = cli_command(&temp)
+        .args([
+            "--json",
+            "update",
+            "--id",
+            "Base Box",
+            "--disk-size-gb",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(!resize_blocked.status.success());
+    assert!(String::from_utf8_lossy(&resize_blocked.stderr).contains("Linked Clone"));
+
+    let snap_apply_blocked = cli_command(&temp)
+        .args([
+            "--json",
+            "snapshot",
+            "--id",
+            "Base Box",
+            "apply",
+            "--name",
+            "base-snap",
+        ])
+        .output()
+        .unwrap();
+    assert!(!snap_apply_blocked.status.success());
+    assert!(String::from_utf8_lossy(&snap_apply_blocked.stderr).contains("Linked Clone"));
+
+    // 6. check-disk read-only succeeds and rejects invalid repair mode
+    let chk_out = cli_command(&temp)
+        .args(["--json", "check-disk", "--id", "Base Box"])
+        .output()
+        .unwrap();
+    assert!(
+        chk_out.status.success(),
+        "check-disk failed: {}",
+        String::from_utf8_lossy(&chk_out.stderr)
+    );
+    let chk: serde_json::Value = serde_json::from_slice(&chk_out.stdout).unwrap();
+    assert_eq!(chk["check"]["clean"], true);
+    assert_eq!(chk["check"]["corruptions"], 0);
+    assert_eq!(chk["check"]["leaks"], 0);
+
+    let bad_repair = cli_command(&temp)
+        .args([
+            "--json",
+            "check-disk",
+            "--id",
+            "Full Clone",
+            "--repair",
+            "magic",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_repair.status.success());
+
+    // 7. Import raw disk via `create --import-disk` and `import-disk`
+    let raw_img = temp.path().join("sample.raw");
+    fs::write(&raw_img, vec![0u8; 1024 * 1024]).unwrap();
+    let imp_create = cli_command(&temp)
+        .args([
+            "--json",
+            "create",
+            "--name",
+            "Imported VM",
+            "--firmware",
+            "bios",
+            "--import-disk",
+            raw_img.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        imp_create.status.success(),
+        "create --import-disk failed: {}",
+        String::from_utf8_lossy(&imp_create.stderr)
+    );
+    let imp_di = cli_command(&temp)
+        .args(["--json", "disk-info", "--id", "Imported VM"])
+        .output()
+        .unwrap();
+    assert!(imp_di.status.success());
+    let imp_di_json: serde_json::Value = serde_json::from_slice(&imp_di.stdout).unwrap();
+    assert_eq!(imp_di_json["disk"]["format"], "qcow2");
+
+    // Empty file import must be rejected
+    let bad_imp = cli_command(&temp)
+        .args([
+            "--json",
+            "import-disk",
+            "--id",
+            "Imported VM",
+            "--source",
+            empty_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_imp.status.success());
+
+    // 8. Deleting Linked Clone unblocks deleting Base Box
+    let del_linked = cli_command(&temp)
+        .args(["--json", "delete", "--id", &linked_id])
+        .output()
+        .unwrap();
+    assert!(del_linked.status.success());
+
+    let del_base = cli_command(&temp)
+        .args(["--json", "delete", "--id", "Base Box"])
+        .output()
+        .unwrap();
+    assert!(
+        del_base.status.success(),
+        "delete Base Box after removing linked clone failed: {}",
+        String::from_utf8_lossy(&del_base.stderr)
+    );
 }

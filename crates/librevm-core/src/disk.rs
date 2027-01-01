@@ -1,12 +1,17 @@
 use crate::hypervisor::get_vm_status;
 use crate::model::VmConfig;
-use crate::storage::StoragePaths;
+use crate::storage::{set_secure_permissions, StoragePaths};
+use crate::sys::detect_storage_free_bytes;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::fs;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use uuid::Uuid;
+
+const ALLOWED_IMPORT_FORMATS: &[&str] = &["vdi", "vmdk", "vhdx", "raw", "qcow2"];
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -34,7 +39,26 @@ pub struct DiskInfo {
     pub format: String,
     pub virtual_size: u64,
     pub actual_size: u64,
+    pub virtual_size_bytes: u64,
+    pub actual_size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backing_filename: Option<String>,
     pub snapshots: Vec<SnapshotInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskCheckResult {
+    pub path: String,
+    pub format: String,
+    pub clean: bool,
+    pub corruptions: u64,
+    pub leaks: u64,
+    pub check_errors: u64,
+    pub corruptions_fixed: u64,
+    pub leaks_fixed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_mode: Option<String>,
+    pub raw_output: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +112,10 @@ pub fn get_disk_info(qemu_img: &Path, path: &Path) -> Result<DiskInfo> {
         .as_u64()
         .context("Missing actual-size field")?;
     let format = info["format"].as_str().unwrap_or("qcow2").to_string();
+    let backing_filename = info
+        .get("backing-filename")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
 
     let snapshots = info["snapshots"]
         .as_array()
@@ -122,7 +150,258 @@ pub fn get_disk_info(qemu_img: &Path, path: &Path) -> Result<DiskInfo> {
         format,
         virtual_size,
         actual_size,
+        virtual_size_bytes: virtual_size,
+        actual_size_bytes: actual_size,
+        backing_filename,
         snapshots,
+    })
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn temp_qcow2_path(dst: &Path) -> Result<PathBuf> {
+    let parent = dst
+        .parent()
+        .context("Destination disk path has no parent")?;
+    let fname = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("disk.qcow2");
+    Ok(parent.join(format!(".{}.tmp.{}.qcow2", fname, Uuid::new_v4())))
+}
+
+/// Validate a source disk image file before cloning or importing:
+/// rejects nonexistent paths, symlinks, directories, and 0-byte empty files.
+pub fn validate_import_source(src: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(src)
+        .with_context(|| format!("Source disk image not found: {}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        anyhow::bail!(
+            "Source disk image cannot be a symlink for security reasons: {}",
+            src.display()
+        );
+    }
+    if !meta.is_file() {
+        anyhow::bail!("Source disk path is not a regular file: {}", src.display());
+    }
+    if meta.len() == 0 {
+        anyhow::bail!("Source disk image is empty (0 bytes): {}", src.display());
+    }
+    Ok(())
+}
+
+/// Create an independent full qcow2 clone using `qemu-img convert -O qcow2` with free-space check
+/// and atomic temp-file rename.
+pub fn clone_disk_full(qemu_img: &Path, src: &Path, dst: &Path) -> Result<()> {
+    validate_import_source(src)?;
+    let info = get_disk_info(qemu_img, src)?;
+
+    if let Some(parent) = dst.parent() {
+        if let Some(free_bytes) = detect_storage_free_bytes(parent) {
+            if info.actual_size_bytes > free_bytes {
+                anyhow::bail!(
+                    "Insufficient free disk space for full clone: need ~{} bytes, available {} bytes",
+                    info.actual_size_bytes,
+                    free_bytes
+                );
+            }
+        }
+    }
+
+    let tmp = temp_qcow2_path(dst)?;
+    let src_str = path_to_str(src)?;
+    let tmp_str = path_to_str(&tmp)?;
+    let output = new_hidden_command(qemu_img)
+        .args(["convert", "-O", "qcow2", src_str, tmp_str])
+        .output()
+        .context("Failed to execute qemu-img convert for full clone")?;
+
+    if !output.status.success() {
+        let _ = fs::remove_file(&tmp);
+        anyhow::bail!(
+            "qemu-img convert (full clone) failed with exit code {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let _ = set_secure_permissions(&tmp, 0o600);
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).context("Failed to finalize cloned disk image");
+    }
+    Ok(())
+}
+
+/// Create a linked qcow2 clone backed by the canonicalized source qcow2 disk.
+pub fn clone_disk_linked(qemu_img: &Path, src: &Path, dst: &Path) -> Result<()> {
+    validate_import_source(src)?;
+    let info = get_disk_info(qemu_img, src)?;
+    if !info.format.eq_ignore_ascii_case("qcow2") {
+        anyhow::bail!(
+            "Linked clones require a qcow2 source disk (found '{}')",
+            info.format
+        );
+    }
+
+    let canonical = strip_windows_verbatim_prefix(
+        &fs::canonicalize(src).context("Failed to canonicalize backing disk path")?,
+    );
+    let tmp = temp_qcow2_path(dst)?;
+    let backing_str = path_to_str(&canonical)?;
+    let tmp_str = path_to_str(&tmp)?;
+
+    let output = new_hidden_command(qemu_img)
+        .args([
+            "create",
+            "-f",
+            "qcow2",
+            "-F",
+            "qcow2",
+            "-b",
+            backing_str,
+            tmp_str,
+        ])
+        .output()
+        .context("Failed to execute qemu-img create for linked clone")?;
+
+    if !output.status.success() {
+        let _ = fs::remove_file(&tmp);
+        anyhow::bail!(
+            "qemu-img create (linked clone) failed with exit code {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let _ = set_secure_permissions(&tmp, 0o600);
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).context("Failed to finalize linked clone disk image");
+    }
+    Ok(())
+}
+
+/// Validate and import an external disk image (`vdi`, `vmdk`, `vhdx`, `raw`, `qcow2`) into a
+/// managed `qcow2` disk atomically. Returns the imported virtual disk size in GB (rounded up, min 1).
+pub fn import_disk(qemu_img: &Path, src: &Path, dst: &Path) -> Result<u64> {
+    validate_import_source(src)?;
+    let info = get_disk_info(qemu_img, src)?;
+    let fmt = info.format.to_ascii_lowercase();
+    if !ALLOWED_IMPORT_FORMATS.contains(&fmt.as_str()) {
+        anyhow::bail!(
+            "Unsupported disk import format '{}'; allowed formats: {}",
+            info.format,
+            ALLOWED_IMPORT_FORMATS.join(", ")
+        );
+    }
+
+    if let Some(parent) = dst.parent() {
+        if let Some(free_bytes) = detect_storage_free_bytes(parent) {
+            if info.actual_size_bytes > free_bytes {
+                anyhow::bail!(
+                    "Insufficient free disk space to import disk: need ~{} bytes, available {} bytes",
+                    info.actual_size_bytes,
+                    free_bytes
+                );
+            }
+        }
+    }
+
+    let tmp = temp_qcow2_path(dst)?;
+    let src_str = path_to_str(src)?;
+    let tmp_str = path_to_str(&tmp)?;
+    let output = new_hidden_command(qemu_img)
+        .args(["convert", "-f", &fmt, "-O", "qcow2", src_str, tmp_str])
+        .output()
+        .context("Failed to execute qemu-img convert for disk import")?;
+
+    if !output.status.success() {
+        let _ = fs::remove_file(&tmp);
+        anyhow::bail!(
+            "qemu-img convert (import) failed with exit code {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let _ = set_secure_permissions(&tmp, 0o600);
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).context("Failed to finalize imported disk image");
+    }
+
+    let gb = info.virtual_size_bytes.div_ceil(1024 * 1024 * 1024).max(1);
+    Ok(gb)
+}
+
+/// Run `qemu-img check --output=json` on a VM disk image.
+/// Read-only by default; `repair` only permits `"leaks"` or `"all"`.
+pub fn check_disk(qemu_img: &Path, path: &Path, repair: Option<&str>) -> Result<DiskCheckResult> {
+    if !path.is_file() {
+        anyhow::bail!("VM disk image not found: {}", path.display());
+    }
+    let validated_repair = match repair.map(str::trim) {
+        None | Some("") => None,
+        Some("leaks") => Some("leaks"),
+        Some("all") => Some("all"),
+        Some(other) => anyhow::bail!("Invalid repair mode '{}'; expected 'leaks' or 'all'", other),
+    };
+
+    let path_str = path_to_str(path)?;
+    let mut cmd = new_hidden_command(qemu_img);
+    cmd.args(["check", "--output=json"]);
+    if let Some(mode) = validated_repair {
+        cmd.args(["-r", mode]);
+    }
+    cmd.arg(path_str);
+
+    let output = cmd.output().context("Failed to execute qemu-img check")?;
+    let exit_code = output.status.code().unwrap_or(1);
+    // qemu-img check exit codes: 0=clean, 2=corruptions found, 3=leaks found
+    if exit_code != 0 && exit_code != 2 && exit_code != 3 {
+        anyhow::bail!(
+            "qemu-img check failed with exit code {}: {}",
+            exit_code,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let raw: serde_json::Value = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "Failed to parse qemu-img check JSON (stderr: {})",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+    })?;
+
+    let format = raw["format"].as_str().unwrap_or("qcow2").to_string();
+    let corruptions = raw["corruptions"].as_u64().unwrap_or(0);
+    let leaks = raw["leaks"].as_u64().unwrap_or(0);
+    let check_errors = raw["check-errors"].as_u64().unwrap_or(0);
+    let corruptions_fixed = raw["corruptions-fixed"].as_u64().unwrap_or(0);
+    let leaks_fixed = raw["leaks-fixed"].as_u64().unwrap_or(0);
+    let clean = corruptions == 0 && leaks == 0 && check_errors == 0 && exit_code == 0;
+
+    Ok(DiskCheckResult {
+        path: path.display().to_string(),
+        format,
+        clean,
+        corruptions,
+        leaks,
+        check_errors,
+        corruptions_fixed,
+        leaks_fixed,
+        repair_mode: validated_repair.map(str::to_string),
+        raw_output: raw,
     })
 }
 
