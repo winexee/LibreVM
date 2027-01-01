@@ -1,3 +1,12 @@
+librevm (1.0.1-1) unstable; urgency=medium
+
+  * Release 1.0.1
+  * Fix SIGPIPE failure in release workflow Verify .deb package step
+  * Harden Windows librevm.cmd launcher diagnostics, pause on error, and startup.log reporting
+  * Bundle self-contained MSYS2 UCRT64 Python + GTK4/Libadwaita runtime in Windows installer
+
+ -- LibreVM Developers <dev@librevm.org>  Fri, 01 Jan 2027 12:17:00 +0300
+
 librevm (1.0.0-1) unstable; urgency=medium
 
   * Release 1.0.0

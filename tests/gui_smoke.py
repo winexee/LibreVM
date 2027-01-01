@@ -199,7 +199,7 @@ class TestGuiSmoke(unittest.TestCase):
             with patch.object(Adw.MessageDialog, "new", side_effect=tracking_new):
                 window.help_btn.emit("clicked")
             self.assertEqual(len(created_dialogs), 1)
-            self.assertIn("1.0.0", created_dialogs[0].get_body())
+            self.assertIn("1.0.1", created_dialogs[0].get_body())
         finally:
             for dlg in created_dialogs:
                 dlg.close()

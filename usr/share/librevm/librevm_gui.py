@@ -34,7 +34,7 @@ except ImportError:
     try:
         from __init__ import __version__ as APP_VERSION
     except ImportError:
-        APP_VERSION = "1.0.0"
+        APP_VERSION = "1.0.1"
 
 APP_ID = "org.librevm.LibreVM"
 TRANSLATION_DOMAIN = "librevm"
