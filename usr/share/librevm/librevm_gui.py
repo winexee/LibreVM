@@ -1512,6 +1512,7 @@ class NewVmDialog(Gtk.Window):
         )
         self._syncing = False
         self._programmatic_update = False
+        self._updating_os_combos = False
         self._user_modified: Set[str] = set()
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -1642,8 +1643,8 @@ class NewVmDialog(Gtk.Window):
         self._version_option_ids: List[Optional[str]] = [None]
         self.os_version_dropdown = Gtk.DropDown.new_from_strings([_("Select")])
         self.os_version_dropdown.set_hexpand(True)
-        self.os_version_dropdown.connect("notify::selected", self._on_os_version_changed)
         self._rebuild_version_options(None, preserve_profile_id=None)
+        self.os_version_dropdown.connect("notify::selected", self._on_os_version_changed)
         grid.attach(os_ver_lbl, 0, 3, 1, 1)
         grid.attach(self.os_version_dropdown, 1, 3, 1, 1)
 
@@ -2009,37 +2010,55 @@ class NewVmDialog(Gtk.Window):
                 option_ids.append(pid)
                 labels.append(_(spec.label))
 
+        target_idx = (
+            option_ids.index(preserve_profile_id)
+            if (preserve_profile_id and preserve_profile_id in option_ids)
+            else 0
+        )
+
+        prev_guard = self._updating_os_combos
         prev_prog = self._programmatic_update
+        self._updating_os_combos = True
         self._programmatic_update = True
         try:
-            self._version_option_ids = option_ids
-            self.os_version_dropdown.set_model(Gtk.StringList.new(labels))
-            if preserve_profile_id and preserve_profile_id in option_ids:
-                self.os_version_dropdown.set_selected(option_ids.index(preserve_profile_id))
-            else:
-                self.os_version_dropdown.set_selected(0)
+            if option_ids != self._version_option_ids:
+                self._version_option_ids = option_ids
+                self.os_version_dropdown.set_model(Gtk.StringList.new(labels))
+            if int(self.os_version_dropdown.get_selected()) != target_idx:
+                self.os_version_dropdown.set_selected(target_idx)
         finally:
             self._programmatic_update = prev_prog
+            self._updating_os_combos = prev_guard
 
     def _set_os_selection_programmatically(
         self, category: Optional[str], profile_id: Optional[str]
     ) -> None:
+        if self._updating_os_combos:
+            return
         prev_prog = self._programmatic_update
+        self._updating_os_combos = True
         self._programmatic_update = True
         try:
             if "os_type" not in self._user_modified:
-                self.os_type_dropdown.set_selected(self._category_index(category))
+                target_type_idx = self._category_index(category)
+                if int(self.os_type_dropdown.get_selected()) != target_type_idx:
+                    self.os_type_dropdown.set_selected(target_type_idx)
                 self._rebuild_version_options(category, preserve_profile_id=None)
+
             active_cat = self._selected_os_category()
             if "os_version" not in self._user_modified:
                 if profile_id and profile_id in self._version_option_ids:
-                    self.os_version_dropdown.set_selected(self._version_option_ids.index(profile_id))
+                    target_ver_idx = self._version_option_ids.index(profile_id)
+                    if int(self.os_version_dropdown.get_selected()) != target_ver_idx:
+                        self.os_version_dropdown.set_selected(target_ver_idx)
                 elif profile_id is None:
-                    self.os_version_dropdown.set_selected(0)
+                    if int(self.os_version_dropdown.get_selected()) != 0:
+                        self.os_version_dropdown.set_selected(0)
                 elif active_cat is None:
                     self._rebuild_version_options(None, preserve_profile_id=profile_id)
         finally:
             self._programmatic_update = prev_prog
+            self._updating_os_combos = False
 
     def _update_profile_note(self) -> None:
         profile = self._selected_profile()
@@ -2075,9 +2094,10 @@ class NewVmDialog(Gtk.Window):
             cat, pid = detect_os_from_text(name_text)
             if cat is not None or pid is not None:
                 self._set_os_selection_programmatically(cat, pid)
-                spec = get_os_profile_by_id(pid)
-                if spec is not None:
-                    self._apply_profile_defaults(spec, respect_user_overrides=True)
+                if pid is not None and self._selected_profile_id() == pid:
+                    spec = get_os_profile_by_id(pid)
+                    if spec is not None:
+                        self._apply_profile_defaults(spec, respect_user_overrides=True)
                 self._update_profile_note()
                 self._update_identity_sensitivity()
                 self._update_ram_visuals()
@@ -2132,41 +2152,55 @@ class NewVmDialog(Gtk.Window):
             self._programmatic_update = False
 
     def _on_os_type_changed(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
-        if not self._programmatic_update:
-            self._user_modified.add("os_type")
-            self._user_modified.discard("os_version")
-        cat = self._selected_os_category()
-        current_pid = self._selected_profile_id()
-        self._rebuild_version_options(cat, preserve_profile_id=current_pid)
-        profile = self._selected_profile()
-        if profile is not None:
-            self._apply_profile_defaults(profile, respect_user_overrides=True)
-        self._update_profile_note()
-        self._update_identity_sensitivity()
-        self._update_ram_visuals()
-        self._validate()
+        if self._updating_os_combos:
+            return
+        self._updating_os_combos = True
+        try:
+            if not self._programmatic_update:
+                self._user_modified.add("os_type")
+                self._user_modified.discard("os_version")
+            cat = self._selected_os_category()
+            current_pid = self._selected_profile_id()
+            self._rebuild_version_options(cat, preserve_profile_id=current_pid)
+            profile = self._selected_profile()
+            if profile is not None:
+                self._apply_profile_defaults(profile, respect_user_overrides=True)
+            self._update_profile_note()
+            self._update_identity_sensitivity()
+            self._update_ram_visuals()
+            self._validate()
+        finally:
+            self._updating_os_combos = False
 
     def _on_os_version_changed(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
-        if not self._programmatic_update:
-            self._user_modified.add("os_version")
-        pid = self._selected_profile_id()
-        profile = get_os_profile_by_id(pid)
-        if profile is not None:
-            # If user picked a version while OS Type was still "Select", sync OS Type automatically
-            if self._selected_os_category() is None and pid in _PROFILE_CATEGORY_MAP:
-                target_cat = _PROFILE_CATEGORY_MAP[pid]
-                prev_prog = self._programmatic_update
-                self._programmatic_update = True
-                try:
-                    self.os_type_dropdown.set_selected(self._category_index(target_cat))
-                    self._rebuild_version_options(target_cat, preserve_profile_id=pid)
-                finally:
-                    self._programmatic_update = prev_prog
-            self._apply_profile_defaults(profile, respect_user_overrides=self._programmatic_update)
-        self._update_profile_note()
-        self._update_identity_sensitivity()
-        self._update_ram_visuals()
-        self._validate()
+        if self._updating_os_combos:
+            return
+        self._updating_os_combos = True
+        try:
+            if not self._programmatic_update:
+                self._user_modified.add("os_version")
+            pid = self._selected_profile_id()
+            profile = get_os_profile_by_id(pid)
+            if profile is not None:
+                # If user picked a version while OS Type was still "Select", sync OS Type automatically
+                if self._selected_os_category() is None and pid in _PROFILE_CATEGORY_MAP:
+                    target_cat = _PROFILE_CATEGORY_MAP[pid]
+                    prev_prog = self._programmatic_update
+                    self._programmatic_update = True
+                    try:
+                        target_type_idx = self._category_index(target_cat)
+                        if int(self.os_type_dropdown.get_selected()) != target_type_idx:
+                            self.os_type_dropdown.set_selected(target_type_idx)
+                        self._rebuild_version_options(target_cat, preserve_profile_id=pid)
+                    finally:
+                        self._programmatic_update = prev_prog
+                self._apply_profile_defaults(profile, respect_user_overrides=self._programmatic_update)
+            self._update_profile_note()
+            self._update_identity_sensitivity()
+            self._update_ram_visuals()
+            self._validate()
+        finally:
+            self._updating_os_combos = False
 
     def _on_iso_changed(self, _entry: Gtk.Entry) -> None:
         iso_path = self.iso_entry.get_text().strip()
