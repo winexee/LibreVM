@@ -902,3 +902,204 @@ msgstr "{} warning(s)"
 
 msgid "{} warning(s) detected"
 msgstr "{} warning(s) detected"
+
+msgid "+ HTTP (8080→80)"
+msgstr "+ HTTP (8080→80)"
+
+msgid "+ RDP (13389→3389)"
+msgstr "+ RDP (13389→3389)"
+
+msgid "+ SSH (2222→22)"
+msgstr "+ SSH (2222→22)"
+
+msgid "Add Rule"
+msgstr "Add Rule"
+
+msgid "Auto"
+msgstr "Auto"
+
+msgid "Automatic (e.g. 52:54:00:xx:xx:xx)"
+msgstr "Automatic (e.g. 52:54:00:xx:xx:xx)"
+
+msgid "Boot Order"
+msgstr "Boot Order"
+
+msgid "CD-ROM / ISO"
+msgstr "CD-ROM / ISO"
+
+msgid "Cable"
+msgstr "Cable"
+
+msgid "Configure network mode, NIC model, MAC address, and User NAT port forwarding"
+msgstr "Configure network mode, NIC model, MAC address, and User NAT port forwarding"
+
+msgid "Conflicting port forwarding binding on {} {}:{}"
+msgstr "Conflicting port forwarding binding on {} {}:{}"
+
+msgid "Connect / disconnect virtual network cable (live when VM is running)"
+msgstr "Connect / disconnect virtual network cable (live when VM is running)"
+
+msgid "Connect NIC"
+msgstr "Connect NIC"
+
+msgid "Copy Log"
+msgstr "Copy Log"
+
+msgid "Diagnostics exported (sensitive fields redacted): {}"
+msgstr "Diagnostics exported (sensitive fields redacted): {}"
+
+msgid "Disconnect NIC"
+msgstr "Disconnect NIC"
+
+msgid "Duplicate port forwarding rule name: '{}'"
+msgstr "Duplicate port forwarding rule name: '{}'"
+
+msgid "Edit Network / Ports"
+msgstr "Edit Network / Ports"
+
+msgid "Existing port forwarding rules will be cleared when saving in Isolated mode."
+msgstr "Existing port forwarding rules will be cleared when saving in Isolated mode."
+
+msgid "Export Diagnostics (.zip)"
+msgstr "Export Diagnostics (.zip)"
+
+msgid "Export Diagnostics Archive (.zip)"
+msgstr "Export Diagnostics Archive (.zip)"
+
+msgid "Failed to change NIC link state"
+msgstr "Failed to change NIC link state"
+
+msgid "Failed to change NIC link state: {}"
+msgstr "Failed to change NIC link state: {}"
+
+msgid "Failed to export diagnostics: {}"
+msgstr "Failed to export diagnostics: {}"
+
+msgid "Failed to pause VM"
+msgstr "Failed to pause VM"
+
+msgid "Failed to pause VM: {}"
+msgstr "Failed to pause VM: {}"
+
+msgid "Failed to resume VM"
+msgstr "Failed to resume VM"
+
+msgid "Failed to resume VM: {}"
+msgstr "Failed to resume VM: {}"
+
+msgid "Generate"
+msgstr "Generate"
+
+msgid "Guest Port"
+msgstr "Guest Port"
+
+msgid "Guest port must be between 1 and 65535."
+msgstr "Guest port must be between 1 and 65535."
+
+msgid "Hard Disk (virtio-blk)"
+msgstr "Hard Disk (virtio-blk)"
+
+msgid "Host IP must be a valid IPv4 address."
+msgstr "Host IP must be a valid IPv4 address."
+
+msgid "Host Port"
+msgstr "Host Port"
+
+msgid "Host port must be between 1 and 65535."
+msgstr "Host port must be between 1 and 65535."
+
+msgid "Invalid MAC address '{}'. Use unicast format 52:54:00:xx:xx:xx."
+msgstr "Invalid MAC address '{}'. Use unicast format 52:54:00:xx:xx:xx."
+
+msgid "Log output copied to clipboard."
+msgstr "Log output copied to clipboard."
+
+msgid "Logs & Diagnostics"
+msgstr "Logs & Diagnostics"
+
+msgid "MAC Address"
+msgstr "MAC Address"
+
+msgid "Move Down"
+msgstr "Move Down"
+
+msgid "Move Up"
+msgstr "Move Up"
+
+msgid "NAT Port Forwarding Rules"
+msgstr "NAT Port Forwarding Rules"
+
+msgid "NIC Model"
+msgstr "NIC Model"
+
+msgid "Name (e.g. ssh)"
+msgstr "Name (e.g. ssh)"
+
+msgid "Network & Port Forwarding — {}"
+msgstr "Network & Port Forwarding — {}"
+
+msgid "Network (PXE)"
+msgstr "Network (PXE)"
+
+msgid "Network Settings: {}"
+msgstr "Network Settings: {}"
+
+msgid "No NIC attached in Isolated mode"
+msgstr "No NIC attached in Isolated mode"
+
+msgid "No QEMU stderr log found at {}."
+msgstr "No QEMU stderr log found at {}."
+
+msgid "No port forwarding rules configured."
+msgstr "No port forwarding rules configured."
+
+msgid "No recent tasks recorded in this session."
+msgstr "No recent tasks recorded in this session."
+
+msgid "No startup log found at {}."
+msgstr "No startup log found at {}."
+
+msgid "Pause"
+msgstr "Pause"
+
+msgid "Pause VM"
+msgstr "Pause VM"
+
+msgid "Port forwarding is only available in User NAT mode."
+msgstr "Port forwarding is only available in User NAT mode."
+
+msgid "Protocol must be 'tcp' or 'udp'."
+msgstr "Protocol must be 'tcp' or 'udp'."
+
+msgid "QEMU Log: {}"
+msgstr "QEMU Log: {}"
+
+msgid "Ready to save network settings"
+msgstr "Ready to save network settings"
+
+msgid "Remove"
+msgstr "Remove"
+
+msgid "Resume"
+msgstr "Resume"
+
+msgid "Resume VM"
+msgstr "Resume VM"
+
+msgid "Rule name must be 1-64 characters using only letters, digits, '.', '_', or '-'."
+msgstr "Rule name must be 1-64 characters using only letters, digits, '.', '_', or '-'."
+
+msgid "Save Network Settings"
+msgstr "Save Network Settings"
+
+msgid "Security warning: Binding port forwarding to 0.0.0.0 exposes the guest port to your local network; prefer 127.0.0.1."
+msgstr "Security warning: Binding port forwarding to 0.0.0.0 exposes the guest port to your local network; prefer 127.0.0.1."
+
+msgid "Shut down the VM before changing NIC model, MAC, or port forwarding. Use the Cable Connected toggle on the Networking page for live link changes."
+msgstr "Shut down the VM before changing NIC model, MAC, or port forwarding. Use the Cable Connected toggle on the Networking page for live link changes."
+
+msgid "Startup Log (startup.log)"
+msgstr "Startup Log (startup.log)"
+
+msgid "{} rule(s)"
+msgstr "{} rule(s)"

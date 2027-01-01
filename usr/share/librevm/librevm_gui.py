@@ -23,21 +23,29 @@ from librevm_state import (
     VmConfig,
     VmStatus,
     NetworkMode,
+    NicModel,
+    PortForwardRule,
     FirmwareType,
     OsType,
     HostInfo,
     TaskRecord,
     format_duration,
+    generate_random_mac,
     get_default_vms_dir,
     get_host_label,
     get_host_uptime_seconds,
     get_hostname,
+    get_startup_log_path,
     get_storage_usage,
+    get_vm_stderr_log_path,
     load_settings,
     normalize_language_code,
     normalize_theme,
+    read_log_tail,
     resolve_startup_language,
     save_settings,
+    validate_mac_address,
+    validate_port_forward_rule,
 )
 
 try:
@@ -997,6 +1005,19 @@ popover > arrow,
 .librevm-dark .status-stopped,
 .librevm-dark .dot-stopped {
     color: #96a4b2;
+}
+.status-paused,
+.dot-paused {
+    color: #b7791f;
+}
+.librevm-dark .status-paused,
+.librevm-dark .dot-paused {
+    color: #f0b44c;
+}
+.librevm-log-view {
+    font-family: monospace;
+    font-size: 11.5px;
+    padding: 8px;
 }
 .librevm-validation-banner {
     padding: 8px 12px;
@@ -2228,6 +2249,78 @@ class EditVmDialog(Gtk.Window):
         iso_row.append(self.eject_iso_btn)
         self.form_box.append(iso_row)
 
+        # Boot Order (Up / Down)
+        boot_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        boot_lbl = Gtk.Label(label=_("Boot Order"))
+        boot_lbl.add_css_class("esxi-metric-title")
+        boot_lbl.set_halign(Gtk.Align.START)
+        boot_section.append(boot_lbl)
+
+        self._boot_order: List[str] = list(vm.boot_order) if vm.boot_order else ["cdrom", "disk"]
+        for dev in ("cdrom", "disk", "network"):
+            if dev not in self._boot_order:
+                self._boot_order.append(dev)
+
+        boot_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.boot_order_list = Gtk.ListBox()
+        self.boot_order_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.boot_order_list.add_css_class("boxed-list")
+        self.boot_order_list.set_hexpand(True)
+        boot_row.append(self.boot_order_list)
+
+        boot_btns = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        boot_btns.set_valign(Gtk.Align.CENTER)
+        self.boot_up_btn = Gtk.Button(label=_("Move Up"))
+        self.boot_up_btn.add_css_class("esxi-toolbar-btn")
+        self.boot_up_btn.connect("clicked", lambda _: self._move_boot_device(-1))
+        boot_btns.append(self.boot_up_btn)
+
+        self.boot_down_btn = Gtk.Button(label=_("Move Down"))
+        self.boot_down_btn.add_css_class("esxi-toolbar-btn")
+        self.boot_down_btn.connect("clicked", lambda _: self._move_boot_device(1))
+        boot_btns.append(self.boot_down_btn)
+        boot_row.append(boot_btns)
+        boot_section.append(boot_row)
+        self.form_box.append(boot_section)
+        self._rebuild_boot_order_list(0)
+
+        # Network Adapter (NIC Model + MAC)
+        nic_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        nic_lbl = Gtk.Label(label=_("NIC Model"))
+        nic_lbl.add_css_class("esxi-metric-title")
+        nic_lbl.set_halign(Gtk.Align.START)
+        nic_lbl.set_size_request(110, -1)
+        self._nic_models = [NicModel.VIRTIO_NET, NicModel.E1000E, NicModel.RTL8139]
+        self.nic_model_dropdown = Gtk.DropDown.new_from_strings(
+            ["virtio-net-pci", "e1000e", "rtl8139"]
+        )
+        nic_idx = self._nic_models.index(vm.nic_model) if vm.nic_model in self._nic_models else 0
+        self.nic_model_dropdown.set_selected(nic_idx)
+        self.nic_model_dropdown.set_hexpand(True)
+        nic_row.append(nic_lbl)
+        nic_row.append(self.nic_model_dropdown)
+        self.form_box.append(nic_row)
+
+        mac_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mac_lbl = Gtk.Label(label=_("MAC Address"))
+        mac_lbl.add_css_class("esxi-metric-title")
+        mac_lbl.set_halign(Gtk.Align.START)
+        mac_lbl.set_size_request(110, -1)
+        mac_row.append(mac_lbl)
+
+        self.mac_entry = Gtk.Entry()
+        self.mac_entry.set_hexpand(True)
+        self.mac_entry.set_text(vm.mac_address or "")
+        self.mac_entry.set_placeholder_text(_("Automatic (e.g. 52:54:00:xx:xx:xx)"))
+        self.mac_entry.connect("changed", lambda _: self._validate())
+        mac_row.append(self.mac_entry)
+
+        self.mac_generate_btn = Gtk.Button(label=_("Generate"))
+        self.mac_generate_btn.add_css_class("esxi-toolbar-btn")
+        self.mac_generate_btn.connect("clicked", lambda _: self.mac_entry.set_text(generate_random_mac()))
+        mac_row.append(self.mac_generate_btn)
+        self.form_box.append(mac_row)
+
         body.append(self.form_box)
 
         scrolled = Gtk.ScrolledWindow()
@@ -2285,6 +2378,49 @@ class EditVmDialog(Gtk.Window):
         self._update_eject_sensitivity()
         self._validate()
 
+    def _boot_device_label(self, dev: str) -> str:
+        mapping = {
+            "cdrom": _("CD-ROM / ISO"),
+            "disk": _("Hard Disk (virtio-blk)"),
+            "network": _("Network (PXE)"),
+        }
+        return mapping.get(dev, dev)
+
+    def _rebuild_boot_order_list(self, select_idx: int = 0) -> None:
+        for child in list(self.boot_order_list):
+            self.boot_order_list.remove(child)
+        for idx, dev in enumerate(self._boot_order):
+            row = Gtk.ListBoxRow()
+            row.boot_device = dev
+            lbl = Gtk.Label(label=f"{idx + 1}. {self._boot_device_label(dev)}")
+            lbl.set_halign(Gtk.Align.START)
+            lbl.set_margin_top(4)
+            lbl.set_margin_bottom(4)
+            lbl.set_margin_start(8)
+            lbl.set_margin_end(8)
+            row.set_child(lbl)
+            self.boot_order_list.append(row)
+        target = self.boot_order_list.get_row_at_index(
+            max(0, min(select_idx, len(self._boot_order) - 1))
+        )
+        if target is not None:
+            self.boot_order_list.select_row(target)
+
+    def _move_boot_device(self, delta: int) -> None:
+        row = self.boot_order_list.get_selected_row()
+        if row is None:
+            return
+        idx = row.get_index()
+        new_idx = idx + delta
+        if not (0 <= new_idx < len(self._boot_order)):
+            return
+        self._boot_order[idx], self._boot_order[new_idx] = (
+            self._boot_order[new_idx],
+            self._boot_order[idx],
+        )
+        self._rebuild_boot_order_list(new_idx)
+        self._validate()
+
     def _on_eject_iso(self, _button: Gtk.Button) -> None:
         self._iso_ejected = True
         self.iso_entry.set_text("")
@@ -2319,6 +2455,12 @@ class EditVmDialog(Gtk.Window):
                 warnings.append(
                     _("Attached ISO file no longer exists on disk; eject or replace it before starting.")
                 )
+
+        mac_raw = self.mac_entry.get_text().strip()
+        if mac_raw and validate_mac_address(mac_raw) is None:
+            errors.append(
+                _("Invalid MAC address '{}'. Use unicast format 52:54:00:xx:xx:xx.").format(mac_raw)
+            )
 
         if new_vcpus > self._host_cores:
             warnings.append(
@@ -2410,6 +2552,11 @@ class EditVmDialog(Gtk.Window):
         new_ram = int(self.ram_adj.get_value())
         new_disk = int(self.disk_adj.get_value())
         new_fw = FirmwareType.UEFI if self.firmware_dropdown.get_selected() == 0 else FirmwareType.BIOS
+        new_nic = self._nic_models[int(self.nic_model_dropdown.get_selected())]
+        new_mac_raw = self.mac_entry.get_text().strip()
+        if new_mac_raw and validate_mac_address(new_mac_raw) is None:
+            self._validate()
+            return
 
         eject_iso = False
         iso_arg: Optional[str] = None
@@ -2417,6 +2564,10 @@ class EditVmDialog(Gtk.Window):
             eject_iso = True
         elif new_iso and new_iso != self._initial_iso:
             iso_arg = new_iso
+
+        mac_arg: Optional[str] = None
+        if new_mac_raw != (self.vm.mac_address or ""):
+            mac_arg = new_mac_raw
 
         self.save_btn.set_sensitive(False)
         self.save_btn.set_label(_("Saving..."))
@@ -2444,8 +2595,390 @@ class EditVmDialog(Gtk.Window):
             memory_mb=new_ram,
             disk_size_gb=new_disk,
             firmware=new_fw,
+            boot_order=list(self._boot_order),
+            nic_model=new_nic,
+            mac_address=mac_arg,
             iso_path=iso_arg,
             eject_iso=eject_iso,
+            callback=on_done,
+        )
+
+
+# ------------------------------------------------------------------
+# Modal Window: Interactive Network & Port Forwarding Editor
+# ------------------------------------------------------------------
+
+class NetworkEditDialog(Gtk.Window):
+    """Modal editor for VM network mode, NIC model, MAC address, and NAT port forwarding."""
+
+    def __init__(self, parent: "LibreVMWindow", vm: VmConfig):
+        super().__init__(transient_for=parent, modal=True)
+        self.parent_window = parent
+        self.vm = vm
+        self._is_editable = vm.status == VmStatus.STOPPED
+        self._rules: List[PortForwardRule] = [
+            PortForwardRule.from_dict(r.to_dict()) for r in vm.port_forwards
+        ]
+        self._nic_models = [NicModel.VIRTIO_NET, NicModel.E1000E, NicModel.RTL8139]
+
+        self.set_title(_("Network & Port Forwarding — {}").format(vm.name))
+        self.set_default_size(680, 560)
+        self.set_resizable(True)
+        if parent.has_css_class("librevm-dark"):
+            self.add_css_class("librevm-dark")
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_child(root)
+
+        # Header
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        header.add_css_class("librevm-modal-header")
+        icon = Gtk.Image.new_from_icon_name("network-wired-symbolic")
+        icon.set_pixel_size(24)
+        header.append(icon)
+
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        title_box.set_hexpand(True)
+        title_lbl = Gtk.Label(label=_("Network Settings: {}").format(vm.name))
+        title_lbl.add_css_class("librevm-modal-title")
+        title_lbl.set_halign(Gtk.Align.START)
+        sub_lbl = Gtk.Label(
+            label=_("Configure network mode, NIC model, MAC address, and User NAT port forwarding")
+        )
+        sub_lbl.add_css_class("librevm-modal-subtitle")
+        sub_lbl.set_halign(Gtk.Align.START)
+        title_box.append(title_lbl)
+        title_box.append(sub_lbl)
+        header.append(title_box)
+        root.append(header)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        body.set_margin_top(14)
+        body.set_margin_bottom(14)
+        body.set_margin_start(18)
+        body.set_margin_end(18)
+
+        self.form_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.form_box.set_sensitive(self._is_editable)
+
+        # Mode + NIC + MAC grid
+        grid = Gtk.Grid()
+        grid.set_row_spacing(10)
+        grid.set_column_spacing(12)
+
+        mode_lbl = Gtk.Label(label=_("Network Mode"))
+        mode_lbl.set_halign(Gtk.Align.START)
+        self.mode_dropdown = Gtk.DropDown.new_from_strings(
+            [_("User NAT (Internet access)"), _("Isolated (No network)")]
+        )
+        self.mode_dropdown.set_selected(0 if vm.network_mode == NetworkMode.USER_NAT else 1)
+        self.mode_dropdown.set_hexpand(True)
+        self.mode_dropdown.connect("notify::selected", lambda *_: self._on_mode_changed())
+        grid.attach(mode_lbl, 0, 0, 1, 1)
+        grid.attach(self.mode_dropdown, 1, 0, 1, 1)
+
+        nic_lbl = Gtk.Label(label=_("NIC Model"))
+        nic_lbl.set_halign(Gtk.Align.START)
+        self.nic_dropdown = Gtk.DropDown.new_from_strings(
+            ["virtio-net-pci", "e1000e", "rtl8139"]
+        )
+        nic_idx = self._nic_models.index(vm.nic_model) if vm.nic_model in self._nic_models else 0
+        self.nic_dropdown.set_selected(nic_idx)
+        self.nic_dropdown.set_hexpand(True)
+        grid.attach(nic_lbl, 0, 1, 1, 1)
+        grid.attach(self.nic_dropdown, 1, 1, 1, 1)
+
+        mac_lbl = Gtk.Label(label=_("MAC Address"))
+        mac_lbl.set_halign(Gtk.Align.START)
+        mac_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        mac_box.set_hexpand(True)
+        self.mac_entry = Gtk.Entry()
+        self.mac_entry.set_hexpand(True)
+        self.mac_entry.set_text(vm.mac_address or "")
+        self.mac_entry.set_placeholder_text(_("Automatic (e.g. 52:54:00:xx:xx:xx)"))
+        self.mac_entry.connect("changed", lambda _: self._validate())
+        mac_box.append(self.mac_entry)
+
+        gen_btn = Gtk.Button(label=_("Generate"))
+        gen_btn.add_css_class("esxi-toolbar-btn")
+        gen_btn.connect("clicked", lambda _: self.mac_entry.set_text(generate_random_mac()))
+        mac_box.append(gen_btn)
+        grid.attach(mac_lbl, 0, 2, 1, 1)
+        grid.attach(mac_box, 1, 2, 1, 1)
+        self.form_box.append(grid)
+
+        # Port Forwarding Section
+        self.pf_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        pf_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pf_title = Gtk.Label(label=_("NAT Port Forwarding Rules"))
+        pf_title.add_css_class("esxi-metric-title")
+        pf_title.set_halign(Gtk.Align.START)
+        pf_title.set_hexpand(True)
+        pf_head.append(pf_title)
+
+        # Quick templates
+        for preset_label, rule_name, proto, hport, gport in (
+            (_("+ SSH (2222→22)"), "ssh", "tcp", 2222, 22),
+            (_("+ HTTP (8080→80)"), "http", "tcp", 8080, 80),
+            (_("+ RDP (13389→3389)"), "rdp", "tcp", 13389, 3389),
+        ):
+            pbtn = Gtk.Button(label=preset_label)
+            pbtn.add_css_class("esxi-row-btn")
+            pbtn.connect(
+                "clicked",
+                lambda _b, n=rule_name, pr=proto, hp=hport, gp=gport: self._add_preset_rule(
+                    n, pr, hp, gp
+                ),
+            )
+            pf_head.append(pbtn)
+        self.pf_section.append(pf_head)
+
+        self.pf_isolated_note = Gtk.Label(
+            label=_("Port forwarding is only available in User NAT mode.")
+        )
+        self.pf_isolated_note.add_css_class("librevm-info-banner")
+        self.pf_isolated_note.set_halign(Gtk.Align.FILL)
+        self.pf_isolated_note.set_xalign(0.0)
+        self.pf_section.append(self.pf_isolated_note)
+
+        # Add custom rule row
+        add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.pf_name_entry = Gtk.Entry()
+        self.pf_name_entry.set_placeholder_text(_("Name (e.g. ssh)"))
+        self.pf_name_entry.set_size_request(110, -1)
+        add_row.append(self.pf_name_entry)
+
+        self.pf_proto_dropdown = Gtk.DropDown.new_from_strings(["tcp", "udp"])
+        self.pf_proto_dropdown.set_selected(0)
+        add_row.append(self.pf_proto_dropdown)
+
+        self.pf_host_ip_entry = Gtk.Entry()
+        self.pf_host_ip_entry.set_text("127.0.0.1")
+        self.pf_host_ip_entry.set_size_request(110, -1)
+        self.pf_host_ip_entry.connect("changed", lambda _: self._validate())
+        add_row.append(self.pf_host_ip_entry)
+
+        self.pf_host_port_spin = Gtk.SpinButton.new_with_range(1, 65535, 1)
+        self.pf_host_port_spin.set_value(2222)
+        self.pf_host_port_spin.set_tooltip_text(_("Host Port"))
+        add_row.append(self.pf_host_port_spin)
+
+        arrow_lbl = Gtk.Label(label="→")
+        add_row.append(arrow_lbl)
+
+        self.pf_guest_port_spin = Gtk.SpinButton.new_with_range(1, 65535, 1)
+        self.pf_guest_port_spin.set_value(22)
+        self.pf_guest_port_spin.set_tooltip_text(_("Guest Port"))
+        add_row.append(self.pf_guest_port_spin)
+
+        self.pf_add_btn = Gtk.Button(label=_("Add Rule"))
+        self.pf_add_btn.add_css_class("esxi-toolbar-btn")
+        self.pf_add_btn.connect("clicked", self._on_add_rule)
+        add_row.append(self.pf_add_btn)
+        self.pf_section.append(add_row)
+
+        self.pf_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.pf_section.append(self.pf_list_box)
+        self.form_box.append(self.pf_section)
+
+        body.append(self.form_box)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_vexpand(True)
+        scrolled.add_css_class("librevm-modal-body")
+        scrolled.set_child(body)
+        root.append(scrolled)
+
+        self.validation_banner = ValidationBanner()
+        root.append(self.validation_banner)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        footer.add_css_class("librevm-modal-footer")
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        footer.append(spacer)
+
+        self.cancel_btn = Gtk.Button(label=_("Cancel"))
+        self.cancel_btn.add_css_class("esxi-toolbar-btn")
+        self.cancel_btn.connect("clicked", lambda _: self.close())
+        footer.append(self.cancel_btn)
+
+        self.save_btn = Gtk.Button(label=_("Save Network Settings"))
+        self.save_btn.add_css_class("esxi-primary-btn")
+        self.save_btn.connect("clicked", self._on_save_clicked)
+        footer.append(self.save_btn)
+        root.append(footer)
+
+        self._rebuild_rules_list()
+        self._on_mode_changed()
+
+    def _selected_mode(self) -> NetworkMode:
+        return NetworkMode.USER_NAT if self.mode_dropdown.get_selected() == 0 else NetworkMode.ISOLATED
+
+    def _on_mode_changed(self) -> None:
+        is_nat = self._selected_mode() == NetworkMode.USER_NAT
+        self.pf_isolated_note.set_visible(not is_nat)
+        self.pf_name_entry.set_sensitive(is_nat)
+        self.pf_proto_dropdown.set_sensitive(is_nat)
+        self.pf_host_ip_entry.set_sensitive(is_nat)
+        self.pf_host_port_spin.set_sensitive(is_nat)
+        self.pf_guest_port_spin.set_sensitive(is_nat)
+        self.pf_add_btn.set_sensitive(is_nat)
+        self.pf_list_box.set_sensitive(is_nat)
+        self._validate()
+
+    def _add_preset_rule(self, name: str, proto: str, host_port: int, guest_port: int) -> None:
+        if self._selected_mode() != NetworkMode.USER_NAT:
+            return
+        candidate = PortForwardRule(
+            name=name,
+            protocol=proto,
+            host_ip="127.0.0.1",
+            host_port=host_port,
+            guest_port=guest_port,
+        )
+        if any(r.name == candidate.name for r in self._rules):
+            return
+        self._rules.append(candidate)
+        self._rebuild_rules_list()
+        self._validate()
+
+    def _on_add_rule(self, _btn: Gtk.Button) -> None:
+        proto = "tcp" if self.pf_proto_dropdown.get_selected() == 0 else "udp"
+        rule = PortForwardRule(
+            name=self.pf_name_entry.get_text().strip(),
+            protocol=proto,
+            host_ip=self.pf_host_ip_entry.get_text().strip() or "127.0.0.1",
+            host_port=int(self.pf_host_port_spin.get_value()),
+            guest_port=int(self.pf_guest_port_spin.get_value()),
+        )
+        err = validate_port_forward_rule(rule)
+        if err:
+            self.validation_banner.set_issues([_(err)], [], "")
+            return
+        self._rules.append(rule)
+        self.pf_name_entry.set_text("")
+        self._rebuild_rules_list()
+        self._validate()
+
+    def _on_remove_rule(self, idx: int) -> None:
+        if 0 <= idx < len(self._rules):
+            self._rules.pop(idx)
+            self._rebuild_rules_list()
+            self._validate()
+
+    def _rebuild_rules_list(self) -> None:
+        for child in list(self.pf_list_box):
+            self.pf_list_box.remove(child)
+        if not self._rules:
+            empty = Gtk.Label(label=_("No port forwarding rules configured."))
+            empty.add_css_class("dim-label")
+            empty.set_halign(Gtk.Align.START)
+            self.pf_list_box.append(empty)
+            return
+        for idx, rule in enumerate(self._rules):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row.add_css_class("esxi-table-row")
+            lbl = Gtk.Label(
+                label=f"{rule.name}  ({rule.protocol.upper()})  {rule.host_ip}:{rule.host_port} → :{rule.guest_port}"
+            )
+            lbl.add_css_class("monospace")
+            lbl.set_halign(Gtk.Align.START)
+            lbl.set_hexpand(True)
+            row.append(lbl)
+
+            del_btn = Gtk.Button(label=_("Remove"))
+            del_btn.add_css_class("esxi-row-btn")
+            del_btn.connect("clicked", lambda _b, i=idx: self._on_remove_rule(i))
+            row.append(del_btn)
+            self.pf_list_box.append(row)
+
+    def _collect_validation_issues(self) -> Tuple[List[str], List[str]]:
+        errors: List[str] = []
+        warnings: List[str] = []
+
+        if not self._is_editable:
+            errors.append(
+                _("Shut down the VM before changing NIC model, MAC, or port forwarding. Use the Cable Connected toggle on the Networking page for live link changes.")
+            )
+
+        mac_raw = self.mac_entry.get_text().strip()
+        if mac_raw and validate_mac_address(mac_raw) is None:
+            errors.append(
+                _("Invalid MAC address '{}'. Use unicast format 52:54:00:xx:xx:xx.").format(mac_raw)
+            )
+
+        mode = self._selected_mode()
+        if mode == NetworkMode.USER_NAT:
+            seen_names: Set[str] = set()
+            seen_bindings: List[Tuple[str, str, int]] = []
+            has_wildcard = self.pf_host_ip_entry.get_text().strip() == "0.0.0.0"
+            for r in self._rules:
+                err = validate_port_forward_rule(r)
+                if err:
+                    errors.append(err)
+                if r.name in seen_names:
+                    errors.append(_("Duplicate port forwarding rule name: '{}'").format(r.name))
+                seen_names.add(r.name)
+                for p, ip, port in seen_bindings:
+                    if p == r.protocol and port == r.host_port and (ip == r.host_ip or ip == "0.0.0.0" or r.host_ip == "0.0.0.0"):
+                        errors.append(
+                            _("Conflicting port forwarding binding on {} {}:{}").format(
+                                r.protocol.upper(), r.host_ip, r.host_port
+                            )
+                        )
+                seen_bindings.append((r.protocol, r.host_ip, r.host_port))
+                if r.host_ip == "0.0.0.0":
+                    has_wildcard = True
+            if has_wildcard:
+                warnings.append(
+                    _("Security warning: Binding port forwarding to 0.0.0.0 exposes the guest port to your local network; prefer 127.0.0.1.")
+                )
+        elif self._rules:
+            warnings.append(
+                _("Existing port forwarding rules will be cleared when saving in Isolated mode.")
+            )
+
+        return errors, warnings
+
+    def _validate(self) -> bool:
+        errors, warnings = self._collect_validation_issues()
+        self.validation_banner.set_issues(
+            errors=errors,
+            warnings=warnings,
+            ok_text=_("Ready to save network settings"),
+        )
+        valid = len(errors) == 0 and self._is_editable
+        self.save_btn.set_sensitive(valid)
+        return valid
+
+    def _on_save_clicked(self, _btn: Gtk.Button) -> None:
+        if not self._validate():
+            return
+        mode = self._selected_mode()
+        nic = self._nic_models[int(self.nic_dropdown.get_selected())]
+        mac_raw = self.mac_entry.get_text().strip()
+        rules_to_save = list(self._rules) if mode == NetworkMode.USER_NAT else []
+
+        self.save_btn.set_sensitive(False)
+        self.save_btn.set_label(_("Saving..."))
+
+        def on_done(success: bool, error: Optional[str]) -> None:
+            if success:
+                self.parent_window._update_ui()
+                self.close()
+            else:
+                self.save_btn.set_sensitive(True)
+                self.save_btn.set_label(_("Save Network Settings"))
+                msg = _("Failed to update VM: {}").format(error) if error else _("Failed to update VM")
+                self.validation_banner.set_issues([msg], [], "")
+
+        self.parent_window.state.update_vm(
+            vm_id=self.vm.id,
+            network_mode=mode,
+            nic_model=nic,
+            mac_address=mac_raw,
+            port_forwards=rules_to_save,
             callback=on_done,
         )
 
@@ -2481,6 +3014,8 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._table_header_labels: List[List[Gtk.Label]] = []
         self._active_create_dialog: Optional[NewVmDialog] = None
         self._active_edit_dialog: Optional[EditVmDialog] = None
+        self._active_network_dialog: Optional[NetworkEditDialog] = None
+        self._log_source_ids: List[str] = ["startup", "tasks"]
         self._updating_settings_controls: bool = False
         self._style_manager = Adw.StyleManager.get_default()
         self._style_dark_handler_id: Optional[int] = None
@@ -2561,6 +3096,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
             self,
             self._active_create_dialog,
             self._active_edit_dialog,
+            self._active_network_dialog,
         ]
         for target in targets:
             if target is None:
@@ -2605,7 +3141,11 @@ class LibreVMWindow(Adw.ApplicationWindow):
             except Exception:
                 pass
             self._style_dark_handler_id = None
-        for dlg in (self._active_create_dialog, self._active_edit_dialog):
+        for dlg in (
+            self._active_create_dialog,
+            self._active_edit_dialog,
+            self._active_network_dialog,
+        ):
             if dlg is not None:
                 try:
                     dlg.close()
@@ -2614,6 +3154,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
                     pass
         self._active_create_dialog = None
         self._active_edit_dialog = None
+        self._active_network_dialog = None
         return False
 
     def _on_periodic_refresh(self) -> bool:
@@ -3070,6 +3611,15 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.toolbar_reboot_btn.connect("clicked", self._on_toolbar_reboot)
         self.action_toolbar.append(self.toolbar_reboot_btn)
 
+        self.toolbar_pause_btn = Gtk.Button()
+        pr_box, self.toolbar_pause_icon, self.toolbar_pause_label = _create_icon_button_content(
+            "media-playback-pause-symbolic", _("Pause")
+        )
+        self.toolbar_pause_btn.set_child(pr_box)
+        self.toolbar_pause_btn.add_css_class("esxi-toolbar-btn")
+        self.toolbar_pause_btn.connect("clicked", self._on_toolbar_pause_resume)
+        self.action_toolbar.append(self.toolbar_pause_btn)
+
         self.toolbar_refresh_btn = Gtk.Button()
         rf_box, _rf_icon, self.toolbar_refresh_label = _create_icon_button_content(
             "view-refresh-symbolic", _("Refresh")
@@ -3094,6 +3644,18 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.action_start_btn.set_halign(Gtk.Align.FILL)
         self.action_start_btn.connect("clicked", self._on_action_start)
         popover_box.append(self.action_start_btn)
+
+        self.action_pause_btn = Gtk.Button(label=_("Pause"))
+        self.action_pause_btn.add_css_class("flat")
+        self.action_pause_btn.set_halign(Gtk.Align.FILL)
+        self.action_pause_btn.connect("clicked", self._on_action_pause)
+        popover_box.append(self.action_pause_btn)
+
+        self.action_resume_btn = Gtk.Button(label=_("Resume"))
+        self.action_resume_btn.add_css_class("flat")
+        self.action_resume_btn.set_halign(Gtk.Align.FILL)
+        self.action_resume_btn.connect("clicked", self._on_action_resume)
+        popover_box.append(self.action_resume_btn)
 
         self.action_force_stop_btn = Gtk.Button(label=_("Force Stop"))
         self.action_force_stop_btn.add_css_class("flat")
@@ -3455,17 +4017,29 @@ class LibreVMWindow(Adw.ApplicationWindow):
         selected = self._get_selected_vms()
         has_any = len(selected) > 0
         has_running = any(vm.status == VmStatus.RUNNING for vm in selected)
-        has_stopped = any(vm.status != VmStatus.RUNNING for vm in selected)
+        has_paused = any(vm.status == VmStatus.PAUSED for vm in selected)
+        has_active = has_running or has_paused
+        has_stopped = any(vm.status == VmStatus.STOPPED for vm in selected)
 
         self.toolbar_shutdown_btn.set_sensitive(has_running)
         self.toolbar_reboot_btn.set_sensitive(has_running)
+        self.toolbar_pause_btn.set_sensitive(has_active)
+        if has_paused and not has_running:
+            self.toolbar_pause_label.set_text(_("Resume"))
+            self.toolbar_pause_icon.set_from_icon_name("media-playback-start-symbolic")
+        else:
+            self.toolbar_pause_label.set_text(_("Pause"))
+            self.toolbar_pause_icon.set_from_icon_name("media-playback-pause-symbolic")
+
         self.action_start_btn.set_sensitive(has_stopped)
-        self.action_force_stop_btn.set_sensitive(has_running)
-        self.action_console_btn.set_sensitive(has_running)
+        self.action_pause_btn.set_sensitive(has_running)
+        self.action_resume_btn.set_sensitive(has_paused)
+        self.action_force_stop_btn.set_sensitive(has_active)
+        self.action_console_btn.set_sensitive(has_active)
         self.action_edit_btn.set_sensitive(has_any)
         self.action_snapshots_btn.set_sensitive(has_any)
         self.action_details_btn.set_sensitive(has_any)
-        self.action_delete_btn.set_sensitive(has_any)
+        self.action_delete_btn.set_sensitive(has_any and not has_active)
 
         if has_any:
             self.toolbar_selection_label.set_text(_("{} VM(s) selected").format(len(selected)))
@@ -3590,6 +4164,53 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.manage_settings_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.manage_settings_card = self._create_esxi_card(_("Host Configuration"), self.manage_settings_box)
         box.append(self.manage_settings_card)
+
+        # Logs & Diagnostics Card
+        logs_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        logs_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.log_source_dropdown = Gtk.DropDown.new_from_strings(
+            [_("Startup Log (startup.log)"), _("Recent Tasks")]
+        )
+        self.log_source_dropdown.set_selected(0)
+        self.log_source_dropdown.set_hexpand(True)
+        self.log_source_dropdown.connect("notify::selected", lambda *_: self._refresh_log_viewer())
+        logs_toolbar.append(self.log_source_dropdown)
+
+        self.log_refresh_btn = Gtk.Button(label=_("Refresh"))
+        self.log_refresh_btn.add_css_class("esxi-toolbar-btn")
+        self.log_refresh_btn.connect("clicked", lambda _: self._refresh_log_viewer())
+        logs_toolbar.append(self.log_refresh_btn)
+
+        self.log_copy_btn = Gtk.Button(label=_("Copy Log"))
+        self.log_copy_btn.add_css_class("esxi-toolbar-btn")
+        self.log_copy_btn.connect("clicked", self._on_copy_log_clicked)
+        logs_toolbar.append(self.log_copy_btn)
+
+        self.export_diag_btn = Gtk.Button(label=_("Export Diagnostics (.zip)"))
+        self.export_diag_btn.add_css_class("esxi-primary-btn")
+        self.export_diag_btn.connect("clicked", self._on_export_diagnostics_clicked)
+        logs_toolbar.append(self.export_diag_btn)
+        logs_body.append(logs_toolbar)
+
+        self.log_status_label = Gtk.Label(label="")
+        self.log_status_label.add_css_class("dim-label")
+        self.log_status_label.set_halign(Gtk.Align.START)
+        self.log_status_label.set_wrap(True)
+        logs_body.append(self.log_status_label)
+
+        self.log_text_view = Gtk.TextView()
+        self.log_text_view.set_editable(False)
+        self.log_text_view.set_cursor_visible(False)
+        self.log_text_view.set_monospace(True)
+        self.log_text_view.add_css_class("librevm-log-view")
+        log_scroll = Gtk.ScrolledWindow()
+        log_scroll.set_min_content_height(180)
+        log_scroll.set_max_content_height(280)
+        log_scroll.set_child(self.log_text_view)
+        logs_body.append(log_scroll)
+
+        self.manage_logs_card = self._create_esxi_card(_("Logs & Diagnostics"), logs_body)
+        box.append(self.manage_logs_card)
 
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_child(box)
@@ -4187,6 +4808,98 @@ class LibreVMWindow(Adw.ApplicationWindow):
             settings_grid.attach(kl, 0, idx, 1, 1)
             settings_grid.attach(vl, 1, idx, 1, 1)
         self.manage_settings_box.append(settings_grid)
+        self._rebuild_log_source_options()
+        self._refresh_log_viewer()
+
+    def _rebuild_log_source_options(self) -> None:
+        if not hasattr(self, "log_source_dropdown"):
+            return
+        prev_idx = int(self.log_source_dropdown.get_selected())
+        prev_id = (
+            self._log_source_ids[prev_idx]
+            if 0 <= prev_idx < len(self._log_source_ids)
+            else "startup"
+        )
+        labels = [_("Startup Log (startup.log)"), _("Recent Tasks")]
+        ids = ["startup", "tasks"]
+        for vm in sorted(self.state.get_all_vms(), key=lambda x: x.name.lower()):
+            labels.append(_("QEMU Log: {}").format(vm.name))
+            ids.append(f"vm:{vm.id}")
+        self._log_source_ids = ids
+        self.log_source_dropdown.set_model(Gtk.StringList.new(labels))
+        new_idx = ids.index(prev_id) if prev_id in ids else 0
+        self.log_source_dropdown.set_selected(new_idx)
+
+    def _selected_log_source(self) -> str:
+        idx = int(self.log_source_dropdown.get_selected())
+        if 0 <= idx < len(self._log_source_ids):
+            return self._log_source_ids[idx]
+        return "startup"
+
+    def _refresh_log_viewer(self) -> None:
+        if not hasattr(self, "log_text_view"):
+            return
+        source = self._selected_log_source()
+        if source == "startup":
+            path = get_startup_log_path()
+            content = read_log_tail(path)
+            if not content:
+                content = _("No startup log found at {}.").format(path)
+        elif source == "tasks":
+            tasks = self.state.get_recent_tasks()
+            if not tasks:
+                content = _("No recent tasks recorded in this session.")
+            else:
+                lines = [
+                    f"[{t.started_at}] {t.task} | {t.target} | {t.status} | {t.result}"
+                    for t in tasks
+                ]
+                content = "\n".join(lines)
+        elif source.startswith("vm:"):
+            vm_id = source[3:]
+            path = get_vm_stderr_log_path(vm_id)
+            content = read_log_tail(path)
+            if not content:
+                content = _("No QEMU stderr log found at {}.").format(path)
+        else:
+            content = ""
+        self.log_text_view.get_buffer().set_text(content)
+
+    def _on_copy_log_clicked(self, _button: Gtk.Button) -> None:
+        buf = self.log_text_view.get_buffer()
+        start, end = buf.get_bounds()
+        text = buf.get_text(start, end, False)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            display.get_clipboard().set(text)
+            self.log_status_label.set_text(_("Log output copied to clipboard."))
+
+    def _on_export_diagnostics_clicked(self, _button: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog.new()
+        dialog.set_title(_("Export Diagnostics Archive (.zip)"))
+        dialog.set_initial_name("librevm-diagnostics.zip")
+        dialog.save(self, None, self._on_export_diagnostics_selected)
+
+    def _on_export_diagnostics_selected(
+        self, dialog: Gtk.FileDialog, result: Gio.AsyncResult
+    ) -> None:
+        try:
+            file = dialog.save_finish(result)
+            if not file:
+                return
+            out_path = file.get_path()
+            if not out_path:
+                return
+            source = self._selected_log_source()
+            vm_id = source[3:] if source.startswith("vm:") else None
+            exported = self.state.export_diagnostics_zip(Path(out_path), vm_id=vm_id)
+            self.log_status_label.set_text(
+                _("Diagnostics exported (sensitive fields redacted): {}").format(exported)
+            )
+        except GLib.Error:
+            pass
+        except Exception as exc:
+            self.log_status_label.set_text(_("Failed to export diagnostics: {}").format(exc))
 
     def _update_host_monitor_page(self) -> None:
         vms = self.state.get_all_vms()
@@ -4310,34 +5023,123 @@ class LibreVMWindow(Adw.ApplicationWindow):
             return
 
         for vm in vms:
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row.vm_id = vm.id
             row.add_css_class("esxi-table-row")
 
             name = Gtk.Label(label=vm.name)
             name.add_css_class("esxi-vm-name")
-            name.set_size_request(180, -1)
+            name.set_size_request(140, -1)
             name.set_halign(Gtk.Align.START)
+            name.set_ellipsize(3)
             row.append(name)
 
             mode_label = _("User NAT") if vm.network_mode == NetworkMode.USER_NAT else _("Isolated")
             mode = Gtk.Label(label=mode_label)
-            mode.set_size_request(130, -1)
+            mode.set_size_request(95, -1)
             mode.set_halign(Gtk.Align.START)
             row.append(mode)
 
-            status = Gtk.Label(label=_(vm.status.value.capitalize()))
-            status.add_css_class(f"status-{vm.status.value}")
-            status.set_size_request(90, -1)
-            status.set_halign(Gtk.Align.START)
-            row.append(status)
+            nic_lbl = Gtk.Label(
+                label=vm.nic_model.value if vm.network_mode == NetworkMode.USER_NAT else "—"
+            )
+            nic_lbl.add_css_class("monospace")
+            nic_lbl.set_size_request(115, -1)
+            nic_lbl.set_halign(Gtk.Align.START)
+            row.append(nic_lbl)
 
-            console = Gtk.Label(label=self.state.get_vm_console_label(vm.id))
-            console.add_css_class("monospace")
-            console.set_hexpand(True)
-            console.set_halign(Gtk.Align.START)
-            row.append(console)
+            mac_lbl = Gtk.Label(
+                label=(
+                    (vm.mac_address or _("Auto"))
+                    if vm.network_mode == NetworkMode.USER_NAT
+                    else "—"
+                )
+            )
+            mac_lbl.add_css_class("monospace")
+            mac_lbl.set_size_request(140, -1)
+            mac_lbl.set_halign(Gtk.Align.START)
+            row.append(mac_lbl)
+
+            pf_count = len(vm.port_forwards) if vm.network_mode == NetworkMode.USER_NAT else 0
+            pf_lbl = Gtk.Label(label=_("{} rule(s)").format(pf_count))
+            pf_lbl.add_css_class("dim-label")
+            pf_lbl.set_size_request(85, -1)
+            pf_lbl.set_halign(Gtk.Align.START)
+            row.append(pf_lbl)
+
+            cable_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            cable_box.set_hexpand(True)
+            cable_lbl = Gtk.Label(label=_("Cable"))
+            cable_lbl.add_css_class("dim-label")
+            cable_box.append(cable_lbl)
+
+            cable_switch = Gtk.Switch()
+            cable_switch.set_active(bool(vm.link_up) and vm.network_mode == NetworkMode.USER_NAT)
+            cable_switch.set_sensitive(vm.network_mode == NetworkMode.USER_NAT)
+            cable_switch.set_tooltip_text(
+                _("Connect / disconnect virtual network cable (live when VM is running)")
+                if vm.network_mode == NetworkMode.USER_NAT
+                else _("No NIC attached in Isolated mode")
+            )
+            cable_switch.connect(
+                "state-set",
+                lambda sw, state_val, v=vm: self._on_network_cable_toggled(v, state_val, sw),
+            )
+            cable_box.append(cable_switch)
+            row.append(cable_box)
+
+            edit_net_btn = Gtk.Button(label=_("Edit Network / Ports"))
+            edit_net_btn.add_css_class("esxi-row-btn")
+            edit_net_btn.connect("clicked", lambda _b, v=vm: self._open_network_edit_dialog(v))
+            row.append(edit_net_btn)
 
             self.network_vms_box.append(row)
+
+    def _on_network_cable_toggled(
+        self, vm: VmConfig, active: bool, switch: Gtk.Switch
+    ) -> bool:
+        latest = self.state.get_vm(vm.id) or vm
+        if latest.network_mode != NetworkMode.USER_NAT:
+            return True
+        if bool(latest.link_up) == bool(active):
+            return False
+
+        def on_done(success: bool, error: Optional[str]) -> None:
+            if not success:
+                switch.set_active(not active)
+                self._show_error(
+                    _("Failed to change NIC link state: {}").format(error)
+                    if error
+                    else _("Failed to change NIC link state")
+                )
+
+        if latest.status in (VmStatus.RUNNING, VmStatus.PAUSED):
+            self.state.set_link(latest.id, active, callback=on_done)
+        else:
+            self.state.update_vm(vm_id=latest.id, link_up=active, callback=on_done)
+        return False
+
+    def _open_network_edit_dialog(self, vm: VmConfig) -> NetworkEditDialog:
+        latest = self.state.get_vm(vm.id) or vm
+        if self._active_network_dialog is not None:
+            try:
+                self._active_network_dialog.close()
+            except Exception:
+                pass
+            self._active_network_dialog = None
+
+        dialog = NetworkEditDialog(self, latest)
+        self._active_network_dialog = dialog
+
+        def _on_close(_dlg: Gtk.Window) -> bool:
+            if self._active_network_dialog is dialog:
+                self._active_network_dialog = None
+            return False
+
+        dialog.connect("close-request", _on_close)
+        dialog.connect("destroy", lambda _dlg: setattr(self, "_active_network_dialog", None))
+        dialog.present()
+        return dialog
 
     def _update_recent_tasks(self) -> None:
         tasks = self.state.get_recent_tasks()
@@ -4430,16 +5232,42 @@ class LibreVMWindow(Adw.ApplicationWindow):
         for vm in running:
             self._reboot_vm_by_id(vm.id)
 
+    def _on_toolbar_pause_resume(self, _button: Gtk.Button) -> None:
+        selected = self._get_selected_vms()
+        running = [vm for vm in selected if vm.status == VmStatus.RUNNING]
+        paused = [vm for vm in selected if vm.status == VmStatus.PAUSED]
+        if paused and not running:
+            for vm in paused:
+                self._resume_vm_by_id(vm.id)
+        else:
+            for vm in running:
+                self._pause_vm_by_id(vm.id)
+
     def _on_action_start(self, _button: Gtk.Button) -> None:
         self.actions_popover.popdown()
-        stopped = [vm for vm in self._get_selected_vms() if vm.status != VmStatus.RUNNING]
+        stopped = [vm for vm in self._get_selected_vms() if vm.status == VmStatus.STOPPED]
         for vm in stopped:
             self._start_vm_by_id(vm.id)
 
+    def _on_action_pause(self, _button: Gtk.Button) -> None:
+        self.actions_popover.popdown()
+        for vm in self._get_selected_vms():
+            if vm.status == VmStatus.RUNNING:
+                self._pause_vm_by_id(vm.id)
+
+    def _on_action_resume(self, _button: Gtk.Button) -> None:
+        self.actions_popover.popdown()
+        for vm in self._get_selected_vms():
+            if vm.status == VmStatus.PAUSED:
+                self._resume_vm_by_id(vm.id)
+
     def _on_action_force_stop(self, _button: Gtk.Button) -> None:
         self.actions_popover.popdown()
-        running = [vm for vm in self._get_selected_vms() if vm.status == VmStatus.RUNNING]
-        for vm in running:
+        active = [
+            vm for vm in self._get_selected_vms()
+            if vm.status in (VmStatus.RUNNING, VmStatus.PAUSED)
+        ]
+        for vm in active:
             self._stop_vm_by_id(vm.id, force=True)
 
     def _on_action_console(self, _button: Gtk.Button) -> None:
@@ -4611,6 +5439,21 @@ class LibreVMWindow(Adw.ApplicationWindow):
             console_btn.add_css_class("esxi-primary-btn")
             console_btn.connect("clicked", lambda btn: self._on_open_console(vm.id, btn))
             actions_box.append(console_btn)
+
+            pause_btn = Gtk.Button(label=_("Pause"))
+            pause_btn.add_css_class("esxi-toolbar-btn")
+            pause_btn.connect("clicked", lambda btn: self._pause_vm_by_id(vm.id, btn))
+            actions_box.append(pause_btn)
+        elif vm.status == VmStatus.PAUSED:
+            resume_btn = Gtk.Button(label=_("Resume"))
+            resume_btn.add_css_class("esxi-success-btn")
+            resume_btn.connect("clicked", lambda btn: self._resume_vm_by_id(vm.id, btn))
+            actions_box.append(resume_btn)
+
+            force_stop_btn = Gtk.Button(label=_("Force Stop"))
+            force_stop_btn.add_css_class("esxi-danger-btn")
+            force_stop_btn.connect("clicked", lambda btn: self._on_stop_vm(vm.id, True, btn))
+            actions_box.append(force_stop_btn)
         else:
             start_btn = Gtk.Button(label=_("Start"))
             start_btn.add_css_class("esxi-success-btn")
@@ -4649,10 +5492,20 @@ class LibreVMWindow(Adw.ApplicationWindow):
         specs = [
             (_("OS Type"), vm.os_type.value.capitalize()),
             (_("Firmware"), vm.firmware.value.upper()),
+            (_("Boot Order"), " → ".join(vm.boot_order) if vm.boot_order else "cdrom → disk"),
             (_("vCPUs"), str(vm.vcpus)),
             (_("Memory"), f"{vm.memory_mb} MB ({_format_ram(vm.memory_mb)})"),
             (_("Disk Size"), f"{vm.disk_size_gb} GB"),
             (_("Network"), _(vm.network_mode.value.replace('-', ' ').title())),
+            (
+                _("NIC Model"),
+                vm.nic_model.value if vm.network_mode == NetworkMode.USER_NAT else _("None"),
+            ),
+            (
+                _("MAC Address"),
+                (vm.mac_address or _("Auto")) if vm.network_mode == NetworkMode.USER_NAT else _("None"),
+            ),
+            (_("NAT Port Forwarding Rules"), str(len(vm.port_forwards))),
             (_("Console / Port"), self.state.get_vm_console_label(vm.id)),
             (_("Uptime"), self.state.get_vm_uptime(vm.id)),
             (_("ISO"), vm.iso_path or _("None")),
@@ -4724,12 +5577,15 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.toolbar_refresh_label.set_text(_("Refresh"))
         self.toolbar_actions_btn.set_label(_("Actions"))
         self.action_start_btn.set_label(_("Start"))
+        self.action_pause_btn.set_label(_("Pause"))
+        self.action_resume_btn.set_label(_("Resume"))
         self.action_force_stop_btn.set_label(_("Force Stop"))
         self.action_console_btn.set_label(_("Open Console"))
         self.action_edit_btn.set_label(_("Edit Settings"))
         self.action_snapshots_btn.set_label(_("Snapshots"))
         self.action_details_btn.set_label(_("View Details"))
         self.action_delete_btn.set_label(_("Delete"))
+        self._update_toolbar_sensitivity()
 
         self.host_summary_card.header_label.set_text(_("Host Summary"))
         self.host_name_key.set_text(_("Hostname"))
@@ -4761,6 +5617,10 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.manage_caps_card.header_label.set_text(_("System & Hypervisor Capabilities"))
         self.manage_firmware_card.header_label.set_text(_("Firmware (UEFI / OVMF)"))
         self.manage_settings_card.header_label.set_text(_("Host Configuration"))
+        self.manage_logs_card.header_label.set_text(_("Logs & Diagnostics"))
+        self.log_refresh_btn.set_label(_("Refresh"))
+        self.log_copy_btn.set_label(_("Copy Log"))
+        self.export_diag_btn.set_label(_("Export Diagnostics (.zip)"))
         self.monitor_util_card.header_label.set_text(_("Live Resource Utilization"))
         self.monitor_breakdown_card.header_label.set_text(_("VM Resource Allocation Breakdown"))
         self.monitor_cpu_bar.title_label.set_text(_("CPU Allocation"))
@@ -4868,6 +5728,46 @@ class LibreVMWindow(Adw.ApplicationWindow):
                 self._show_error(msg)
 
         self.state.stop_vm(vm_id, force=force, callback=on_done)
+
+    def _pause_vm_by_id(self, vm_id: str, button: Optional[Gtk.Button] = None) -> None:
+        if button:
+            button.set_sensitive(False)
+
+        def on_done(success: bool, error: Optional[str]) -> None:
+            if button:
+                button.set_sensitive(True)
+            if (
+                self._current_detail_vm_id == vm_id
+                and self.content_stack.get_visible_child_name() == "detail"
+            ):
+                self._refresh_vm_detail(vm_id)
+            if not success:
+                self._show_error(
+                    _("Failed to pause VM: {}").format(error) if error else _("Failed to pause VM")
+                )
+
+        self.state.pause_vm(vm_id, callback=on_done)
+
+    def _resume_vm_by_id(self, vm_id: str, button: Optional[Gtk.Button] = None) -> None:
+        if button:
+            button.set_sensitive(False)
+
+        def on_done(success: bool, error: Optional[str]) -> None:
+            if button:
+                button.set_sensitive(True)
+            if success:
+                self.state.refresh_running_telemetry()
+            if (
+                self._current_detail_vm_id == vm_id
+                and self.content_stack.get_visible_child_name() == "detail"
+            ):
+                self._refresh_vm_detail(vm_id)
+            if not success:
+                self._show_error(
+                    _("Failed to resume VM: {}").format(error) if error else _("Failed to resume VM")
+                )
+
+        self.state.resume_vm(vm_id, callback=on_done)
 
     def _reboot_vm_by_id(self, vm_id: str, button: Optional[Gtk.Button] = None) -> None:
         orig_label = button.get_label() if button else None

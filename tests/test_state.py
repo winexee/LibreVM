@@ -20,6 +20,8 @@ try:
         VmConfig,
         VmStatus,
         NetworkMode,
+        NicModel,
+        PortForwardRule,
         FirmwareType,
         OsType,
         IdentityProfile,
@@ -27,6 +29,7 @@ try:
         TaskRecord,
         detect_system_language,
         format_duration,
+        generate_random_mac,
         get_host_label,
         get_host_uptime_seconds,
         get_host_user,
@@ -36,8 +39,11 @@ try:
         load_settings,
         normalize_language_code,
         normalize_theme,
+        read_log_tail,
         resolve_startup_language,
         save_settings,
+        validate_mac_address,
+        validate_port_forward_rule,
     )
     STATE_AVAILABLE = True
 except ImportError:
@@ -825,6 +831,148 @@ class TestLibreVMStateSubprocess(unittest.TestCase):
         self.assertEqual(vm.to_dict()["os_profile"], "windows-11")
         legacy = VmConfig.from_dict({"id": "vm-p2", "name": "Legacy"})
         self.assertIsNone(legacy.os_profile)
+
+    def test_pause_resume_and_set_link_ipc_and_recent_tasks(self):
+        self.state.vms = {
+            "vm-1": VmConfig(id="vm-1", name="Lab Box", status=VmStatus.RUNNING, link_up=True)
+        }
+        with patch("librevm_state.subprocess.run") as mock_run:
+            mock_run.return_value = _make_completed_process(stdout=json.dumps({"success": True}))
+
+            done = threading.Event()
+            self.state.pause_vm("vm-1", callback=lambda ok, err: done.set())
+            self.assertTrue(done.wait(timeout=3.0))
+            self.assertEqual(self.state.vms["vm-1"].status, VmStatus.PAUSED)
+            self.assertIn("pause", mock_run.call_args.args[0])
+
+            done.clear()
+            self.state.resume_vm("vm-1", callback=lambda ok, err: done.set())
+            self.assertTrue(done.wait(timeout=3.0))
+            self.assertEqual(self.state.vms["vm-1"].status, VmStatus.RUNNING)
+            self.assertIn("resume", mock_run.call_args.args[0])
+
+            done.clear()
+            self.state.set_link("vm-1", False, callback=lambda ok, err: done.set())
+            self.assertTrue(done.wait(timeout=3.0))
+            self.assertFalse(self.state.vms["vm-1"].link_up)
+            self.assertIn("set-link", mock_run.call_args.args[0])
+            self.assertIn("--down", mock_run.call_args.args[0])
+
+        task_names = [t.task for t in self.state.get_recent_tasks()]
+        self.assertIn("Pause VM", task_names)
+        self.assertIn("Resume VM", task_names)
+        self.assertIn("Disconnect NIC", task_names)
+
+    def test_update_vm_boot_order_nic_mac_and_port_forwards(self):
+        self.state.vms = {"vm-1": VmConfig(id="vm-1", name="Net Box", status=VmStatus.STOPPED)}
+        rule = PortForwardRule(name="ssh", protocol="tcp", host_ip="127.0.0.1", host_port=2222, guest_port=22)
+        self.assertIsNone(validate_port_forward_rule(rule))
+        self.assertIsNotNone(validate_mac_address(generate_random_mac()))
+        self.assertIsNone(validate_mac_address("01:00:5e:00:00:01"))
+
+        with patch("librevm_state.subprocess.run") as mock_run:
+            mock_run.return_value = _make_completed_process(stdout=json.dumps({"success": True}))
+            done = threading.Event()
+            self.state.update_vm(
+                vm_id="vm-1",
+                boot_order=["disk", "cdrom", "network"],
+                network_mode=NetworkMode.USER_NAT,
+                nic_model=NicModel.E1000E,
+                mac_address="52:54:00:aa:bb:cc",
+                port_forwards=[rule],
+                link_up=False,
+                callback=lambda ok, err: done.set(),
+            )
+            self.assertTrue(done.wait(timeout=3.0))
+            cmd = mock_run.call_args.args[0]
+            self.assertIn("--boot-order", cmd)
+            self.assertEqual(cmd[cmd.index("--boot-order") + 1], "disk,cdrom,network")
+            self.assertIn("--nic-model", cmd)
+            self.assertEqual(cmd[cmd.index("--nic-model") + 1], "e1000e")
+            self.assertIn("--mac", cmd)
+            self.assertEqual(cmd[cmd.index("--mac") + 1], "52:54:00:aa:bb:cc")
+            self.assertIn("--clear-port-forwards", cmd)
+            self.assertIn("--add-port-forward", cmd)
+            self.assertIn("ssh:tcp:127.0.0.1:2222:22", cmd)
+            self.assertIn("--link-down", cmd)
+
+    def test_diagnostics_zip_redacts_secrets_and_reads_bounded_logs(self):
+        import zipfile
+
+        secret_pw = "SuperSecretPass!99"
+        secret_hash = "$6$rounds=5000$saltsalt$VERYSECRETHASHVALUE123456"
+        secret_ssh = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISecretKeyBlobHere alice@workstation"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            startup_log = td_path / "startup.log"
+            big_prefix = ("X" * 1024 + "\n") * 140
+            startup_log.write_text(
+                big_prefix
+                + f"Loading C:\\Users\\alice\\secret.iso and /home/alice/private {secret_hash}\n",
+                encoding="utf-8",
+            )
+            tail = read_log_tail(startup_log, max_bytes=4096)
+            self.assertIn("truncated to last 4096 bytes", tail)
+            self.assertLessEqual(len(tail), 4200)
+
+            vms_dir = td_path / "vms"
+            vm_dir = vms_dir / "vm-diag-1"
+            vm_dir.mkdir(parents=True)
+            (vm_dir / "qemu-stderr.log").write_text(
+                f"qemu: failed opening /home/alice/disk.qcow2 with key {secret_ssh}\n",
+                encoding="utf-8",
+            )
+
+            self.state.host_info = HostInfo(
+                cpu_cores=8,
+                total_memory_mb=16384,
+                available_memory_mb=8192,
+                storage_free_gb=120.5,
+                qemu_binary="C:\\Users\\alice\\qemu\\qemu-system-x86_64.exe",
+            )
+            self.state.vms = {
+                "vm-diag-1": VmConfig(
+                    id="vm-diag-1",
+                    name="Prod VM",
+                    iso_path="C:\\Users\\alice\\Downloads\\ubuntu-24.04.iso",
+                    identity=IdentityProfile(
+                        username="alice_admin",
+                        password=secret_pw,
+                        hostname="prod-vm",
+                        authorized_keys=[secret_ssh],
+                    ),
+                )
+            }
+
+            zip_out = td_path / "diag.zip"
+            with patch("librevm_state.get_default_vms_dir", return_value=vms_dir):
+                exported = self.state.export_diagnostics_zip(
+                    zip_out, vm_id="vm-diag-1", startup_log_path=startup_log
+                )
+
+            self.assertTrue(exported.is_file())
+            with zipfile.ZipFile(exported, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("diagnostics-meta.json", names)
+                self.assertIn("host-info.json", names)
+                self.assertIn("vms-redacted.json", names)
+                self.assertIn("recent-tasks.json", names)
+                self.assertIn("startup.log", names)
+                self.assertIn("vm-vm-diag-1-qemu-stderr.log", names)
+
+                for member in names:
+                    content = zf.read(member).decode("utf-8")
+                    self.assertNotIn(secret_pw, content, f"password leaked in {member}")
+                    self.assertNotIn(secret_hash, content, f"hash leaked in {member}")
+                    self.assertNotIn("AAAAC3NzaC1lZDI1NTE5", content, f"ssh key leaked in {member}")
+                    self.assertNotIn("alice_admin", content, f"username leaked in {member}")
+                    self.assertNotIn("C:\\Users\\alice", content, f"win home path leaked in {member}")
+                    self.assertNotIn("/home/alice", content, f"unix home path leaked in {member}")
+
+                vms_json = json.loads(zf.read("vms-redacted.json").decode("utf-8"))
+                self.assertEqual(vms_json["vms"][0]["iso_path"], "<REDACTED_DIR>/ubuntu-24.04.iso")
+                self.assertEqual(vms_json["vms"][0]["identity"]["username"], "<REDACTED>")
 
     def test_update_vm_success_eject_and_failure_with_recent_tasks(self):
         self.state.vms = {

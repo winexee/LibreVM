@@ -902,3 +902,204 @@ msgstr "{} uyarı"
 
 msgid "{} warning(s) detected"
 msgstr "{} uyarı algılandı"
+
+msgid "+ HTTP (8080→80)"
+msgstr "+ HTTP (8080→80)"
+
+msgid "+ RDP (13389→3389)"
+msgstr "+ RDP (13389→3389)"
+
+msgid "+ SSH (2222→22)"
+msgstr "+ SSH (2222→22)"
+
+msgid "Add Rule"
+msgstr "Kural Ekle"
+
+msgid "Auto"
+msgstr "Otomatik"
+
+msgid "Automatic (e.g. 52:54:00:xx:xx:xx)"
+msgstr "Otomatik (ör. 52:54:00:xx:xx:xx)"
+
+msgid "Boot Order"
+msgstr "Önyükleme Sırası"
+
+msgid "CD-ROM / ISO"
+msgstr "CD-ROM / ISO"
+
+msgid "Cable"
+msgstr "Kablo"
+
+msgid "Configure network mode, NIC model, MAC address, and User NAT port forwarding"
+msgstr "Ağ modunu, NIC modelini, MAC adresini ve Kullanıcı NAT port yönlendirmesini yapılandırın"
+
+msgid "Conflicting port forwarding binding on {} {}:{}"
+msgstr "Çakışan port yönlendirme bağlaması: {} {}:{}"
+
+msgid "Connect / disconnect virtual network cable (live when VM is running)"
+msgstr "Sanal ağ kablosunu tak / çıkar (VM çalışırken anında uygulanır)"
+
+msgid "Connect NIC"
+msgstr "Ağ Kablosunu Bağla"
+
+msgid "Copy Log"
+msgstr "Günlüğü Kopyala"
+
+msgid "Diagnostics exported (sensitive fields redacted): {}"
+msgstr "Tanılama paketi dışa aktarıldı (hassas alanlar maskelendi): {}"
+
+msgid "Disconnect NIC"
+msgstr "Ağ Kablosunu Çıkar"
+
+msgid "Duplicate port forwarding rule name: '{}'"
+msgstr "Yinelenen port yönlendirme kural adı: '{}'"
+
+msgid "Edit Network / Ports"
+msgstr "Ağ / Portları Düzenle"
+
+msgid "Existing port forwarding rules will be cleared when saving in Isolated mode."
+msgstr "İzole modda kaydedildiğinde mevcut port yönlendirme kuralları temizlenecektir."
+
+msgid "Export Diagnostics (.zip)"
+msgstr "Tanılama Paketi Dışa Aktar (.zip)"
+
+msgid "Export Diagnostics Archive (.zip)"
+msgstr "Tanılama Arşivini Dışa Aktar (.zip)"
+
+msgid "Failed to change NIC link state"
+msgstr "NIC bağlantı durumu değiştirilemedi"
+
+msgid "Failed to change NIC link state: {}"
+msgstr "NIC bağlantı durumu değiştirilemedi: {}"
+
+msgid "Failed to export diagnostics: {}"
+msgstr "Tanılama paketi dışa aktarılamadı: {}"
+
+msgid "Failed to pause VM"
+msgstr "VM duraklatılamadı"
+
+msgid "Failed to pause VM: {}"
+msgstr "VM duraklatılamadı: {}"
+
+msgid "Failed to resume VM"
+msgstr "VM devam ettirilemedi"
+
+msgid "Failed to resume VM: {}"
+msgstr "VM devam ettirilemedi: {}"
+
+msgid "Generate"
+msgstr "Üret"
+
+msgid "Guest Port"
+msgstr "Misafir Portu"
+
+msgid "Guest port must be between 1 and 65535."
+msgstr "Misafir portu 1 ile 65535 arasında olmalıdır."
+
+msgid "Hard Disk (virtio-blk)"
+msgstr "Sabit Disk (virtio-blk)"
+
+msgid "Host IP must be a valid IPv4 address."
+msgstr "Ana bilgisayar IP'si geçerli bir IPv4 adresi olmalıdır."
+
+msgid "Host Port"
+msgstr "Ana Bilgisayar Portu"
+
+msgid "Host port must be between 1 and 65535."
+msgstr "Ana bilgisayar portu 1 ile 65535 arasında olmalıdır."
+
+msgid "Invalid MAC address '{}'. Use unicast format 52:54:00:xx:xx:xx."
+msgstr "Geçersiz MAC adresi '{}'. Tek noktaya yayın biçimi 52:54:00:xx:xx:xx kullanın."
+
+msgid "Log output copied to clipboard."
+msgstr "Günlük çıktısı panoya kopyalandı."
+
+msgid "Logs & Diagnostics"
+msgstr "Günlükler ve Tanılama"
+
+msgid "MAC Address"
+msgstr "MAC Adresi"
+
+msgid "Move Down"
+msgstr "Aşağı Taşı"
+
+msgid "Move Up"
+msgstr "Yukarı Taşı"
+
+msgid "NAT Port Forwarding Rules"
+msgstr "NAT Port Yönlendirme Kuralları"
+
+msgid "NIC Model"
+msgstr "NIC Modeli"
+
+msgid "Name (e.g. ssh)"
+msgstr "Ad (ör. ssh)"
+
+msgid "Network & Port Forwarding — {}"
+msgstr "Ağ ve Port Yönlendirme — {}"
+
+msgid "Network (PXE)"
+msgstr "Ağ (PXE)"
+
+msgid "Network Settings: {}"
+msgstr "Ağ Ayarları: {}"
+
+msgid "No NIC attached in Isolated mode"
+msgstr "İzole modda ağ kartı takılı değil"
+
+msgid "No QEMU stderr log found at {}."
+msgstr "{} konumunda QEMU hata günlüğü bulunamadı."
+
+msgid "No port forwarding rules configured."
+msgstr "Yapılandırılmış port yönlendirme kuralı yok."
+
+msgid "No recent tasks recorded in this session."
+msgstr "Bu oturumda kayıtlı son görev yok."
+
+msgid "No startup log found at {}."
+msgstr "{} konumunda başlangıç günlüğü bulunamadı."
+
+msgid "Pause"
+msgstr "Duraklat"
+
+msgid "Pause VM"
+msgstr "VM'yi Duraklat"
+
+msgid "Port forwarding is only available in User NAT mode."
+msgstr "Port yönlendirme yalnızca Kullanıcı NAT modunda kullanılabilir."
+
+msgid "Protocol must be 'tcp' or 'udp'."
+msgstr "Protokol 'tcp' veya 'udp' olmalıdır."
+
+msgid "QEMU Log: {}"
+msgstr "QEMU Günlüğü: {}"
+
+msgid "Ready to save network settings"
+msgstr "Ağ ayarlarını kaydetmeye hazır"
+
+msgid "Remove"
+msgstr "Kaldır"
+
+msgid "Resume"
+msgstr "Devam Et"
+
+msgid "Resume VM"
+msgstr "VM'yi Devam Ettir"
+
+msgid "Rule name must be 1-64 characters using only letters, digits, '.', '_', or '-'."
+msgstr "Kural adı 1-64 karakter olmalı ve yalnızca harf, rakam, '.', '_' veya '-' içermelidir."
+
+msgid "Save Network Settings"
+msgstr "Ağ Ayarlarını Kaydet"
+
+msgid "Security warning: Binding port forwarding to 0.0.0.0 exposes the guest port to your local network; prefer 127.0.0.1."
+msgstr "Güvenlik uyarısı: Port yönlendirmeyi 0.0.0.0 adresine bağlamak misafir portunu yerel ağa açar; 127.0.0.1 tercih edin."
+
+msgid "Shut down the VM before changing NIC model, MAC, or port forwarding. Use the Cable Connected toggle on the Networking page for live link changes."
+msgstr "NIC modeli, MAC veya port yönlendirmeyi değiştirmeden önce VM'yi kapatın. Canlı bağlantı değişikliği için Ağ sayfasındaki Kablo anahtarını kullanın."
+
+msgid "Startup Log (startup.log)"
+msgstr "Başlangıç Günlüğü (startup.log)"
+
+msgid "{} rule(s)"
+msgstr "{} kural"

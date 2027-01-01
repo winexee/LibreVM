@@ -26,6 +26,8 @@ try:
         VmConfig,
         VmStatus,
         NetworkMode,
+        NicModel,
+        PortForwardRule,
         FirmwareType,
         OsType,
         IdentityProfile,
@@ -574,6 +576,153 @@ class TestGuiSmoke(unittest.TestCase):
 
         edit_dlg.close()
         edit_dlg.destroy()
+
+    def test_pause_resume_toolbar_and_actions_states(self):
+        window = self._create_window()
+        running_vm = VmConfig(id="vm-p-run", name="Running VM", status=VmStatus.RUNNING)
+        paused_vm = VmConfig(id="vm-p-pau", name="Paused VM", status=VmStatus.PAUSED)
+        window.state.vms = {running_vm.id: running_vm, paused_vm.id: paused_vm}
+        window._update_ui()
+
+        # Select running VM -> Pause enabled, label is Pause, Delete disabled
+        rows = {r.vm_id: r for r in list(window.host_vm_table.list_box)}
+        window.host_vm_table.list_box.unselect_all()
+        window.host_vm_table.list_box.select_row(rows["vm-p-run"])
+        window._update_toolbar_sensitivity()
+        self.assertTrue(window.toolbar_pause_btn.get_sensitive())
+        self.assertEqual(window.toolbar_pause_label.get_text(), "Pause")
+        self.assertTrue(window.action_pause_btn.get_sensitive())
+        self.assertFalse(window.action_resume_btn.get_sensitive())
+        self.assertFalse(window.action_delete_btn.get_sensitive())
+
+        with patch.object(window.state, "pause_vm") as mock_pause:
+            window.toolbar_pause_btn.emit("clicked")
+            mock_pause.assert_called_once()
+            self.assertEqual(mock_pause.call_args.args[0], "vm-p-run")
+
+        # Select paused VM -> toolbar button switches to Resume, Delete still disabled
+        window.host_vm_table.list_box.unselect_all()
+        window.host_vm_table.list_box.select_row(rows["vm-p-pau"])
+        window._update_toolbar_sensitivity()
+        self.assertTrue(window.toolbar_pause_btn.get_sensitive())
+        self.assertEqual(window.toolbar_pause_label.get_text(), "Resume")
+        self.assertFalse(window.action_pause_btn.get_sensitive())
+        self.assertTrue(window.action_resume_btn.get_sensitive())
+        self.assertFalse(window.action_delete_btn.get_sensitive())
+
+        with patch.object(window.state, "resume_vm") as mock_resume:
+            window.toolbar_pause_btn.emit("clicked")
+            mock_resume.assert_called_once()
+            self.assertEqual(mock_resume.call_args.args[0], "vm-p-pau")
+
+    def test_interactive_networking_page_and_network_edit_dialog(self):
+        window = self._create_window()
+        nat_vm = VmConfig(
+            id="vm-net-1",
+            name="NAT VM",
+            network_mode=NetworkMode.USER_NAT,
+            nic_model=NicModel.E1000E,
+            mac_address="52:54:00:11:22:33",
+            port_forwards=[PortForwardRule(name="ssh", protocol="tcp", host_ip="127.0.0.1", host_port=2222, guest_port=22)],
+            link_up=True,
+            status=VmStatus.STOPPED,
+        )
+        iso_vm = VmConfig(
+            id="vm-net-2",
+            name="Isolated VM",
+            network_mode=NetworkMode.ISOLATED,
+            status=VmStatus.STOPPED,
+        )
+        window.state.vms = {nat_vm.id: nat_vm, iso_vm.id: iso_vm}
+        window._update_ui()
+
+        # Networking page lists NIC model, MAC, rule count, and Edit Network / Ports button
+        net_texts = _collect_label_texts(window.network_vms_box)
+        self.assertIn("e1000e", net_texts)
+        self.assertIn("52:54:00:11:22:33", net_texts)
+        self.assertIn("1 rule(s)", net_texts)
+
+        # Open NetworkEditDialog for NAT VM
+        dlg = window._open_network_edit_dialog(nat_vm)
+        self.assertTrue(dlg.save_btn.get_sensitive())
+
+        # Adding 0.0.0.0 rule shows explicit security warning
+        dlg.pf_host_ip_entry.set_text("0.0.0.0")
+        self.assertTrue(dlg.validation_banner.has_css_class("validation-warning"))
+        self.assertTrue(any("0.0.0.0" in w for w in dlg.validation_banner.warnings))
+
+        # Invalid MAC triggers blocking red error
+        dlg.mac_entry.set_text("01:00:5e:00:00:01")
+        self.assertTrue(dlg.validation_banner.has_css_class("validation-error"))
+        self.assertFalse(dlg.save_btn.get_sensitive())
+
+        # Fix MAC, add HTTP preset, save -> invokes update_vm with rules
+        dlg.pf_host_ip_entry.set_text("127.0.0.1")
+        dlg.mac_entry.set_text("52:54:00:aa:bb:cc")
+        dlg._add_preset_rule("http", "tcp", 8080, 80)
+        self.assertTrue(dlg.save_btn.get_sensitive())
+        with patch.object(window.state, "update_vm") as mock_upd:
+            dlg.save_btn.emit("clicked")
+            mock_upd.assert_called_once()
+            kwargs = mock_upd.call_args.kwargs
+            self.assertEqual(kwargs["nic_model"], NicModel.E1000E)
+            self.assertEqual(kwargs["mac_address"], "52:54:00:aa:bb:cc")
+            self.assertEqual(len(kwargs["port_forwards"]), 2)
+
+        # Switching to Isolated disables port forwarding inputs
+        dlg.mode_dropdown.set_selected(1)
+        self.assertFalse(dlg.pf_add_btn.get_sensitive())
+        self.assertTrue(dlg.pf_isolated_note.get_visible())
+        dlg.close()
+        dlg.destroy()
+
+    def test_edit_vm_dialog_boot_order_and_nic_mac_controls(self):
+        window = self._create_window()
+        vm = VmConfig(
+            id="vm-boot-1",
+            name="Boot VM",
+            boot_order=["cdrom", "disk", "network"],
+            nic_model=NicModel.VIRTIO_NET,
+            status=VmStatus.STOPPED,
+        )
+        dlg = window._open_edit_vm_dialog(vm)
+        self.assertEqual(dlg._boot_order, ["cdrom", "disk", "network"])
+        # Select first row (cdrom) and move down -> ["disk", "cdrom", "network"]
+        dlg.boot_down_btn.emit("clicked")
+        self.assertEqual(dlg._boot_order, ["disk", "cdrom", "network"])
+
+        # Generate valid random MAC and reject invalid MAC
+        dlg.mac_generate_btn.emit("clicked")
+        self.assertTrue(dlg.mac_entry.get_text().startswith("52:54:00:"))
+        dlg.mac_entry.set_text("bad-mac")
+        self.assertFalse(dlg.save_btn.get_sensitive())
+        dlg.mac_entry.set_text("52:54:00:12:34:56")
+        dlg.nic_model_dropdown.set_selected(1)  # e1000e
+        self.assertTrue(dlg.save_btn.get_sensitive())
+
+        with patch.object(window.state, "update_vm") as mock_upd:
+            dlg.save_btn.emit("clicked")
+            mock_upd.assert_called_once()
+            kwargs = mock_upd.call_args.kwargs
+            self.assertEqual(kwargs["boot_order"], ["disk", "cdrom", "network"])
+            self.assertEqual(kwargs["nic_model"], NicModel.E1000E)
+            self.assertEqual(kwargs["mac_address"], "52:54:00:12:34:56")
+        dlg.close()
+        dlg.destroy()
+
+    def test_manage_page_log_viewer_and_diagnostics_controls(self):
+        window = self._create_window()
+        with tempfile.TemporaryDirectory() as td:
+            log_file = Path(td) / "startup.log"
+            log_file.write_text("[2027-01-01] LibreVM GUI started cleanly\n", encoding="utf-8")
+            with patch.dict(os.environ, {"LIBREVM_STARTUP_LOG": str(log_file)}):
+                window._update_host_manage_page()
+                buf = window.log_text_view.get_buffer()
+                start, end = buf.get_bounds()
+                text = buf.get_text(start, end, False)
+                self.assertIn("LibreVM GUI started cleanly", text)
+                self.assertIsNotNone(window.export_diag_btn)
+                self.assertIsNotNone(window.log_copy_btn)
 
     def test_modal_edit_vm_dialog_stopped_and_running(self):
         window = self._create_window()

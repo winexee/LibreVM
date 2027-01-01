@@ -1,20 +1,24 @@
 import ctypes
 import getpass
 import inspect
+import ipaddress
 import json
 import locale
 import os
+import re
+import secrets
 import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
+import zipfile
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import gi
 gi.require_version('GLib', '2.0')
@@ -46,6 +50,90 @@ class OsType(Enum):
     OTHER = "other"
 
 
+class NicModel(Enum):
+    VIRTIO_NET = "virtio-net-pci"
+    E1000E = "e1000e"
+    RTL8139 = "rtl8139"
+
+
+@dataclass
+class PortForwardRule:
+    name: str
+    protocol: str = "tcp"
+    host_ip: str = "127.0.0.1"
+    host_port: int = 2222
+    guest_port: int = 22
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "protocol": self.protocol.lower(),
+            "host_ip": self.host_ip,
+            "host_port": int(self.host_port),
+            "guest_port": int(self.guest_port),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PortForwardRule":
+        return cls(
+            name=str(data.get("name", "")).strip(),
+            protocol=str(data.get("protocol", "tcp")).strip().lower(),
+            host_ip=str(data.get("host_ip", "127.0.0.1")).strip() or "127.0.0.1",
+            host_port=int(data.get("host_port", 0)),
+            guest_port=int(data.get("guest_port", 0)),
+        )
+
+    def to_cli_spec(self) -> str:
+        return f"{self.name}:{self.protocol.lower()}:{self.host_ip}:{int(self.host_port)}:{int(self.guest_port)}"
+
+
+def validate_mac_address(mac: str) -> Optional[str]:
+    """Return normalized lowercase unicast MAC or None if invalid."""
+    cleaned = (mac or "").strip()
+    if not cleaned or "," in cleaned or any(ch.isspace() for ch in cleaned):
+        return None
+    parts = cleaned.split(":")
+    if len(parts) != 6:
+        return None
+    octets: List[int] = []
+    for p in parts:
+        if len(p) != 2 or not all(c in "0123456789abcdefABCDEF" for c in p):
+            return None
+        octets.append(int(p, 16))
+    if octets == [0, 0, 0, 0, 0, 0] or octets == [255, 255, 255, 255, 255, 255]:
+        return None
+    if octets[0] & 0x01:
+        return None
+    return ":".join(f"{o:02x}" for o in octets)
+
+
+def generate_random_mac() -> str:
+    """Generate a random unicast QEMU OUI MAC address (52:54:00:xx:xx:xx)."""
+    return f"52:54:00:{secrets.randbelow(256):02x}:{secrets.randbelow(256):02x}:{secrets.randbelow(256):02x}"
+
+
+def validate_port_forward_rule(rule: PortForwardRule) -> Optional[str]:
+    """Validate a PortForwardRule and return an error message or None if valid."""
+    name = (rule.name or "").strip()
+    if not name or len(name) > 64 or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        return "Rule name must be 1-64 characters using only letters, digits, '.', '_', or '-'."
+    proto = (rule.protocol or "").strip().lower()
+    if proto not in ("tcp", "udp"):
+        return "Protocol must be 'tcp' or 'udp'."
+    host_ip = (rule.host_ip or "").strip()
+    if "," in host_ip or any(ch.isspace() for ch in host_ip):
+        return "Host IP must be a valid IPv4 address."
+    try:
+        ipaddress.IPv4Address(host_ip)
+    except ValueError:
+        return f"Invalid IPv4 address: {host_ip}"
+    if not (1 <= int(rule.host_port) <= 65535):
+        return "Host port must be between 1 and 65535."
+    if not (1 <= int(rule.guest_port) <= 65535):
+        return "Guest port must be between 1 and 65535."
+    return None
+
+
 @dataclass
 class IdentityProfile:
     username: str = "user"
@@ -65,7 +153,12 @@ class VmConfig:
     memory_mb: int = 2048
     disk_size_gb: int = 20
     network_mode: NetworkMode = NetworkMode.USER_NAT
+    nic_model: NicModel = NicModel.VIRTIO_NET
+    mac_address: Optional[str] = None
+    port_forwards: List[PortForwardRule] = field(default_factory=list)
     firmware: FirmwareType = FirmwareType.UEFI
+    boot_order: List[str] = field(default_factory=lambda: ["cdrom", "disk"])
+    link_up: bool = True
     iso_path: Optional[str] = None
     identity: IdentityProfile = field(default_factory=IdentityProfile)
     status: VmStatus = VmStatus.STOPPED
@@ -82,7 +175,12 @@ class VmConfig:
             "memory_mb": self.memory_mb,
             "disk_size_gb": self.disk_size_gb,
             "network_mode": self.network_mode.value,
+            "nic_model": self.nic_model.value,
+            "mac_address": self.mac_address,
+            "port_forwards": [r.to_dict() for r in self.port_forwards],
             "firmware": self.firmware.value,
+            "boot_order": list(self.boot_order),
+            "link_up": bool(self.link_up),
             "iso_path": self.iso_path,
             "identity": {
                 "username": self.identity.username,
@@ -101,6 +199,25 @@ class VmConfig:
         identity_data = data.get("identity") or {}
         raw_profile = data.get("os_profile")
         os_profile = str(raw_profile).strip() if isinstance(raw_profile, str) and raw_profile.strip() else None
+        raw_nic = str(data.get("nic_model", "virtio-net-pci")).strip().lower()
+        try:
+            nic_model = NicModel(raw_nic)
+        except ValueError:
+            nic_model = NicModel.VIRTIO_NET
+        raw_mac = data.get("mac_address")
+        mac_address = str(raw_mac).strip() if isinstance(raw_mac, str) and raw_mac.strip() else None
+        raw_pfs = data.get("port_forwards") or []
+        port_forwards = [
+            PortForwardRule.from_dict(item)
+            for item in raw_pfs
+            if isinstance(item, dict)
+        ]
+        raw_boot = data.get("boot_order")
+        if isinstance(raw_boot, list) and raw_boot:
+            boot_order = [str(b).strip().lower() for b in raw_boot if str(b).strip()]
+        else:
+            boot_order = ["cdrom", "disk"]
+        link_up = bool(data.get("link_up", True))
         return cls(
             id=data["id"],
             name=data["name"],
@@ -110,7 +227,12 @@ class VmConfig:
             memory_mb=data.get("memory_mb", 2048),
             disk_size_gb=data.get("disk_size_gb", 20),
             network_mode=NetworkMode(data.get("network_mode", "user-nat")),
+            nic_model=nic_model,
+            mac_address=mac_address,
+            port_forwards=port_forwards,
             firmware=FirmwareType(data.get("firmware", "uefi")),
+            boot_order=boot_order,
+            link_up=link_up,
             iso_path=data.get("iso_path"),
             identity=IdentityProfile(
                 username=identity_data.get("username", "user"),
@@ -865,9 +987,15 @@ class LibreVMState:
         iso_path: Optional[str] = None,
         eject_iso: bool = False,
         os_profile: Optional[str] = None,
+        boot_order: Optional[List[str]] = None,
+        network_mode: Optional[NetworkMode] = None,
+        nic_model: Optional[NicModel] = None,
+        mac_address: Optional[str] = None,
+        port_forwards: Optional[List[PortForwardRule]] = None,
+        link_up: Optional[bool] = None,
         callback: Optional[Callable[[bool, Optional[str]], None]] = None,
     ) -> None:
-        """Update hardware settings of a stopped VM via `librevm-core update`."""
+        """Update hardware and networking settings of a stopped VM via `librevm-core update`."""
         args = ["update", "--id", vm_id]
         if os_profile is not None:
             args.extend(["--os-profile", str(os_profile).strip()])
@@ -880,6 +1008,24 @@ class LibreVMState:
         if firmware is not None:
             fw_value = firmware.value if isinstance(firmware, FirmwareType) else str(firmware)
             args.extend(["--firmware", fw_value])
+        if boot_order is not None:
+            args.extend(["--boot-order", ",".join(boot_order)])
+        if network_mode is not None:
+            nm_value = network_mode.value if isinstance(network_mode, NetworkMode) else str(network_mode)
+            args.extend(["--network-mode", nm_value])
+        if nic_model is not None:
+            nic_val = nic_model.value if isinstance(nic_model, NicModel) else str(nic_model)
+            args.extend(["--nic-model", nic_val])
+        if mac_address is not None:
+            args.extend(["--mac", mac_address if mac_address.strip() else "clear"])
+        if port_forwards is not None:
+            args.append("--clear-port-forwards")
+            for rule in port_forwards:
+                args.extend(["--add-port-forward", rule.to_cli_spec()])
+        if link_up is True:
+            args.append("--link-up")
+        elif link_up is False:
+            args.append("--link-down")
         if eject_iso:
             args.append("--eject-iso")
         elif iso_path is not None:
@@ -909,6 +1055,26 @@ class LibreVMState:
                                 if isinstance(firmware, FirmwareType)
                                 else FirmwareType(str(firmware).lower())
                             )
+                        if boot_order is not None:
+                            vm.boot_order = list(boot_order)
+                        if network_mode is not None:
+                            vm.network_mode = (
+                                network_mode
+                                if isinstance(network_mode, NetworkMode)
+                                else NetworkMode(str(network_mode).lower())
+                            )
+                        if nic_model is not None:
+                            vm.nic_model = (
+                                nic_model
+                                if isinstance(nic_model, NicModel)
+                                else NicModel(str(nic_model).lower())
+                            )
+                        if mac_address is not None:
+                            vm.mac_address = mac_address.strip() or None
+                        if port_forwards is not None:
+                            vm.port_forwards = list(port_forwards)
+                        if link_up is not None:
+                            vm.link_up = bool(link_up)
                         if eject_iso:
                             vm.iso_path = None
                         elif iso_path is not None:
@@ -917,6 +1083,84 @@ class LibreVMState:
             except RuntimeError as e:
                 error = str(e)
                 print(f"Failed to update VM: {e}")
+            finally:
+                self._finish_task(task, success, None if success else error)
+                self._notify()
+                self._dispatch_result_callback(callback, success, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def pause_vm(
+        self,
+        vm_id: str,
+        callback: Optional[Callable[[bool, Optional[str]], None]] = None,
+    ) -> None:
+        def worker():
+            task = self._start_task("Pause VM", self._vm_target_label(vm_id))
+            success = False
+            error: Optional[str] = None
+            try:
+                self._run_core_command(["pause", "--id", vm_id], timeout=20)
+                with self._lock:
+                    if vm_id in self.vms:
+                        self.vms[vm_id].status = VmStatus.PAUSED
+                success = True
+            except RuntimeError as e:
+                error = str(e)
+                print(f"Failed to pause VM: {e}")
+            finally:
+                self._finish_task(task, success, None if success else error)
+                self._notify()
+                self._dispatch_result_callback(callback, success, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def resume_vm(
+        self,
+        vm_id: str,
+        callback: Optional[Callable[[bool, Optional[str]], None]] = None,
+    ) -> None:
+        def worker():
+            task = self._start_task("Resume VM", self._vm_target_label(vm_id))
+            success = False
+            error: Optional[str] = None
+            try:
+                self._run_core_command(["resume", "--id", vm_id], timeout=20)
+                with self._lock:
+                    if vm_id in self.vms:
+                        self.vms[vm_id].status = VmStatus.RUNNING
+                success = True
+            except RuntimeError as e:
+                error = str(e)
+                print(f"Failed to resume VM: {e}")
+            finally:
+                self._finish_task(task, success, None if success else error)
+                self._notify()
+                self._dispatch_result_callback(callback, success, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def set_link(
+        self,
+        vm_id: str,
+        up: bool,
+        callback: Optional[Callable[[bool, Optional[str]], None]] = None,
+    ) -> None:
+        def worker():
+            action = "Connect NIC" if up else "Disconnect NIC"
+            task = self._start_task(action, self._vm_target_label(vm_id))
+            success = False
+            error: Optional[str] = None
+            try:
+                flag = "--up" if up else "--down"
+                self._run_core_command(["set-link", "--id", vm_id, flag], timeout=20)
+                with self._lock:
+                    if vm_id in self.vms:
+                        self.vms[vm_id].link_up = bool(up)
+                success = True
+            except RuntimeError as e:
+                error = str(e)
+                print(f"Failed to change NIC link state: {e}")
             finally:
                 self._finish_task(task, success, None if success else error)
                 self._notify()
@@ -1156,3 +1400,164 @@ class LibreVMState:
             self._finish_task(task, False, msg)
             self._notify()
             return False
+
+    def export_diagnostics_zip(
+        self,
+        output_path: Path,
+        vm_id: Optional[str] = None,
+        startup_log_path: Optional[Path] = None,
+    ) -> Path:
+        """Export a redacted diagnostics archive (.zip) without passwords, SSH keys, or raw home paths."""
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+        hi = self.host_info
+        host_payload: Dict[str, Any] = {}
+        if hi is not None:
+            host_payload = {
+                "cpu_cores": hi.cpu_cores,
+                "total_memory_mb": hi.total_memory_mb,
+                "available_memory_mb": hi.available_memory_mb,
+                "storage_free_bytes": hi.storage_free_bytes,
+                "storage_free_gb": hi.storage_free_gb,
+                "kvm_available": hi.kvm_available,
+                "kvm_accessible": hi.kvm_accessible,
+                "qemu_binary": redact_sensitive_text(hi.qemu_binary or ""),
+                "qemu_img_binary": redact_sensitive_text(hi.qemu_img_binary or ""),
+                "qemu_version": hi.qemu_version,
+                "ovmf_code_paths": [redact_sensitive_text(p) for p in hi.ovmf_code_paths],
+                "ovmf_vars_paths": [redact_sensitive_text(p) for p in hi.ovmf_vars_paths],
+            }
+
+        redacted_vms = [redact_vm_dict(vm.to_dict()) for vm in self.get_all_vms()]
+        tasks_payload = [
+            {
+                "id": t.id,
+                "task": t.task,
+                "target": redact_sensitive_text(t.target),
+                "initiator": "<REDACTED_USER>",
+                "started_at": t.started_at,
+                "completed_at": t.completed_at,
+                "status": t.status,
+                "result": redact_sensitive_text(t.result),
+            }
+            for t in self.get_recent_tasks()
+        ]
+
+        log_path = startup_log_path if startup_log_path is not None else get_startup_log_path()
+        startup_log_text = redact_sensitive_text(read_log_tail(log_path))
+
+        meta = {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "platform": sys.platform,
+            "python_version": sys.version.split()[0],
+            "redacted_fields": [
+                "identity.password",
+                "identity.password_hash",
+                "identity.authorized_keys",
+                "identity.username",
+                "iso_path_directory",
+                "user_home_paths",
+            ],
+        }
+
+        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("diagnostics-meta.json", json.dumps(meta, indent=2))
+            zf.writestr("host-info.json", json.dumps(host_payload, indent=2))
+            zf.writestr("vms-redacted.json", json.dumps({"vms": redacted_vms}, indent=2))
+            zf.writestr("recent-tasks.json", json.dumps({"tasks": tasks_payload}, indent=2))
+            zf.writestr("startup.log", startup_log_text or "(no startup.log available)\n")
+
+            if vm_id:
+                stderr_path = get_vm_stderr_log_path(vm_id)
+                stderr_text = redact_sensitive_text(read_log_tail(stderr_path))
+                safe_vm = re.sub(r"[^A-Za-z0-9._-]", "_", vm_id)
+                zf.writestr(
+                    f"vm-{safe_vm}-qemu-stderr.log",
+                    stderr_text or "(no qemu-stderr.log available for selected VM)\n",
+                )
+
+        return out
+
+
+# ------------------------------------------------------------------
+# Safe Bounded Log Readers & Diagnostics Redaction Helpers
+# ------------------------------------------------------------------
+
+def get_startup_log_path() -> Path:
+    override = os.environ.get("LIBREVM_STARTUP_LOG", "").strip()
+    if override:
+        return Path(override)
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "LibreVM" / "logs" / "startup.log"
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    if xdg_state:
+        return Path(xdg_state) / "librevm" / "startup.log"
+    return Path.home() / ".local" / "state" / "librevm" / "startup.log"
+
+
+def get_vm_stderr_log_path(vm_id: str) -> Path:
+    safe_id = Path(vm_id).name
+    return get_default_vms_dir() / safe_id / "qemu-stderr.log"
+
+
+def read_log_tail(path: Path, max_bytes: int = 131072) -> str:
+    """Safely read at most the last `max_bytes` of a log file without loading huge files."""
+    try:
+        if not path.is_file():
+            return ""
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            truncated = False
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                truncated = True
+            raw = f.read(max_bytes)
+        text = raw.decode("utf-8", errors="replace")
+        if truncated:
+            return f"[... truncated to last {max_bytes} bytes ...]\n{text}"
+        return text
+    except OSError:
+        return ""
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Redact user home directories, usernames in paths, SSH key blobs, and crypt password hashes."""
+    if not text:
+        return ""
+    out = text
+    try:
+        home_str = str(Path.home())
+        if home_str:
+            out = out.replace(home_str, "<HOME>")
+            out = out.replace(home_str.replace("\\", "/"), "<HOME>")
+    except Exception:
+        pass
+    out = re.sub(r"[A-Za-z]:\\Users\\[^\\\s\"']+", r"<HOME>", out)
+    out = re.sub(r"/home/[^/\s\"']+", "/home/<USER>", out)
+    out = re.sub(r"/Users/[^/\s\"']+", "/Users/<USER>", out)
+    out = re.sub(r"\$6\$[^\s\"',]+", "<REDACTED_HASH>", out)
+    out = re.sub(r"(ssh-(?:rsa|ed25519|ecdsa)\s+)[A-Za-z0-9+/=]+(?:\s+[^\r\n\"]+)?", r"\1<REDACTED_KEY>", out)
+    return out
+
+
+def redact_vm_dict(vm_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a deep-sanitized VM dict safe for diagnostics export."""
+    cleaned = dict(vm_dict)
+    iso = cleaned.get("iso_path")
+    if isinstance(iso, str) and iso.strip():
+        cleaned["iso_path"] = f"<REDACTED_DIR>/{Path(iso).name}"
+
+    ident = cleaned.get("identity")
+    if isinstance(ident, dict):
+        cleaned["identity"] = {
+            "username": "<REDACTED>",
+            "password": "<REDACTED>" if ident.get("password") else "",
+            "password_hash": "<REDACTED>" if ident.get("password_hash") else "",
+            "hostname": ident.get("hostname", ""),
+            "authorized_keys_count": len(ident.get("authorized_keys") or []),
+            "authorized_keys": ["<REDACTED>"] * len(ident.get("authorized_keys") or []),
+            "passwordless_sudo": bool(ident.get("passwordless_sudo", False)),
+        }
+    return cleaned
