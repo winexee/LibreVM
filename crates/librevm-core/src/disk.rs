@@ -126,6 +126,40 @@ pub fn resize_disk(qemu_img: &Path, path: &Path, new_size_gb: u64) -> Result<()>
     Ok(())
 }
 
+/// Safely grow a VM disk image. Strictly rejects shrinking based on both configured
+/// size and actual virtual disk size reported by `qemu-img info`.
+pub fn resize_disk_grow_only(
+    qemu_img: &Path,
+    path: &Path,
+    current_size_gb: u64,
+    new_size_gb: u64,
+) -> Result<()> {
+    if new_size_gb < current_size_gb {
+        anyhow::bail!(
+            "Disk shrinking is not allowed ({} GB -> {} GB) to prevent data loss",
+            current_size_gb,
+            new_size_gb
+        );
+    }
+    if new_size_gb == current_size_gb {
+        return Ok(());
+    }
+    if !path.exists() {
+        anyhow::bail!("VM disk image not found: {}", path.display());
+    }
+    if let Ok(info) = get_disk_info(qemu_img, path) {
+        let new_bytes = new_size_gb.saturating_mul(1024 * 1024 * 1024);
+        if new_bytes < info.virtual_size {
+            anyhow::bail!(
+                "Disk shrinking is not allowed (image virtual size {} bytes > requested {} GB) to prevent data loss",
+                info.virtual_size,
+                new_size_gb
+            );
+        }
+    }
+    resize_disk(qemu_img, path, new_size_gb)
+}
+
 pub fn validate_snapshot_name(snapshot_name: &str) -> Result<()> {
     if snapshot_name.is_empty() {
         anyhow::bail!("Snapshot name cannot be empty");

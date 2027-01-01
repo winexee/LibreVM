@@ -4,11 +4,11 @@ use clap::{Parser, Subcommand};
 use librevm_core::{
     disk::{
         apply_snapshot, create_disk, create_snapshot, delete_snapshot, get_disk_info,
-        list_snapshots,
+        list_snapshots, resize_disk_grow_only,
     },
     hypervisor::{build_qemu_args, get_vm_status, read_display_info, QemuProcess},
     identity::{generate_password_hash, generate_seed_iso},
-    model::{FirmwareType, IdentityProfile, NetworkMode, OsType, VmConfig, VmState},
+    model::{FirmwareType, IdentityProfile, NetworkMode, OsType, VmConfig, VmState, VmUpdateSpec},
     storage::{StoragePaths, VmLock},
     sys::{get_kvm_info, HostInfo, QemuVersion},
 };
@@ -78,6 +78,27 @@ enum Commands {
     Delete {
         #[arg(long)]
         id: String,
+    },
+    #[command(name = "update")]
+    Update {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        vcpus: Option<u32>,
+        #[arg(long)]
+        memory_mb: Option<u64>,
+        #[arg(long)]
+        disk_size_gb: Option<u64>,
+        #[arg(long)]
+        firmware: Option<String>,
+        #[arg(long)]
+        network_mode: Option<String>,
+        #[arg(long, alias = "iso-path")]
+        iso: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        eject_iso: bool,
     },
     #[command(name = "snapshot")]
     Snapshot {
@@ -175,6 +196,29 @@ async fn handle_telemetry(
     Ok(())
 }
 
+fn vm_to_json(vm: &VmConfig, status: VmState) -> serde_json::Value {
+    json!({
+        "id": vm.id,
+        "name": vm.name,
+        "os_type": vm.os_type,
+        "vcpus": vm.vcpus,
+        "memory_mb": vm.memory_mb,
+        "disk_size_gb": vm.disk_size_gb,
+        "network_mode": vm.network_mode,
+        "firmware": vm.firmware,
+        "iso_path": vm.iso_path,
+        "identity": {
+            "username": vm.identity.username,
+            "hostname": vm.identity.hostname,
+            "authorized_keys": vm.identity.authorized_keys,
+            "passwordless_sudo": vm.identity.passwordless_sudo,
+        },
+        "status": status,
+        "created_at": vm.created_at,
+        "updated_at": vm.updated_at,
+    })
+}
+
 fn handle_disk_info(vm: &VmConfig, storage: &StoragePaths, qemu_img: &Path) -> Result<()> {
     let disk_info = get_disk_info(qemu_img, &VmConfig::disk_path(vm, storage))?;
     println!("{}", serde_json::to_string(&json!({ "disk": disk_info }))?);
@@ -230,26 +274,7 @@ async fn main() -> Result<()> {
                 let status = get_vm_status(&vm, &storage)
                     .await
                     .unwrap_or(VmState::Stopped);
-                list.push(json!({
-                    "id": vm.id,
-                    "name": vm.name,
-                    "os_type": vm.os_type,
-                    "vcpus": vm.vcpus,
-                    "memory_mb": vm.memory_mb,
-                    "disk_size_gb": vm.disk_size_gb,
-                    "network_mode": vm.network_mode,
-                    "firmware": vm.firmware,
-                    "iso_path": vm.iso_path,
-                    "identity": {
-                        "username": vm.identity.username,
-                        "hostname": vm.identity.hostname,
-                        "authorized_keys": vm.identity.authorized_keys,
-                        "passwordless_sudo": vm.identity.passwordless_sudo,
-                    },
-                    "status": status,
-                    "created_at": vm.created_at,
-                    "updated_at": vm.updated_at,
-                }));
+                list.push(vm_to_json(&vm, status));
             }
             println!("{}", serde_json::to_string(&json!({ "vms": list }))?);
         }
@@ -430,6 +455,77 @@ async fn main() -> Result<()> {
             let _ = process.force_kill().await;
             VmConfig::delete(&storage, &id)?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
+        }
+        Commands::Update {
+            id,
+            name,
+            vcpus,
+            memory_mb,
+            disk_size_gb,
+            firmware,
+            network_mode,
+            iso,
+            eject_iso,
+        } => {
+            // Acquire VM lock to prevent concurrent operations
+            let _lock = VmLock::acquire(&storage, &id)?;
+
+            let vm = VmConfig::load(&storage, &id)?;
+            let status = get_vm_status(&vm, &storage).await?;
+            match status {
+                VmState::Running | VmState::Paused => {
+                    anyhow::bail!(
+                        "Cannot modify hardware settings while VM '{}' is running or paused; shut it down first",
+                        vm.name
+                    );
+                }
+                VmState::Unknown => {
+                    anyhow::bail!(
+                        "Cannot modify hardware settings while VM '{}' status is unknown (process may still be active); shut it down first",
+                        vm.name
+                    );
+                }
+                _ => {}
+            }
+
+            let parsed_firmware = firmware.as_deref().map(FirmwareType::parse).transpose()?;
+            let parsed_network = network_mode
+                .as_deref()
+                .map(NetworkMode::parse)
+                .transpose()?;
+
+            let spec = VmUpdateSpec {
+                name,
+                vcpus,
+                memory_mb,
+                disk_size_gb,
+                firmware: parsed_firmware,
+                network_mode: parsed_network,
+                iso_path: iso,
+                eject_iso,
+            };
+
+            let updated_vm = vm.with_update(&spec)?;
+
+            if updated_vm.disk_size_gb > vm.disk_size_gb {
+                let qemu_img_binary = qemu_img_binary
+                    .context("qemu-img not found in PATH; required to resize disk")?;
+                resize_disk_grow_only(
+                    &qemu_img_binary,
+                    &updated_vm.disk_path(&storage),
+                    vm.disk_size_gb,
+                    updated_vm.disk_size_gb,
+                )?;
+            }
+
+            updated_vm.save(&storage)?;
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "success": true,
+                    "vm": vm_to_json(&updated_vm, VmState::Stopped),
+                }))?
+            );
         }
         Commands::Snapshot { id, action } => {
             let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;

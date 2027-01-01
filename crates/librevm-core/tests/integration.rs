@@ -1,9 +1,9 @@
 use chrono::Utc;
 use librevm_core::{
-    disk::{create_disk, validate_snapshot_name},
+    disk::{create_disk, get_disk_info, resize_disk_grow_only, validate_snapshot_name},
     hypervisor::{build_qemu_args, DisplayInfo},
     identity::{generate_cloud_init_data, generate_password_hash},
-    model::{FirmwareType, IdentityProfile, NetworkMode, VmConfig},
+    model::{FirmwareType, IdentityProfile, NetworkMode, VmConfig, VmUpdateSpec},
     storage::{atomic_write, check_path_safety, StoragePaths, VmLock},
     sys::{HostInfo, QemuVersion},
 };
@@ -89,8 +89,29 @@ fn cli_command(temp: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_librevm-core"));
     cmd.env("XDG_DATA_HOME", temp.path().join("xdg_data"))
         .env("XDG_CONFIG_HOME", temp.path().join("xdg_config"))
+        .env(
+            "LIBREVM_DATA_DIR",
+            temp.path().join("xdg_data").join("librevm"),
+        )
+        .env(
+            "LIBREVM_CONFIG_DIR",
+            temp.path().join("xdg_config").join("librevm"),
+        )
         .env("HOME", temp.path());
     cmd
+}
+
+fn cli_storage(temp: &TempDir) -> StoragePaths {
+    let data_dir = temp.path().join("xdg_data").join("librevm");
+    let config_dir = temp.path().join("xdg_config").join("librevm");
+    let vms_dir = data_dir.join("vms");
+    let storage = StoragePaths {
+        data_dir,
+        config_dir,
+        vms_dir,
+    };
+    storage.ensure_dirs().unwrap();
+    storage
 }
 
 // ---------------------------------------------------------------------------
@@ -842,4 +863,301 @@ fn test_host_info_detection() {
     assert!(host_info.cpu_cores > 0);
     assert!(host_info.total_memory_mb > 0);
     assert!(host_info.available_memory_mb > 0);
+}
+
+// ---------------------------------------------------------------------------
+// VM hardware update & safe disk resize tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_vm_update_spec_validation_and_grow_only_disk() {
+    let temp = TempDir::new().unwrap();
+    let iso_file = temp.path().join("ubuntu.iso");
+    fs::write(&iso_file, b"iso-data").unwrap();
+
+    let vm = make_test_vm("spec-vm");
+
+    // Valid update: CPU, RAM, firmware, ISO attach, disk grow
+    let updated = vm
+        .with_update(&VmUpdateSpec {
+            vcpus: Some(4),
+            memory_mb: Some(4096),
+            disk_size_gb: Some(40),
+            firmware: Some(FirmwareType::UEFI),
+            iso_path: Some(iso_file.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(updated.vcpus, 4);
+    assert_eq!(updated.memory_mb, 4096);
+    assert_eq!(updated.disk_size_gb, 40);
+    assert_eq!(updated.firmware, FirmwareType::UEFI);
+    assert_eq!(updated.iso_path.as_deref(), Some(iso_file.as_path()));
+
+    // Eject ISO
+    let ejected = updated
+        .with_update(&VmUpdateSpec {
+            eject_iso: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(ejected.iso_path.is_none());
+
+    // Reject disk shrinking
+    let shrink_err = updated
+        .with_update(&VmUpdateSpec {
+            disk_size_gb: Some(15),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(shrink_err.to_string().to_lowercase().contains("shrink"));
+
+    // Reject --iso + --eject-iso together
+    assert!(updated
+        .with_update(&VmUpdateSpec {
+            iso_path: Some(iso_file.clone()),
+            eject_iso: true,
+            ..Default::default()
+        })
+        .is_err());
+
+    // Reject invalid vCPU / RAM bounds
+    assert!(updated
+        .with_update(&VmUpdateSpec {
+            vcpus: Some(0),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(updated
+        .with_update(&VmUpdateSpec {
+            memory_mb: Some(128),
+            ..Default::default()
+        })
+        .is_err());
+
+    // resize_disk_grow_only rejects shrink without needing qemu-img
+    let dummy_bin = Path::new("nonexistent-qemu-img");
+    let dummy_disk = temp.path().join("disk.qcow2");
+    assert!(resize_disk_grow_only(dummy_bin, &dummy_disk, 20, 10).is_err());
+    // Equal size is a safe no-op
+    assert!(resize_disk_grow_only(dummy_bin, &dummy_disk, 20, 20).is_ok());
+}
+
+#[test]
+fn test_cli_update_cpu_ram_firmware_iso_attach_and_eject() {
+    let temp = TempDir::new().unwrap();
+    let storage = cli_storage(&temp);
+
+    let iso_file = temp.path().join("debian-12.iso");
+    fs::write(&iso_file, b"fake-iso-content").unwrap();
+
+    let vm = make_test_vm("update-vm-1");
+    vm.save(&storage).unwrap();
+
+    // Update vCPU, RAM, firmware, and attach ISO
+    let output = cli_command(&temp)
+        .args([
+            "--json",
+            "update",
+            "--id",
+            &vm.id,
+            "--vcpus",
+            "6",
+            "--memory-mb",
+            "8192",
+            "--firmware",
+            "uefi",
+            "--iso",
+            iso_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+    assert_eq!(parsed["success"], true);
+    assert_eq!(parsed["vm"]["vcpus"], 6);
+    assert_eq!(parsed["vm"]["memory_mb"], 8192);
+    assert_eq!(parsed["vm"]["firmware"], "uefi");
+    assert_eq!(
+        parsed["vm"]["iso_path"].as_str(),
+        Some(iso_file.to_str().unwrap())
+    );
+
+    // Reload vm.toml from disk to confirm atomic update
+    let reloaded = VmConfig::load(&storage, &vm.id).unwrap();
+    assert_eq!(reloaded.vcpus, 6);
+    assert_eq!(reloaded.memory_mb, 8192);
+    assert_eq!(reloaded.firmware, FirmwareType::UEFI);
+    assert_eq!(reloaded.iso_path.as_deref(), Some(iso_file.as_path()));
+
+    // Eject ISO and switch firmware to BIOS
+    let eject_out = cli_command(&temp)
+        .args([
+            "--json",
+            "update",
+            "--id",
+            &vm.id,
+            "--eject-iso",
+            "--firmware",
+            "bios",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        eject_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&eject_out.stderr)
+    );
+
+    let ejected_json: serde_json::Value =
+        serde_json::from_slice(&eject_out.stdout).expect("stdout must be valid JSON");
+    assert_eq!(ejected_json["success"], true);
+    assert!(ejected_json["vm"]["iso_path"].is_null());
+    assert_eq!(ejected_json["vm"]["firmware"], "bios");
+
+    let reloaded2 = VmConfig::load(&storage, &vm.id).unwrap();
+    assert!(reloaded2.iso_path.is_none());
+    assert_eq!(reloaded2.firmware, FirmwareType::BIOS);
+}
+
+#[test]
+fn test_cli_update_rejects_disk_shrink_and_invalid_options() {
+    let temp = TempDir::new().unwrap();
+    let storage = cli_storage(&temp);
+
+    let vm = make_test_vm("shrink-vm-1");
+    vm.save(&storage).unwrap();
+
+    // Disk shrink 20 GB -> 10 GB must be rejected
+    let shrink_out = cli_command(&temp)
+        .args(["--json", "update", "--id", &vm.id, "--disk-size-gb", "10"])
+        .output()
+        .unwrap();
+    assert!(
+        !shrink_out.status.success(),
+        "disk shrink must fail, stdout: {}",
+        String::from_utf8_lossy(&shrink_out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&shrink_out.stderr).to_lowercase();
+    assert!(
+        stderr.contains("shrink") || stderr.contains("data loss"),
+        "expected shrink error in stderr, got: {}",
+        stderr
+    );
+
+    // Config on disk must remain unchanged
+    let reloaded = VmConfig::load(&storage, &vm.id).unwrap();
+    assert_eq!(reloaded.disk_size_gb, 20);
+
+    // Invalid firmware must be rejected
+    let fw_out = cli_command(&temp)
+        .args(["--json", "update", "--id", &vm.id, "--firmware", "invalid"])
+        .output()
+        .unwrap();
+    assert!(!fw_out.status.success());
+
+    // Invalid VM ID traversal must be rejected
+    let id_out = cli_command(&temp)
+        .args(["--json", "update", "--id", "../evil", "--vcpus", "4"])
+        .output()
+        .unwrap();
+    assert!(!id_out.status.success());
+}
+
+#[test]
+fn test_cli_update_rejects_running_vm() {
+    let temp = TempDir::new().unwrap();
+    let storage = cli_storage(&temp);
+
+    let vm = make_test_vm("running-vm-1");
+    vm.save(&storage).unwrap();
+
+    #[cfg(unix)]
+    let _server_handle = {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let qmp_path = vm.qmp_socket_path(&storage);
+        let listener = UnixListener::bind(&qmp_path).unwrap();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let _ = writer.write_all(b"{\"QMP\":{\"version\":{}}}\n");
+                let _ = writer.flush();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.contains("qmp_capabilities") {
+                        let _ = writer.write_all(b"{\"return\":{}}\n");
+                    } else if line.contains("query-status") {
+                        let _ = writer.write_all(b"{\"return\":{\"status\":\"running\"}}\n");
+                    }
+                    let _ = writer.flush();
+                    line.clear();
+                }
+            }
+        })
+    };
+
+    #[cfg(not(unix))]
+    {
+        fs::write(vm.pid_path(&storage), b"999999").unwrap();
+    }
+
+    let output = cli_command(&temp)
+        .args(["--json", "update", "--id", &vm.id, "--vcpus", "4"])
+        .output()
+        .unwrap();
+
+    assert!(
+        !output.status.success(),
+        "updating a running VM must be rejected"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    assert!(
+        stderr.contains("shut it down") || stderr.contains("running"),
+        "expected running/shut-down message in stderr, got: {}",
+        stderr
+    );
+
+    // Ensure vm.toml was not modified
+    let reloaded = VmConfig::load(&storage, &vm.id).unwrap();
+    assert_eq!(reloaded.vcpus, 2);
+}
+
+#[test]
+fn test_cli_update_disk_resize_when_qemu_img_available() {
+    let Ok(qemu_img) = which::which("qemu-img") else {
+        return;
+    };
+
+    let temp = TempDir::new().unwrap();
+    let storage = cli_storage(&temp);
+
+    let mut vm = make_test_vm("resize-vm-1");
+    vm.disk_size_gb = 1;
+    vm.save(&storage).unwrap();
+    create_disk(&qemu_img, &vm.disk_path(&storage), 1).unwrap();
+
+    let output = cli_command(&temp)
+        .args(["--json", "update", "--id", &vm.id, "--disk-size-gb", "2"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let reloaded = VmConfig::load(&storage, &vm.id).unwrap();
+    assert_eq!(reloaded.disk_size_gb, 2);
+
+    let info = get_disk_info(&qemu_img, &vm.disk_path(&storage)).unwrap();
+    assert_eq!(info.virtual_size, 2 * 1024 * 1024 * 1024);
 }

@@ -15,11 +15,49 @@ pub enum NetworkMode {
     UserNat,
 }
 
+impl NetworkMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "isolated" => Ok(Self::Isolated),
+            "user-nat" => Ok(Self::UserNat),
+            other => anyhow::bail!(
+                "Invalid network mode '{}'; expected 'user-nat' or 'isolated'",
+                other
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum FirmwareType {
     BIOS,
     UEFI,
+}
+
+impl FirmwareType {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "bios" => Ok(Self::BIOS),
+            "uefi" => Ok(Self::UEFI),
+            other => anyhow::bail!(
+                "Invalid firmware type '{}'; expected 'uefi' or 'bios'",
+                other
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VmUpdateSpec {
+    pub name: Option<String>,
+    pub vcpus: Option<u32>,
+    pub memory_mb: Option<u64>,
+    pub disk_size_gb: Option<u64>,
+    pub firmware: Option<FirmwareType>,
+    pub network_mode: Option<NetworkMode>,
+    pub iso_path: Option<PathBuf>,
+    pub eject_iso: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -153,6 +191,53 @@ impl VmConfig {
             }
         }
         Ok(())
+    }
+
+    /// Return a validated updated copy of this VM config without persisting it.
+    /// Strictly rejects disk shrinking to prevent data loss.
+    pub fn with_update(&self, spec: &VmUpdateSpec) -> Result<Self> {
+        if spec.iso_path.is_some() && spec.eject_iso {
+            anyhow::bail!("Cannot specify both --iso and --eject-iso");
+        }
+
+        let mut updated = self.clone();
+        if let Some(name) = &spec.name {
+            updated.name = name.clone();
+        }
+        if let Some(vcpus) = spec.vcpus {
+            updated.vcpus = vcpus;
+        }
+        if let Some(memory_mb) = spec.memory_mb {
+            updated.memory_mb = memory_mb;
+        }
+        if let Some(new_disk_gb) = spec.disk_size_gb {
+            if new_disk_gb < self.disk_size_gb {
+                anyhow::bail!(
+                    "Disk shrinking is not allowed ({} GB -> {} GB) to prevent data loss",
+                    self.disk_size_gb,
+                    new_disk_gb
+                );
+            }
+            updated.disk_size_gb = new_disk_gb;
+        }
+        if let Some(firmware) = &spec.firmware {
+            updated.firmware = firmware.clone();
+        }
+        if let Some(network_mode) = &spec.network_mode {
+            updated.network_mode = network_mode.clone();
+        }
+        if spec.eject_iso {
+            updated.iso_path = None;
+        } else if let Some(iso) = &spec.iso_path {
+            updated.iso_path = Some(iso.clone());
+        }
+
+        updated.validate()?;
+        if spec.iso_path.is_some() {
+            updated.validate_iso()?;
+        }
+        updated.updated_at = Utc::now();
+        Ok(updated)
     }
 
     pub fn save(&self, storage: &StoragePaths) -> Result<()> {

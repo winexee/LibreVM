@@ -26,6 +26,7 @@ Commands (CLI mode):
     create          Create a new virtual machine
     start           Start a virtual machine
     stop            Stop a virtual machine
+    update          Update stopped VM hardware settings
     delete          Delete a virtual machine
     snapshot        Manage snapshots
     telemetry       Show VM telemetry

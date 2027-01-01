@@ -21,13 +21,19 @@ pub struct StoragePaths {
 
 impl StoragePaths {
     pub fn new() -> Result<Self> {
-        let data_dir = dirs::data_local_dir()
-            .context("Cannot determine local data directory")?
-            .join("librevm");
+        let data_dir = match std::env::var_os("LIBREVM_DATA_DIR") {
+            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+            _ => dirs::data_local_dir()
+                .context("Cannot determine local data directory")?
+                .join("librevm"),
+        };
 
-        let config_dir = dirs::config_dir()
-            .context("Cannot determine config directory")?
-            .join("librevm");
+        let config_dir = match std::env::var_os("LIBREVM_CONFIG_DIR") {
+            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+            _ => dirs::config_dir()
+                .context("Cannot determine config directory")?
+                .join("librevm"),
+        };
 
         let vms_dir = data_dir.join("vms");
 
