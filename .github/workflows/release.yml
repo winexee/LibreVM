@@ -91,7 +91,13 @@ jobs:
           DEB_FILE="dist/librevm_${VERSION}-1_amd64_${{ matrix.distro }}.deb"
           test -f "${DEB_FILE}"
           dpkg-deb --info "${DEB_FILE}"
-          dpkg-deb --contents "${DEB_FILE}" | head -n 40
+          CONTENTS_FILE="$(mktemp /tmp/deb-contents.XXXXXX)"
+          trap 'rm -f "${CONTENTS_FILE}"' EXIT
+          dpkg-deb --contents "${DEB_FILE}" > "${CONTENTS_FILE}"
+          head -n 40 "${CONTENTS_FILE}"
+          grep -qE '\./usr/bin/librevm$' "${CONTENTS_FILE}"
+          grep -qE '\./opt/librevm/bin/librevm-core$' "${CONTENTS_FILE}"
+          grep -qE '\./usr/share/librevm/librevm_gui\.py$' "${CONTENTS_FILE}"
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
