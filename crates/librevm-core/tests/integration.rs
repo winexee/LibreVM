@@ -1,11 +1,14 @@
 use chrono::Utc;
 use librevm_core::{
     disk::{create_disk, get_disk_info, resize_disk_grow_only, validate_snapshot_name},
-    hypervisor::{build_qemu_args, DisplayInfo},
+    hypervisor::{
+        build_qemu_args, build_qemu_args_with_options, select_accelerator_for_platform, DisplayInfo,
+    },
     identity::{generate_cloud_init_data, generate_password_hash},
-    model::{FirmwareType, IdentityProfile, NetworkMode, VmConfig, VmUpdateSpec},
+    model::{FirmwareType, IdentityProfile, NetworkMode, VmConfig, VmState, VmUpdateSpec},
+    qmp::{write_qmp_tcp_info, QmpClient, QmpEndpoint},
     storage::{atomic_write, check_path_safety, StoragePaths, VmLock},
-    sys::{HostInfo, QemuVersion},
+    sys::{HostInfo, QemuVersion, WindowsDisplayBackend},
 };
 use std::fs;
 #[cfg(unix)]
@@ -307,9 +310,15 @@ fn test_build_qemu_args_bios_devices_spice_and_cpu() {
         "args[0] must not be the qemu binary path"
     );
     assert_eq!(find_flag_value(&no_kvm_args.args, "-cpu"), Some("max"));
+    #[cfg(target_os = "windows")]
+    assert_eq!(
+        find_flag_value(&no_kvm_args.args, "-machine"),
+        Some("q35,accel=tcg,thread=multi")
+    );
+    #[cfg(not(target_os = "windows"))]
     assert_eq!(find_flag_value(&no_kvm_args.args, "-machine"), Some("q35"));
 
-    // Case 2: KVM available but inaccessible -> still -cpu max
+    // Case 2: KVM/WHPX available but inaccessible -> still -cpu max / TCG fallback
     let inaccessible_kvm_host = make_host_info(true, false, vec![], vec![]);
     let inaccessible_args = build_qemu_args(
         &vm,
@@ -323,12 +332,18 @@ fn test_build_qemu_args_bios_devices_spice_and_cpu() {
         find_flag_value(&inaccessible_args.args, "-cpu"),
         Some("max")
     );
+    #[cfg(target_os = "windows")]
+    assert_eq!(
+        find_flag_value(&inaccessible_args.args, "-machine"),
+        Some("q35,accel=tcg,thread=multi")
+    );
+    #[cfg(not(target_os = "windows"))]
     assert_eq!(
         find_flag_value(&inaccessible_args.args, "-machine"),
         Some("q35")
     );
 
-    // Case 3: KVM available AND accessible -> -cpu host on Linux, -cpu max elsewhere
+    // Case 3: Hardware acceleration available AND accessible
     let kvm_host = make_host_info(true, true, vec![], vec![]);
     let kvm_args = build_qemu_args(&vm, qemu_binary, &storage, &qemu_version, &kvm_host).unwrap();
     #[cfg(target_os = "linux")]
@@ -338,7 +353,15 @@ fn test_build_qemu_args_bios_devices_spice_and_cpu() {
             .unwrap()
             .contains("accel=kvm"));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        assert_eq!(find_flag_value(&kvm_args.args, "-cpu"), Some("max"));
+        assert_eq!(
+            find_flag_value(&kvm_args.args, "-machine"),
+            Some("q35,accel=whpx,kernel-irqchip=off")
+        );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         assert_eq!(find_flag_value(&kvm_args.args, "-cpu"), Some("max"));
         assert_eq!(find_flag_value(&kvm_args.args, "-machine"), Some("q35"));
@@ -373,25 +396,35 @@ fn test_build_qemu_args_bios_devices_spice_and_cpu() {
     let drives = find_all_flag_values(&no_kvm_args.args, "-drive");
     assert!(!drives.iter().any(|d| d.contains("if=pflash")));
 
-    // SPICE display & DisplayInfo populated
+    // Display & QMP checks by platform
     let display = no_kvm_args
         .display
         .as_ref()
         .expect("display must be populated");
-    assert_eq!(
-        display,
-        &DisplayInfo {
-            protocol: "spice".to_string(),
-            host: "127.0.0.1".to_string(),
-            port: display.port,
-            tls_port: None,
-        }
-    );
-    assert!(display.port > 0);
-    let spice_arg = find_flag_value(&no_kvm_args.args, "-spice").expect("-spice arg required");
-    assert!(spice_arg.contains("disable-ticketing=on"));
-    assert!(spice_arg.contains("addr=127.0.0.1"));
-    assert!(spice_arg.contains(&format!("port={}", display.port)));
+    #[cfg(not(target_os = "windows"))]
+    {
+        assert_eq!(
+            display,
+            &DisplayInfo {
+                protocol: "spice".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: display.port,
+                tls_port: None,
+            }
+        );
+        assert!(display.port > 0);
+        let spice_arg = find_flag_value(&no_kvm_args.args, "-spice").expect("-spice arg required");
+        assert!(spice_arg.contains("disable-ticketing=on"));
+        assert!(spice_arg.contains("addr=127.0.0.1"));
+        assert!(spice_arg.contains(&format!("port={}", display.port)));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        assert!(matches!(display.protocol.as_str(), "gtk" | "sdl" | "vnc"));
+        let qmp_arg = find_flag_value(&no_kvm_args.args, "-qmp").expect("-qmp arg required");
+        assert!(qmp_arg.starts_with("tcp:127.0.0.1:"));
+        assert!(no_kvm_args.qmp_tcp_port.is_some());
+    }
 }
 
 #[test]
@@ -543,7 +576,7 @@ fn test_vm_lock_location_and_exclusivity() {
             "VmLock::acquire must not create vms/<id>"
         );
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let lock_file = storage
                 .data_dir
@@ -553,10 +586,13 @@ fn test_vm_lock_location_and_exclusivity() {
                 lock_file.exists(),
                 "lock file must exist under data_dir/locks/<id>.lock"
             );
-            let mode = fs::metadata(&lock_file).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
+            #[cfg(unix)]
+            {
+                let mode = fs::metadata(&lock_file).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
 
-            // Second acquire while first is held must fail
+            // Second acquire while first is held must fail on BOTH Unix (flock) and Windows (LockFileEx)
             assert!(
                 VmLock::acquire(&storage, vm_id).is_err(),
                 "second acquire must fail while lock is held"
@@ -1106,9 +1142,32 @@ fn test_cli_update_rejects_running_vm() {
     };
 
     #[cfg(not(unix))]
-    {
-        fs::write(vm.pid_path(&storage), b"999999").unwrap();
-    }
+    let _server_handle = {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        write_qmp_tcp_info(&vm.qmp_tcp_path(&storage), port).unwrap();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let _ = writer.write_all(b"{\"QMP\":{\"version\":{}}}\n");
+                let _ = writer.flush();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.contains("qmp_capabilities") {
+                        let _ = writer.write_all(b"{\"return\":{}}\n");
+                    } else if line.contains("query-status") {
+                        let _ = writer.write_all(b"{\"return\":{\"status\":\"running\"}}\n");
+                    }
+                    let _ = writer.flush();
+                    line.clear();
+                }
+            }
+        })
+    };
 
     let output = cli_command(&temp)
         .args(["--json", "update", "--id", &vm.id, "--vcpus", "4"])
@@ -1160,4 +1219,240 @@ fn test_cli_update_disk_resize_when_qemu_img_available() {
 
     let info = get_disk_info(&qemu_img, &vm.disk_path(&storage)).unwrap();
     assert_eq!(info.virtual_size, 2 * 1024 * 1024 * 1024);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: TCP QMP, Windows WHPX/TCG accelerator, display, and CLI lifecycle
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_tcp_qmp_client_full_lifecycle() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        let mut seen = Vec::new();
+
+        w.write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":9,\"minor\":2,\"micro\":0}}}}\n")
+            .await
+            .unwrap();
+
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            let cmd = val["execute"].as_str().unwrap_or("").to_string();
+            let id = val["id"].as_u64().unwrap_or(0);
+            seen.push(cmd.clone());
+
+            match cmd.as_str() {
+                "qmp_capabilities" => {
+                    w.write_all(format!("{{\"return\":{{}},\"id\":{id}}}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                "query-status" => {
+                    // Emit an async event first to verify QmpClient skips async events properly
+                    w.write_all(b"{\"event\":\"RESUME\",\"timestamp\":{\"seconds\":1}}\n")
+                        .await
+                        .unwrap();
+                    w.write_all(
+                        format!("{{\"return\":{{\"status\":\"running\"}},\"id\":{id}}}\n")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "system_powerdown" | "system_reset" | "quit" => {
+                    w.write_all(format!("{{\"return\":{{}},\"id\":{id}}}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    if cmd == "quit" {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            line.clear();
+        }
+        seen
+    });
+
+    let mut client = QmpClient::connect(&QmpEndpoint::Tcp(addr)).await.unwrap();
+    assert_eq!(client.query_status().await.unwrap(), VmState::Running);
+    client.system_reset().await.unwrap();
+    client.system_powerdown().await.unwrap();
+    client.quit().await.unwrap();
+
+    let seen_cmds = server.await.unwrap();
+    assert_eq!(
+        seen_cmds,
+        vec![
+            "qmp_capabilities",
+            "query-status",
+            "system_reset",
+            "system_powerdown",
+            "quit"
+        ]
+    );
+}
+
+#[test]
+fn test_windows_accelerator_whpx_tcg_fallback_and_display_args() {
+    let temp = TempDir::new().unwrap();
+    let storage = make_storage(&temp);
+    let vm = make_test_vm("win-vm");
+    vm.save(&storage).unwrap();
+
+    // WHPX enabled -> accel=whpx,kernel-irqchip=off
+    let whpx_host = make_host_info(true, true, vec![], vec![]);
+    let whpx_cfg = select_accelerator_for_platform(&whpx_host, false, true);
+    assert_eq!(whpx_cfg.name, "whpx");
+    assert_eq!(whpx_cfg.machine_arg, "q35,accel=whpx,kernel-irqchip=off");
+    assert_eq!(whpx_cfg.cpu_arg, "max");
+    assert!(whpx_cfg.fallback_warning.is_none());
+
+    // WHPX unavailable -> safe TCG fallback with warning
+    let tcg_host = make_host_info(false, false, vec![], vec![]);
+    let tcg_cfg = select_accelerator_for_platform(&tcg_host, false, true);
+    assert_eq!(tcg_cfg.name, "tcg");
+    assert_eq!(tcg_cfg.machine_arg, "q35,accel=tcg,thread=multi");
+    assert!(tcg_cfg.fallback_warning.is_some());
+
+    // Windows GTK native display + TCP QMP
+    let gtk_args = build_qemu_args_with_options(
+        &vm,
+        &storage,
+        &whpx_host,
+        false,
+        true,
+        Some(WindowsDisplayBackend::Gtk),
+    )
+    .unwrap();
+    assert_eq!(gtk_args.accelerator, "whpx");
+    assert_eq!(find_flag_value(&gtk_args.args, "-display"), Some("gtk"));
+    assert!(find_flag_value(&gtk_args.args, "-spice").is_none());
+    assert!(find_flag_value(&gtk_args.args, "-qmp")
+        .unwrap()
+        .starts_with("tcp:127.0.0.1:"));
+    assert_eq!(gtk_args.display.as_ref().unwrap().protocol, "gtk");
+    assert!(gtk_args.qmp_tcp_port.is_some());
+
+    // Windows VNC fallback display + TCG
+    let vnc_args = build_qemu_args_with_options(
+        &vm,
+        &storage,
+        &tcg_host,
+        false,
+        true,
+        Some(WindowsDisplayBackend::Vnc),
+    )
+    .unwrap();
+    assert_eq!(vnc_args.accelerator, "tcg");
+    assert_eq!(find_flag_value(&vnc_args.args, "-display"), Some("none"));
+    assert!(find_flag_value(&vnc_args.args, "-vnc")
+        .unwrap()
+        .starts_with("127.0.0.1:"));
+    assert_eq!(
+        vnc_args.display.as_ref().unwrap(),
+        &DisplayInfo {
+            protocol: "vnc".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: vnc_args.display.as_ref().unwrap().port,
+            tls_port: None,
+        }
+    );
+}
+
+#[test]
+fn test_cli_vm_lifecycle_create_update_telemetry_delete() {
+    if librevm_core::sys::find_tool_binary("LIBREVM_QEMU_IMG_BIN", "qemu-img").is_none() {
+        return;
+    }
+
+    let temp = TempDir::new().unwrap();
+
+    // 1. Create VM (BIOS, no credentials -> works even without xorriso)
+    let create_out = cli_command(&temp)
+        .args([
+            "--json",
+            "create",
+            "--name",
+            "E2E Lifecycle VM",
+            "--os-type",
+            "linux",
+            "--vcpus",
+            "2",
+            "--memory-mb",
+            "1024",
+            "--disk-size-gb",
+            "1",
+            "--firmware",
+            "bios",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        create_out.status.success(),
+        "create failed: {}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+    let created: serde_json::Value = serde_json::from_slice(&create_out.stdout).unwrap();
+    let vm_id = created["id"].as_str().expect("vm id required").to_string();
+
+    // 2. Update hardware + grow disk 1 GB -> 2 GB
+    let update_out = cli_command(&temp)
+        .args([
+            "--json",
+            "update",
+            "--id",
+            &vm_id,
+            "--vcpus",
+            "4",
+            "--memory-mb",
+            "2048",
+            "--disk-size-gb",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        update_out.status.success(),
+        "update failed: {}",
+        String::from_utf8_lossy(&update_out.stderr)
+    );
+    let updated: serde_json::Value = serde_json::from_slice(&update_out.stdout).unwrap();
+    assert_eq!(updated["vm"]["vcpus"], 4);
+    assert_eq!(updated["vm"]["memory_mb"], 2048);
+    assert_eq!(updated["vm"]["disk_size_gb"], 2);
+
+    // 3. Telemetry reports stopped + valid qcow2 disk
+    let tel_out = cli_command(&temp)
+        .args(["--json", "telemetry", "--id", &vm_id])
+        .output()
+        .unwrap();
+    assert!(
+        tel_out.status.success(),
+        "telemetry failed: {}",
+        String::from_utf8_lossy(&tel_out.stderr)
+    );
+    let tel: serde_json::Value = serde_json::from_slice(&tel_out.stdout).unwrap();
+    assert_eq!(tel["status"], "stopped");
+    assert_eq!(tel["disk"]["virtual_size"], 2 * 1024 * 1024 * 1024u64);
+
+    // 4. Delete VM
+    let del_out = cli_command(&temp)
+        .args(["--json", "delete", "--id", &vm_id])
+        .output()
+        .unwrap();
+    assert!(
+        del_out.status.success(),
+        "delete failed: {}",
+        String::from_utf8_lossy(&del_out.stderr)
+    );
 }

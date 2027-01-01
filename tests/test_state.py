@@ -757,6 +757,27 @@ class TestLibreVMStateSubprocess(unittest.TestCase):
         self.assertFalse(opened)
         mock_popen.assert_not_called()
 
+    def test_open_console_native_windows_gtk_and_sdl_display(self):
+        self.state.vms = {"vm-1": VmConfig(id="vm-1", name="WinVM", status=VmStatus.RUNNING)}
+        for proto in ("gtk", "sdl"):
+            with self.subTest(protocol=proto):
+                telemetry_json = json.dumps(
+                    {
+                        "id": "vm-1",
+                        "status": "running",
+                        "display": {"protocol": proto, "host": "127.0.0.1", "port": 0},
+                    }
+                )
+                with patch("librevm_state.subprocess.run") as mock_run, patch(
+                    "librevm_state.subprocess.Popen"
+                ) as mock_popen:
+                    mock_run.return_value = _make_completed_process(stdout=telemetry_json)
+                    opened = self.state.open_console("vm-1")
+
+                self.assertTrue(opened)
+                mock_popen.assert_not_called()
+                self.assertEqual(self.state.get_vm_console_label("vm-1"), f"native:{proto}")
+
     def test_create_vm_passwordless_sudo_opt_in_only(self):
         with patch("librevm_state.subprocess.run") as mock_run, patch.object(
             self.state, "refresh_vms"

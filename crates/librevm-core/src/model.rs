@@ -301,6 +301,10 @@ impl VmConfig {
         storage.vms_dir.join(&self.id).join("qmp.sock")
     }
 
+    pub fn qmp_tcp_path(&self, storage: &StoragePaths) -> PathBuf {
+        storage.vms_dir.join(&self.id).join("qmp.json")
+    }
+
     pub fn pid_path(&self, storage: &StoragePaths) -> PathBuf {
         storage.vms_dir.join(&self.id).join("qemu.pid")
     }

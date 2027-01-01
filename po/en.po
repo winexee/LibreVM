@@ -696,6 +696,9 @@ msgstr "Toggle Recent Tasks"
 msgid "Total VMs"
 msgstr "Total VMs"
 
+msgid "Turn on 'Windows Hypervisor Platform' in Windows Features (optionalfeatures.exe) and reboot, or run with TCG software emulation"
+msgstr "Turn on 'Windows Hypervisor Platform' in Windows Features (optionalfeatures.exe) and reboot, or run with TCG software emulation"
+
 msgid "UEFI"
 msgstr "UEFI"
 

@@ -470,9 +470,13 @@ class LibreVMState:
             if not vm or vm.status != VmStatus.RUNNING:
                 return "—"
             display = self.vm_displays.get(vm_id)
-            if not display or display.get("port") is None:
+            if not display:
                 return "—"
             protocol = (display.get("protocol") or "spice").lower()
+            if protocol in ("gtk", "sdl"):
+                return f"native:{protocol}"
+            if display.get("port") is None:
+                return "—"
             return f"{protocol}:{display['port']}"
 
     def get_vm_uptime(self, vm_id: str) -> str:
@@ -1084,6 +1088,11 @@ class LibreVMState:
             protocol = (display.get("protocol") or "spice").lower()
             host = display.get("host", "127.0.0.1")
             port = display.get("port", 5900)
+
+            if protocol in ("gtk", "sdl"):
+                self._finish_task(task, True, f"Native QEMU window active ({protocol})")
+                self._notify()
+                return True
 
             if protocol == "spice":
                 spice_uri = f"spice://{host}:{port}"

@@ -10,7 +10,7 @@ use librevm_core::{
     identity::{generate_password_hash, generate_seed_iso},
     model::{FirmwareType, IdentityProfile, NetworkMode, OsType, VmConfig, VmState, VmUpdateSpec},
     storage::{StoragePaths, VmLock},
-    sys::{get_kvm_info, HostInfo, QemuVersion},
+    sys::{find_xorriso_binary, get_kvm_info, HostInfo, QemuVersion},
 };
 use serde_json::json;
 use std::fs;
@@ -73,6 +73,11 @@ enum Commands {
         id: String,
         #[arg(long, default_value_t = false)]
         force: bool,
+    },
+    #[command(name = "reboot")]
+    Reboot {
+        #[arg(long)]
+        id: String,
     },
     #[command(name = "delete")]
     Delete {
@@ -258,6 +263,7 @@ async fn main() -> Result<()> {
                 "available_memory_mb": host_info.available_memory_mb,
                 "kvm_available": host_info.kvm_available,
                 "kvm_accessible": host_info.kvm_accessible,
+                "accelerator": host_info.preferred_accelerator(),
                 "kvm_info": kvm_info,
                 "qemu_binary": host_info.qemu_binary,
                 "qemu_img_binary": host_info.qemu_img_binary,
@@ -353,7 +359,7 @@ async fn main() -> Result<()> {
 
                 // Only generate cloud-init seed.iso for Linux VMs
                 if vm.os_type == OsType::Linux {
-                    let xorriso_path = which::which("xorriso").ok();
+                    let xorriso_path = find_xorriso_binary();
                     let genisoimage_path = which::which("genisoimage").ok();
                     let has_credentials = !vm.identity.password_hash.is_empty()
                         || !vm.identity.authorized_keys.is_empty();
@@ -397,14 +403,24 @@ async fn main() -> Result<()> {
             let pid_path = vm.pid_path(&storage);
             let process = QemuProcess::new(qmp_socket, pid_path, id.clone());
             let pid = process
-                .start(&qemu_binary, qemu_args.args, qemu_args.display.as_ref())
+                .start(
+                    &qemu_binary,
+                    qemu_args.args,
+                    qemu_args.display.as_ref(),
+                    qemu_args.qmp_tcp_port,
+                )
                 .await?;
             vm.last_state = Some(VmState::Running);
             vm.updated_at = Utc::now();
             vm.save(&storage)?;
             println!(
                 "{}",
-                serde_json::to_string(&json!({ "pid": pid, "display": qemu_args.display }))?
+                serde_json::to_string(&json!({
+                    "pid": pid,
+                    "display": qemu_args.display,
+                    "accelerator": qemu_args.accelerator,
+                    "qmp_tcp_port": qemu_args.qmp_tcp_port,
+                }))?
             );
         }
         Commands::Stop { id, force } => {
@@ -421,6 +437,18 @@ async fn main() -> Result<()> {
                 process.shutdown().await?;
             }
             vm.last_state = Some(VmState::Stopped);
+            vm.updated_at = Utc::now();
+            vm.save(&storage)?;
+            println!("{}", serde_json::to_string(&json!({ "success": true }))?);
+        }
+        Commands::Reboot { id } => {
+            let _lock = VmLock::acquire(&storage, &id)?;
+
+            let mut vm = VmConfig::load(&storage, &id)?;
+            let qmp_socket = vm.qmp_socket_path(&storage);
+            let pid_path = vm.pid_path(&storage);
+            let process = QemuProcess::new(qmp_socket, pid_path, id.clone());
+            process.reboot().await?;
             vm.updated_at = Utc::now();
             vm.save(&storage)?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);

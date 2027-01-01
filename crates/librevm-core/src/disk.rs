@@ -3,8 +3,22 @@ use crate::model::VmConfig;
 use crate::storage::StoragePaths;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn new_hidden_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 fn path_to_str(path: &Path) -> Result<&str> {
     path.to_str().context("Path contains invalid UTF-8")
@@ -31,7 +45,7 @@ pub struct SnapshotInfo {
 pub fn create_disk(qemu_img: &Path, path: &Path, size_gb: u64) -> Result<()> {
     let size_str = format!("{}G", size_gb);
     let path_str = path_to_str(path)?;
-    let output = Command::new(qemu_img)
+    let output = new_hidden_command(qemu_img)
         .args(["create", "-f", "qcow2", path_str, &size_str])
         .output()
         .context("Failed to execute qemu-img create")?;
@@ -48,7 +62,7 @@ pub fn create_disk(qemu_img: &Path, path: &Path, size_gb: u64) -> Result<()> {
 
 pub fn get_disk_info(qemu_img: &Path, path: &Path) -> Result<DiskInfo> {
     let path_str = path_to_str(path)?;
-    let output = Command::new(qemu_img)
+    let output = new_hidden_command(qemu_img)
         .args(["info", "-U", "--output=json", path_str])
         .output()
         .context("Failed to execute qemu-img info")?;
@@ -111,7 +125,7 @@ pub fn get_disk_info(qemu_img: &Path, path: &Path) -> Result<DiskInfo> {
 pub fn resize_disk(qemu_img: &Path, path: &Path, new_size_gb: u64) -> Result<()> {
     let size_str = format!("{}G", new_size_gb);
     let path_str = path_to_str(path)?;
-    let output = Command::new(qemu_img)
+    let output = new_hidden_command(qemu_img)
         .args(["resize", path_str, &size_str])
         .output()
         .context("Failed to execute qemu-img resize")?;
@@ -199,7 +213,7 @@ pub async fn create_snapshot(
     validate_snapshot_name(snapshot_name)?;
     check_vm_not_running(vm, storage).await?;
     let path_str = path_to_str(path)?;
-    let output = Command::new(qemu_img)
+    let output = new_hidden_command(qemu_img)
         .args(["snapshot", "-c", snapshot_name, path_str])
         .output()
         .context("Failed to execute qemu-img snapshot create")?;
@@ -229,7 +243,7 @@ pub async fn apply_snapshot(
     validate_snapshot_name(snapshot_name)?;
     check_vm_not_running(vm, storage).await?;
     let path_str = path_to_str(path)?;
-    let output = Command::new(qemu_img)
+    let output = new_hidden_command(qemu_img)
         .args(["snapshot", "-a", snapshot_name, path_str])
         .output()
         .context("Failed to execute qemu-img snapshot apply")?;
@@ -254,7 +268,7 @@ pub async fn delete_snapshot(
     validate_snapshot_name(snapshot_name)?;
     check_vm_not_running(vm, storage).await?;
     let path_str = path_to_str(path)?;
-    let output = Command::new(qemu_img)
+    let output = new_hidden_command(qemu_img)
         .args(["snapshot", "-d", snapshot_name, path_str])
         .output()
         .context("Failed to execute qemu-img snapshot delete")?;

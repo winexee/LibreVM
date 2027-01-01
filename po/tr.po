@@ -696,6 +696,9 @@ msgstr "Son Görevleri Aç/Kapat"
 msgid "Total VMs"
 msgstr "Toplam VM"
 
+msgid "Turn on 'Windows Hypervisor Platform' in Windows Features (optionalfeatures.exe) and reboot, or run with TCG software emulation"
+msgstr "Windows Özellikleri'nden (optionalfeatures.exe) 'Windows Hipervizör Platformu'nu açıp yeniden başlatın veya TCG yazılım öykünmesi ile çalıştırın"
+
 msgid "UEFI"
 msgstr "UEFI"
 

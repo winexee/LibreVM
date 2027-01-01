@@ -257,11 +257,92 @@ impl VmLock {
     }
 }
 
-/// Stub implementation for non-Unix platforms
-#[cfg(not(unix))]
+/// Windows VM-level lock using Win32 `LockFileEx` (`LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY`).
+/// Automatically released by the OS when the guard is dropped or the owning process exits/crashes.
+#[cfg(windows)]
+pub struct VmLock {
+    _file: fs::File,
+}
+
+#[cfg(windows)]
+impl VmLock {
+    pub fn acquire(storage: &StoragePaths, vm_id: &str) -> Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+
+        const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            event: *mut core::ffi::c_void,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LockFileEx(
+                file: *mut core::ffi::c_void,
+                flags: u32,
+                reserved: u32,
+                bytes_low: u32,
+                bytes_high: u32,
+                overlapped: *mut Overlapped,
+            ) -> i32;
+        }
+
+        StoragePaths::validate_vm_id(vm_id)?;
+        let locks_dir = storage.locks_dir();
+        StoragePaths::create_secure_dir_under(&locks_dir, &storage.data_dir)?;
+        let lock_path = locks_dir.join(format!("{}.lock", vm_id));
+        StoragePaths::validate_no_symlinks_under(&lock_path, &storage.data_dir)?;
+
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .context("Failed to open Windows lock file")?;
+
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event: std::ptr::null_mut(),
+        };
+
+        // SAFETY: `lock_file` provides a valid OS file handle and `overlapped` is valid for the call.
+        let ok = unsafe {
+            LockFileEx(
+                lock_file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            anyhow::bail!(
+                "Failed to acquire VM lock - another operation may be in progress: {}",
+                err
+            );
+        }
+
+        Ok(Self { _file: lock_file })
+    }
+}
+
+/// Fallback implementation for other non-Unix, non-Windows platforms
+#[cfg(not(any(unix, windows)))]
 pub struct VmLock;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl VmLock {
     pub fn acquire(_storage: &StoragePaths, vm_id: &str) -> Result<Self> {
         StoragePaths::validate_vm_id(vm_id)?;

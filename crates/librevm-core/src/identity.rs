@@ -7,8 +7,22 @@ use std::fs;
 use std::io::Write;
 #[cfg(target_family = "unix")]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn new_hidden_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -152,7 +166,7 @@ pub fn generate_seed_iso(
     let mut last_error = None;
 
     if let Some(xorriso) = xorriso_path {
-        let output = Command::new(xorriso)
+        let output = new_hidden_command(xorriso)
             .args([
                 "-as",
                 "mkisofs",
@@ -182,7 +196,7 @@ pub fn generate_seed_iso(
     }
 
     if let Some(genisoimage) = genisoimage_path {
-        let output = Command::new(genisoimage)
+        let output = new_hidden_command(genisoimage)
             .args([
                 "-output",
                 staging_iso_str,
