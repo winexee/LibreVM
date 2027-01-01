@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import ast
+import ctypes
 import gettext
 import io
 import os
@@ -1920,7 +1921,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.set_default_size(1200, 800)
         self.set_title(_("LibreVM"))
 
-        self.state = LibreVMState()
+        self.state = LibreVMState(
+            core_binary=os.environ.get("LIBREVM_CORE_BIN") or "librevm-core"
+        )
         self.state.add_callback(self._on_state_changed)
         self._current_detail_vm_id: Optional[str] = None
         self._navigator_collapsed: bool = False
@@ -4749,7 +4752,17 @@ class LibreVMApp(Adw.Application):
         window.present()
 
 
+def _set_windows_app_user_model_id() -> None:
+    """Set explicit Windows AppUserModelID for proper taskbar icon & grouping."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("winexee.LibreVM")
+        except Exception:
+            pass
+
+
 def main() -> int:
+    _set_windows_app_user_model_id()
     # Load saved user language preference (or system locale) BEFORE constructing any widgets
     setup_gettext(resolve_startup_language())
     app = LibreVMApp()

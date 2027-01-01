@@ -141,13 +141,22 @@ jobs:
             mingw-w64-ucrt-x86_64-librsvg
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
 
-      - name: Build Rust release binary
+      - name: Build Rust release binaries
         shell: pwsh
         run: |
           if (Test-Path Cargo.lock) {
             cargo build --release --locked --workspace
           } else {
             cargo build --release --workspace
+          }
+          foreach ($req in @(
+            "target\release\librevm-core.exe",
+            "target\release\librevm.exe",
+            "packaging\windows\librevm.ico"
+          )) {
+            if (-not (Test-Path $req)) {
+              throw "Required Windows release artifact missing: $req"
+            }
           }
 
       - name: Stage minimal UCRT64 GTK4/Libadwaita runtime

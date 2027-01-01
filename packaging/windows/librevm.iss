@@ -30,7 +30,9 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequiredOverridesAllowed=dialog
+SetupIconFile=librevm.ico
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
+UninstallDisplayIcon={app}\librevm.exe
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -40,8 +42,10 @@ Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; Rust core binary and Windows launcher
+; Rust core binary, windowless Windows GUI launcher, icon, and CLI launcher
 Source: "..\..\target\release\librevm-core.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\release\librevm.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "librevm.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "librevm.cmd"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Python GTK4/Libadwaita GUI modules and icon
@@ -63,13 +67,13 @@ Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.tr.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\librevm.cmd"; Parameters: "--gui"; WorkingDir: "{app}"
-Name: "{group}\{#MyAppName} CLI"; Filename: "{sys}\cmd.exe"; Parameters: "/k """"{app}\librevm.cmd"" --help"""; WorkingDir: "{app}"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\librevm.exe"; WorkingDir: "{app}"; IconFilename: "{app}\librevm.ico"
+Name: "{group}\{#MyAppName} CLI"; Filename: "{sys}\cmd.exe"; Parameters: "/k """"{app}\librevm.cmd"" --help"""; WorkingDir: "{app}"; IconFilename: "{app}\librevm.ico"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\librevm.cmd"; Parameters: "--gui"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\librevm.exe"; WorkingDir: "{app}"; IconFilename: "{app}\librevm.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\librevm.cmd"; Parameters: "--gui"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent unchecked
+Filename: "{app}\librevm.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent unchecked
 
 [Code]
 function HasGtk4Runtime(): Boolean;
