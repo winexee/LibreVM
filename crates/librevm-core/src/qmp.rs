@@ -139,8 +139,29 @@ impl QmpClient {
     }
 
     pub async fn execute(&mut self, command: &str) -> Result<serde_json::Value> {
+        self.execute_with_args(command, None).await
+    }
+
+    pub async fn execute_with_args(
+        &mut self,
+        command: &str,
+        arguments: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
         let id = next_qmp_id();
-        let payload = format!("{{\"execute\":\"{command}\",\"id\":{id}}}\n");
+        let body = match arguments {
+            Some(args) => serde_json::json!({
+                "execute": command,
+                "arguments": args,
+                "id": id,
+            }),
+            None => serde_json::json!({
+                "execute": command,
+                "id": id,
+            }),
+        };
+        let mut payload =
+            serde_json::to_string(&body).context("Failed to serialize QMP command")?;
+        payload.push('\n');
         self.writer
             .write_all(payload.as_bytes())
             .await
@@ -203,6 +224,29 @@ impl QmpClient {
 
     pub async fn system_reset(&mut self) -> Result<()> {
         let _ = self.execute("system_reset").await?;
+        Ok(())
+    }
+
+    pub async fn pause(&mut self) -> Result<()> {
+        let _ = self.execute("stop").await?;
+        Ok(())
+    }
+
+    pub async fn resume(&mut self) -> Result<()> {
+        let _ = self.execute("cont").await?;
+        Ok(())
+    }
+
+    pub async fn set_link(&mut self, name: &str, up: bool) -> Result<()> {
+        let _ = self
+            .execute_with_args(
+                "set_link",
+                Some(serde_json::json!({
+                    "name": name,
+                    "up": up,
+                })),
+            )
+            .await?;
         Ok(())
     }
 

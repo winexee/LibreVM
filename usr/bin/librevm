@@ -27,6 +27,9 @@ Commands (CLI mode; --id accepts a VM UUID or unique exact VM name):
     start           Start a virtual machine
     stop            Stop a virtual machine
     reboot          Reboot a running virtual machine
+    pause           Pause a running virtual machine
+    resume          Resume a paused virtual machine
+    set-link        Connect or disconnect the virtual network cable (--up / --down)
     update          Update stopped VM hardware settings
     delete          Delete a virtual machine
     snapshot        Manage snapshots

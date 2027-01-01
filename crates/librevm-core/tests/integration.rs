@@ -6,7 +6,9 @@ use librevm_core::{
         select_accelerator_for_platform_with_options, validate_start_prerequisites, DisplayInfo,
     },
     identity::{generate_cloud_init_data, generate_password_hash},
-    model::{FirmwareType, IdentityProfile, NetworkMode, VmConfig, VmState, VmUpdateSpec},
+    model::{
+        BootDevice, FirmwareType, IdentityProfile, NetworkMode, VmConfig, VmState, VmUpdateSpec,
+    },
     qmp::{QmpClient, QmpEndpoint},
     storage::{atomic_write, check_path_safety, StoragePaths, VmLock},
     sys::{HostInfo, QemuVersion, WindowsDisplayBackend},
@@ -41,6 +43,8 @@ fn make_test_vm(id: &str) -> VmConfig {
         disk_size_gb: 20,
         network_mode: NetworkMode::UserNat,
         firmware: FirmwareType::BIOS,
+        boot_order: vec![BootDevice::Cdrom, BootDevice::Disk],
+        link_up: true,
         iso_path: None,
         identity: IdentityProfile::default(),
         created_at: now,
@@ -536,14 +540,38 @@ fn test_build_qemu_args_cdrom_raw_and_drive_comma_escaping() {
     )
     .unwrap();
 
-    // -cdrom must preserve raw path with ',', '=', '@' unescaped
-    let cdrom = find_flag_value(&args.args, "-cdrom").expect("-cdrom must be present");
-    assert_eq!(cdrom, iso_path.to_string_lossy().as_ref());
-    assert!(cdrom.contains("ubuntu,24=04@amd64.iso"));
-    assert!(!cdrom.contains(",,"));
-
-    // -drive must escape ',' as ',,'
+    // CD-ROM uses -drive id=cd0 with comma-escaped file + -device ide-cd,drive=cd0,bootindex=1
     let drives = find_all_flag_values(&args.args, "-drive");
+    let cd_drive = drives
+        .iter()
+        .find(|d| d.contains("id=cd0") && d.contains("media=cdrom"))
+        .expect("cd0 -drive must be present");
+    let expected_iso_escaped = iso_path.to_string_lossy().replace(',', ",,");
+    assert!(
+        cd_drive.contains(&expected_iso_escaped),
+        "expected comma-escaped ISO path '{}' in '{}'",
+        expected_iso_escaped,
+        cd_drive
+    );
+    assert!(cd_drive.contains("ubuntu,,24=04@amd64.iso"));
+
+    let devices = find_all_flag_values(&args.args, "-device");
+    assert!(
+        devices
+            .iter()
+            .any(|d| d.contains("ide-cd") && d.contains("drive=cd0") && d.contains("bootindex=1")),
+        "expected ide-cd device with bootindex=1, got {:?}",
+        devices
+    );
+    assert!(
+        devices.iter().any(|d| d.contains("virtio-blk-pci")
+            && d.contains("drive=hd0")
+            && d.contains("bootindex=2")),
+        "expected virtio-blk-pci device with bootindex=2, got {:?}",
+        devices
+    );
+
+    // -drive for qcow2 disk must escape ',' as ',,'
     let disk_drive = drives
         .iter()
         .find(|d| d.contains("format=qcow2"))
@@ -853,6 +881,8 @@ fn test_cloud_init_generation() {
         disk_size_gb: 20,
         network_mode: NetworkMode::UserNat,
         firmware: FirmwareType::UEFI,
+        boot_order: vec![BootDevice::Cdrom, BootDevice::Disk],
+        link_up: true,
         iso_path: None,
         identity: IdentityProfile {
             username: "testuser".to_string(),
@@ -1815,4 +1845,228 @@ authorized_keys = []
         .expect("storage_free_gb should be populated for temp storage path");
     assert!(free_bytes > 0);
     assert!(free_gb > 0.0);
+}
+
+#[tokio::test]
+async fn test_qmp_pause_resume_and_set_link_commands() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut seen_cmds: Vec<(String, Option<serde_json::Value>)> = Vec::new();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        w.write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            let cmd = req["execute"].as_str().unwrap_or("").to_string();
+            let id = req["id"].as_u64().unwrap_or(0);
+            seen_cmds.push((cmd.clone(), req.get("arguments").cloned()));
+            let resp = serde_json::json!({ "return": {}, "id": id });
+            w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+            line.clear();
+        }
+        seen_cmds
+    });
+
+    let mut client = QmpClient::connect(&QmpEndpoint::Tcp(addr)).await.unwrap();
+    client.pause().await.unwrap();
+    client.resume().await.unwrap();
+    client.set_link("nic0", false).await.unwrap();
+    client.set_link("nic0", true).await.unwrap();
+    drop(client);
+
+    let seen = server.await.unwrap();
+    assert_eq!(seen[0].0, "qmp_capabilities");
+    assert_eq!(seen[1].0, "stop");
+    assert_eq!(seen[2].0, "cont");
+    assert_eq!(seen[3].0, "set_link");
+    assert_eq!(
+        seen[3].1,
+        Some(serde_json::json!({ "name": "nic0", "up": false }))
+    );
+    assert_eq!(seen[4].0, "set_link");
+    assert_eq!(
+        seen[4].1,
+        Some(serde_json::json!({ "name": "nic0", "up": true }))
+    );
+}
+
+#[test]
+fn test_deterministic_boot_order_args_and_duplicate_rejection() {
+    let temp = TempDir::new().unwrap();
+    let storage = make_storage(&temp);
+
+    // Duplicate boot devices must be rejected
+    assert!(BootDevice::parse_list("disk,cdrom,disk").is_err());
+    assert!(BootDevice::parse_list("").is_err());
+    assert!(BootDevice::parse_list("floppy").is_err());
+
+    let iso_path = temp.path().join("boot.iso");
+    fs::write(&iso_path, b"iso").unwrap();
+
+    let mut vm = make_test_vm("boot-order-vm");
+    vm.iso_path = Some(iso_path);
+    vm.boot_order = BootDevice::parse_list("disk,cdrom,network").unwrap();
+    vm.save(&storage).unwrap();
+
+    let host_info = make_host_info(false, false, vec![], vec![]);
+    let args = build_qemu_args_with_options(&vm, &storage, &host_info, true, false, None).unwrap();
+    let devices = find_all_flag_values(&args.args, "-device");
+
+    assert!(devices
+        .iter()
+        .any(|d| d.contains("virtio-blk-pci,drive=hd0,bootindex=1")));
+    assert!(devices
+        .iter()
+        .any(|d| d.contains("ide-cd,drive=cd0,bootindex=2")));
+    assert!(devices.iter().any(|d| d.contains("virtio-net-pci")
+        && d.contains("id=nic0")
+        && d.contains("bootindex=3")));
+}
+
+#[test]
+fn test_paused_vm_blocks_update_delete_and_snapshot_while_set_link_works() {
+    let temp = TempDir::new().unwrap();
+    let storage = cli_storage(&temp);
+
+    let mut vm = make_test_vm("paused-vm-1");
+    vm.name = "Paused Target".to_string();
+    vm.save(&storage).unwrap();
+
+    #[cfg(unix)]
+    let _server_handle = {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let qmp_path = vm.qmp_socket_path(&storage);
+        let listener = UnixListener::bind(&qmp_path).unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                if let Ok((stream, _)) = listener.accept() {
+                    let mut writer = stream.try_clone().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let _ = writer.write_all(b"{\"QMP\":{\"version\":{}}}\n");
+                    let _ = writer.flush();
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line.contains("query-status") {
+                            let _ = writer.write_all(b"{\"return\":{\"status\":\"paused\"}}\n");
+                        } else {
+                            let _ = writer.write_all(b"{\"return\":{}}\n");
+                        }
+                        let _ = writer.flush();
+                        line.clear();
+                    }
+                }
+            }
+        })
+    };
+
+    #[cfg(not(unix))]
+    let _server_handle = {
+        use librevm_core::qmp::write_qmp_tcp_info;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        write_qmp_tcp_info(&vm.qmp_tcp_path(&storage), port).unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                if let Ok((stream, _)) = listener.accept() {
+                    let mut writer = stream.try_clone().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let _ = writer.write_all(b"{\"QMP\":{\"version\":{}}}\n");
+                    let _ = writer.flush();
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line.contains("query-status") {
+                            let _ = writer.write_all(b"{\"return\":{\"status\":\"paused\"}}\n");
+                        } else {
+                            let _ = writer.write_all(b"{\"return\":{}}\n");
+                        }
+                        let _ = writer.flush();
+                        line.clear();
+                    }
+                }
+            }
+        })
+    };
+
+    // 1. Update must reject paused VM
+    let upd = cli_command(&temp)
+        .args(["--json", "update", "--id", "Paused Target", "--vcpus", "4"])
+        .output()
+        .unwrap();
+    assert!(!upd.status.success());
+    assert!(String::from_utf8_lossy(&upd.stderr)
+        .to_lowercase()
+        .contains("paused"));
+
+    // 2. Delete must reject paused VM
+    let del = cli_command(&temp)
+        .args(["--json", "delete", "--id", "Paused Target"])
+        .output()
+        .unwrap();
+    assert!(!del.status.success());
+    assert!(String::from_utf8_lossy(&del.stderr)
+        .to_lowercase()
+        .contains("paused"));
+
+    // 3. Snapshot create must reject paused VM (if qemu-img is present)
+    if which::which("qemu-img").is_ok() {
+        let snap = cli_command(&temp)
+            .args([
+                "--json",
+                "snapshot",
+                "--id",
+                "Paused Target",
+                "create",
+                "--name",
+                "snap1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!snap.status.success());
+        assert!(String::from_utf8_lossy(&snap.stderr)
+            .to_lowercase()
+            .contains("paused"));
+    }
+
+    // 4. Live set-link --down succeeds on active/paused VM and persists link_up=false
+    let link_out = cli_command(&temp)
+        .args(["--json", "set-link", "--id", "Paused Target", "--down"])
+        .output()
+        .unwrap();
+    assert!(
+        link_out.status.success(),
+        "set-link failed: {}",
+        String::from_utf8_lossy(&link_out.stderr)
+    );
+    let link_json: serde_json::Value = serde_json::from_slice(&link_out.stdout).unwrap();
+    assert_eq!(link_json["link_up"], false);
+    assert_eq!(link_json["live_applied"], true);
+    assert!(!VmConfig::load(&storage, &vm.id).unwrap().link_up);
+
+    // 5. Resume succeeds via QMP
+    let res_out = cli_command(&temp)
+        .args(["--json", "resume", "--id", "Paused Target"])
+        .output()
+        .unwrap();
+    assert!(
+        res_out.status.success(),
+        "resume failed: {}",
+        String::from_utf8_lossy(&res_out.stderr)
+    );
 }

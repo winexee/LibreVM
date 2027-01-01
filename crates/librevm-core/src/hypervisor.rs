@@ -1,4 +1,4 @@
-use crate::model::{FirmwareType, NetworkMode, VmConfig, VmState};
+use crate::model::{BootDevice, FirmwareType, NetworkMode, VmConfig, VmState};
 use crate::qmp::{
     read_qmp_tcp_info, resolve_qmp_endpoint, write_qmp_tcp_info, QmpClient, QmpEndpoint,
 };
@@ -506,6 +506,33 @@ impl QemuProcess {
         Ok(())
     }
 
+    pub async fn pause(&self) -> Result<()> {
+        let Some(ep) = self.active_qmp_endpoint() else {
+            anyhow::bail!("VM is not running or QMP endpoint is unavailable");
+        };
+        let mut qmp = QmpClient::connect(&ep).await?;
+        qmp.pause().await?;
+        Ok(())
+    }
+
+    pub async fn resume(&self) -> Result<()> {
+        let Some(ep) = self.active_qmp_endpoint() else {
+            anyhow::bail!("VM is not running or QMP endpoint is unavailable");
+        };
+        let mut qmp = QmpClient::connect(&ep).await?;
+        qmp.resume().await?;
+        Ok(())
+    }
+
+    pub async fn set_link(&self, device_name: &str, up: bool) -> Result<()> {
+        let Some(ep) = self.active_qmp_endpoint() else {
+            anyhow::bail!("VM is not running or QMP endpoint is unavailable");
+        };
+        let mut qmp = QmpClient::connect(&ep).await?;
+        qmp.set_link(device_name, up).await?;
+        Ok(())
+    }
+
     pub async fn force_kill(&self) -> Result<()> {
         if let Some(ep) = self.active_qmp_endpoint() {
             if let Ok(mut qmp) = QmpClient::connect(&ep).await {
@@ -912,12 +939,30 @@ pub fn build_qemu_args_with_version_and_options(
         }
     }
 
-    // Disk
+    let effective_boot_order: Vec<BootDevice> = if config.boot_order.is_empty() {
+        vec![BootDevice::Cdrom, BootDevice::Disk]
+    } else {
+        config.boot_order.clone()
+    };
+    let boot_index = |dev: BootDevice| -> Option<usize> {
+        effective_boot_order
+            .iter()
+            .position(|&d| d == dev)
+            .map(|idx| idx + 1)
+    };
+
+    // Disk (explicit virtio-blk-pci with deterministic bootindex)
     args.push("-drive".to_string());
     args.push(format!(
-        "if=virtio,format=qcow2,file={}",
+        "id=hd0,if=none,format=qcow2,file={}",
         qemu_escape(&disk_path.to_string_lossy())
     ));
+    let mut disk_dev = "virtio-blk-pci,drive=hd0".to_string();
+    if let Some(idx) = boot_index(BootDevice::Disk) {
+        disk_dev.push_str(&format!(",bootindex={idx}"));
+    }
+    args.push("-device".to_string());
+    args.push(disk_dev);
 
     // Seed ISO (cloud-init)
     if seed_iso.exists() {
@@ -928,17 +973,32 @@ pub fn build_qemu_args_with_version_and_options(
         ));
     }
 
-    // ISO (if provided) - raw path option, do NOT apply qemu_escape
+    // ISO (CD-ROM with deterministic bootindex; q35 AHCI/IDE bus compatible)
     if let Some(iso) = &config.iso_path {
-        args.push("-cdrom".to_string());
-        args.push(iso.to_string_lossy().to_string());
+        args.push("-drive".to_string());
+        args.push(format!(
+            "id=cd0,if=none,media=cdrom,readonly=on,file={}",
+            qemu_escape(&iso.to_string_lossy())
+        ));
+        let mut cd_dev = "ide-cd,drive=cd0".to_string();
+        if let Some(idx) = boot_index(BootDevice::Cdrom) {
+            cd_dev.push_str(&format!(",bootindex={idx}"));
+        }
+        args.push("-device".to_string());
+        args.push(cd_dev);
     }
 
-    // Network
+    // Network (explicit netdev + device id=nic0 for live QMP `set_link` and optional bootindex)
     match config.network_mode {
         NetworkMode::UserNat => {
-            args.push("-nic".to_string());
-            args.push("user,model=virtio-net-pci".to_string());
+            args.push("-netdev".to_string());
+            args.push("user,id=net0".to_string());
+            let mut nic_dev = "virtio-net-pci,netdev=net0,id=nic0".to_string();
+            if let Some(idx) = boot_index(BootDevice::Network) {
+                nic_dev.push_str(&format!(",bootindex={idx}"));
+            }
+            args.push("-device".to_string());
+            args.push(nic_dev);
         }
         NetworkMode::Isolated => {}
     }

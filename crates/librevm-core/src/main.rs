@@ -11,7 +11,10 @@ use librevm_core::{
         QemuProcess,
     },
     identity::{generate_password_hash, generate_seed_iso},
-    model::{FirmwareType, IdentityProfile, NetworkMode, OsType, VmConfig, VmState, VmUpdateSpec},
+    model::{
+        BootDevice, FirmwareType, IdentityProfile, NetworkMode, OsType, VmConfig, VmState,
+        VmUpdateSpec,
+    },
     storage::{StoragePaths, VmLock},
     sys::{find_xorriso_binary, get_kvm_info, HostInfo, QemuVersion},
 };
@@ -55,6 +58,8 @@ enum Commands {
         #[arg(long, default_value = "uefi")]
         firmware: String,
         #[arg(long)]
+        boot_order: Option<String>,
+        #[arg(long)]
         iso_path: Option<PathBuf>,
         #[arg(long, default_value = "user")]
         username: String,
@@ -84,6 +89,25 @@ enum Commands {
         #[arg(long)]
         id: String,
     },
+    #[command(name = "pause")]
+    Pause {
+        #[arg(long)]
+        id: String,
+    },
+    #[command(name = "resume")]
+    Resume {
+        #[arg(long)]
+        id: String,
+    },
+    #[command(name = "set-link")]
+    SetLink {
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value_t = false)]
+        up: bool,
+        #[arg(long, default_value_t = false)]
+        down: bool,
+    },
     #[command(name = "delete")]
     Delete {
         #[arg(long)]
@@ -107,6 +131,8 @@ enum Commands {
         firmware: Option<String>,
         #[arg(long)]
         network_mode: Option<String>,
+        #[arg(long)]
+        boot_order: Option<String>,
         #[arg(long, alias = "iso-path")]
         iso: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
@@ -219,6 +245,8 @@ fn vm_to_json(vm: &VmConfig, status: VmState) -> serde_json::Value {
         "disk_size_gb": vm.disk_size_gb,
         "network_mode": vm.network_mode,
         "firmware": vm.firmware,
+        "boot_order": vm.boot_order,
+        "link_up": vm.link_up,
         "iso_path": vm.iso_path,
         "identity": {
             "username": vm.identity.username,
@@ -303,6 +331,7 @@ async fn main() -> Result<()> {
             disk_size_gb,
             network_mode,
             firmware,
+            boot_order,
             iso_path,
             username,
             password_stdin,
@@ -326,6 +355,10 @@ async fn main() -> Result<()> {
                 "bios" => FirmwareType::BIOS,
                 _ => FirmwareType::UEFI,
             };
+            let parsed_boot_order = boot_order
+                .as_deref()
+                .map(BootDevice::parse_list)
+                .transpose()?;
 
             let password = if password_stdin {
                 let mut buffer = String::new();
@@ -353,6 +386,9 @@ async fn main() -> Result<()> {
             vm.disk_size_gb = disk_size_gb;
             vm.network_mode = network_mode;
             vm.firmware = firmware;
+            if let Some(order) = parsed_boot_order {
+                vm.boot_order = order;
+            }
             vm.iso_path = iso_path;
             vm.identity = IdentityProfile {
                 username,
@@ -427,6 +463,9 @@ async fn main() -> Result<()> {
                     qemu_args.qmp_tcp_port,
                 )
                 .await?;
+            if vm.network_mode == NetworkMode::UserNat && !vm.link_up {
+                let _ = process.set_link("nic0", false).await;
+            }
             vm.last_state = Some(VmState::Running);
             vm.updated_at = Utc::now();
             vm.save(&storage)?;
@@ -472,6 +511,79 @@ async fn main() -> Result<()> {
             vm.save(&storage)?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
+        Commands::Pause { id } => {
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
+            let _lock = VmLock::acquire(&storage, &resolved_id)?;
+
+            let mut vm = VmConfig::load(&storage, &resolved_id)?;
+            let qmp_socket = vm.qmp_socket_path(&storage);
+            let pid_path = vm.pid_path(&storage);
+            let process = QemuProcess::new(qmp_socket, pid_path, resolved_id);
+            process.pause().await?;
+            vm.last_state = Some(VmState::Paused);
+            vm.updated_at = Utc::now();
+            vm.save(&storage)?;
+            println!(
+                "{}",
+                serde_json::to_string(&json!({ "success": true, "status": "paused" }))?
+            );
+        }
+        Commands::Resume { id } => {
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
+            let _lock = VmLock::acquire(&storage, &resolved_id)?;
+
+            let mut vm = VmConfig::load(&storage, &resolved_id)?;
+            let qmp_socket = vm.qmp_socket_path(&storage);
+            let pid_path = vm.pid_path(&storage);
+            let process = QemuProcess::new(qmp_socket, pid_path, resolved_id);
+            process.resume().await?;
+            vm.last_state = Some(VmState::Running);
+            vm.updated_at = Utc::now();
+            vm.save(&storage)?;
+            println!(
+                "{}",
+                serde_json::to_string(&json!({ "success": true, "status": "running" }))?
+            );
+        }
+        Commands::SetLink { id, up, down } => {
+            if up == down {
+                anyhow::bail!("Specify exactly one of --up or --down");
+            }
+            let target_up = up;
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
+            let _lock = VmLock::acquire(&storage, &resolved_id)?;
+
+            let mut vm = VmConfig::load(&storage, &resolved_id)?;
+            if vm.network_mode == NetworkMode::Isolated {
+                anyhow::bail!(
+                    "Cannot change NIC link state on isolated VM '{}' (no network adapter attached)",
+                    vm.name
+                );
+            }
+
+            let qmp_socket = vm.qmp_socket_path(&storage);
+            let pid_path = vm.pid_path(&storage);
+            let process = QemuProcess::new(qmp_socket, pid_path, resolved_id);
+            let status = process.query_status().await?;
+            let live_applied = if matches!(status, VmState::Running | VmState::Paused) {
+                process.set_link("nic0", target_up).await?;
+                true
+            } else {
+                false
+            };
+
+            vm.link_up = target_up;
+            vm.updated_at = Utc::now();
+            vm.save(&storage)?;
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "success": true,
+                    "link_up": target_up,
+                    "live_applied": live_applied,
+                }))?
+            );
+        }
         Commands::Delete { id } => {
             let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
             // Acquire VM lock to prevent concurrent operations
@@ -513,6 +625,7 @@ async fn main() -> Result<()> {
             disk_size_gb,
             firmware,
             network_mode,
+            boot_order,
             iso,
             eject_iso,
         } => {
@@ -543,6 +656,10 @@ async fn main() -> Result<()> {
                 .as_deref()
                 .map(NetworkMode::parse)
                 .transpose()?;
+            let parsed_boot_order = boot_order
+                .as_deref()
+                .map(BootDevice::parse_list)
+                .transpose()?;
 
             let spec = VmUpdateSpec {
                 name,
@@ -552,6 +669,8 @@ async fn main() -> Result<()> {
                 disk_size_gb,
                 firmware: parsed_firmware,
                 network_mode: parsed_network,
+                boot_order: parsed_boot_order,
+                link_up: None,
                 iso_path: iso,
                 eject_iso,
             };

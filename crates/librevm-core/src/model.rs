@@ -2,9 +2,60 @@ use crate::storage::StoragePaths;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use uuid::Uuid;
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn default_boot_order() -> Vec<BootDevice> {
+    vec![BootDevice::Cdrom, BootDevice::Disk]
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum BootDevice {
+    Disk,
+    Cdrom,
+    Network,
+}
+
+impl BootDevice {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "disk" | "hd" | "hdd" => Ok(Self::Disk),
+            "cdrom" | "cd" | "iso" => Ok(Self::Cdrom),
+            "network" | "net" | "pxe" => Ok(Self::Network),
+            other => anyhow::bail!(
+                "Invalid boot device '{}'; expected 'disk', 'cdrom', or 'network'",
+                other
+            ),
+        }
+    }
+
+    pub fn parse_list(csv: &str) -> Result<Vec<Self>> {
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        for part in csv.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let dev = Self::parse(trimmed)?;
+            if !seen.insert(dev) {
+                anyhow::bail!("Duplicate boot device in boot order: {:?}", dev);
+            }
+            order.push(dev);
+        }
+        if order.is_empty() {
+            anyhow::bail!("Boot order must specify at least one device (disk, cdrom, network)");
+        }
+        Ok(order)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -57,6 +108,8 @@ pub struct VmUpdateSpec {
     pub disk_size_gb: Option<u64>,
     pub firmware: Option<FirmwareType>,
     pub network_mode: Option<NetworkMode>,
+    pub boot_order: Option<Vec<BootDevice>>,
+    pub link_up: Option<bool>,
     pub iso_path: Option<PathBuf>,
     pub eject_iso: bool,
 }
@@ -104,6 +157,10 @@ pub struct VmConfig {
     pub disk_size_gb: u64,
     pub network_mode: NetworkMode,
     pub firmware: FirmwareType,
+    #[serde(default = "default_boot_order")]
+    pub boot_order: Vec<BootDevice>,
+    #[serde(default = "default_true")]
+    pub link_up: bool,
     pub iso_path: Option<PathBuf>,
     pub identity: IdentityProfile,
     pub created_at: DateTime<Utc>,
@@ -134,6 +191,8 @@ impl Default for VmConfig {
             disk_size_gb: 20,
             network_mode: NetworkMode::UserNat,
             firmware: FirmwareType::UEFI,
+            boot_order: default_boot_order(),
+            link_up: true,
             iso_path: None,
             identity: IdentityProfile::default(),
             created_at: now,
@@ -156,6 +215,8 @@ impl VmConfig {
             disk_size_gb: 20,
             network_mode: NetworkMode::UserNat,
             firmware: FirmwareType::UEFI,
+            boot_order: default_boot_order(),
+            link_up: true,
             iso_path: None,
             identity: IdentityProfile::default(),
             created_at: now,
@@ -182,6 +243,12 @@ impl VmConfig {
         }
         if self.identity.hostname.trim().is_empty() {
             anyhow::bail!("Identity hostname cannot be empty");
+        }
+        let mut seen_boot = HashSet::new();
+        for dev in &self.boot_order {
+            if !seen_boot.insert(*dev) {
+                anyhow::bail!("Duplicate boot device in boot_order: {:?}", dev);
+            }
         }
         Ok(())
     }
@@ -238,6 +305,15 @@ impl VmConfig {
         }
         if let Some(network_mode) = &spec.network_mode {
             updated.network_mode = network_mode.clone();
+        }
+        if let Some(boot_order) = &spec.boot_order {
+            if boot_order.is_empty() {
+                anyhow::bail!("Boot order must specify at least one device (disk, cdrom, network)");
+            }
+            updated.boot_order = boot_order.clone();
+        }
+        if let Some(link_up) = spec.link_up {
+            updated.link_up = link_up;
         }
         if spec.eject_iso {
             updated.iso_path = None;
