@@ -118,6 +118,7 @@ pub fn detect_storage_free_bytes(path: &Path) -> Option<u64> {
 }
 
 #[cfg(unix)]
+#[allow(clippy::useless_conversion)]
 fn detect_storage_free_bytes_os(path: &Path) -> Option<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;

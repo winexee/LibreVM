@@ -974,6 +974,16 @@ class TestLibreVMStateSubprocess(unittest.TestCase):
                 self.assertEqual(vms_json["vms"][0]["iso_path"], "<REDACTED_DIR>/ubuntu-24.04.iso")
                 self.assertEqual(vms_json["vms"][0]["identity"]["username"], "<REDACTED>")
 
+                # Cross-platform basename extraction works for both Windows and POSIX paths
+                self.assertEqual(
+                    librevm_state.redact_vm_dict({"iso_path": "/home/alice/isos/debian-12.iso"})["iso_path"],
+                    "<REDACTED_DIR>/debian-12.iso",
+                )
+                self.assertEqual(
+                    librevm_state.redact_vm_dict({"iso_path": "C:\\Users\\alice\\Downloads\\win11.iso"})["iso_path"],
+                    "<REDACTED_DIR>/win11.iso",
+                )
+
     def test_update_vm_success_eject_and_failure_with_recent_tasks(self):
         self.state.vms = {
             "vm-1": VmConfig(

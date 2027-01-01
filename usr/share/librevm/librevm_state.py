@@ -1710,7 +1710,7 @@ def redact_sensitive_text(text: str) -> str:
             out = out.replace(home_str.replace("\\", "/"), "<HOME>")
     except Exception:
         pass
-    out = re.sub(r"[A-Za-z]:\\Users\\[^\\\s\"']+", r"<HOME>", out)
+    out = re.sub(r"[A-Za-z]:[\\/]Users[\\/][^\\/\s\"']+", r"<HOME>", out)
     out = re.sub(r"/home/[^/\s\"']+", "/home/<USER>", out)
     out = re.sub(r"/Users/[^/\s\"']+", "/Users/<USER>", out)
     out = re.sub(r"\$6\$[^\s\"',]+", "<REDACTED_HASH>", out)
@@ -1718,12 +1718,19 @@ def redact_sensitive_text(text: str) -> str:
     return out
 
 
+def _cross_platform_basename(raw_path: str) -> str:
+    """Extract the final file name regardless of POSIX ('/') or Windows ('\\') separators."""
+    parts = [p for p in re.split(r"[\\/]+", raw_path.strip()) if p]
+    return parts[-1] if parts else ""
+
+
 def redact_vm_dict(vm_dict: Dict[str, Any]) -> Dict[str, Any]:
     """Return a deep-sanitized VM dict safe for diagnostics export."""
     cleaned = dict(vm_dict)
     iso = cleaned.get("iso_path")
     if isinstance(iso, str) and iso.strip():
-        cleaned["iso_path"] = f"<REDACTED_DIR>/{Path(iso).name}"
+        basename = _cross_platform_basename(iso)
+        cleaned["iso_path"] = f"<REDACTED_DIR>/{basename}" if basename else "<REDACTED_DIR>"
 
     ident = cleaned.get("identity")
     if isinstance(ident, dict):
