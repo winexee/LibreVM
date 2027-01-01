@@ -390,13 +390,15 @@ class LibreVMState:
         timeout: int = 30,
     ) -> Dict[str, Any]:
         try:
-            result = subprocess.run(
-                [self.core_binary] + args,
-                input=stdin_input,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
+            run_kwargs: Dict[str, Any] = {
+                "input": stdin_input,
+                "capture_output": True,
+                "text": True,
+                "timeout": timeout,
+            }
+            if sys.platform == "win32":
+                run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            result = subprocess.run([self.core_binary] + args, **run_kwargs)
             if result.returncode != 0:
                 stderr = (result.stderr or result.stdout or f"exit code {result.returncode}").strip()
                 raise RuntimeError(f"Command failed: {stderr}")

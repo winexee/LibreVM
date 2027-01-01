@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import gettext
 import locale
+import os
 import sys
 import threading
 from pathlib import Path
@@ -208,8 +209,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.lang_combo.add_css_class("esxi-lang-combo")
         self.lang_combo.append("en", "EN")
         self.lang_combo.append("tr", "TR")
-        current_locale = (locale.getlocale()[0] or "en")[:2].lower()
-        self.lang_combo.set_active_id(current_locale if current_locale in ("en", "tr") else "en")
+        raw_locale = (locale.getlocale()[0] or "en").lower()
+        current_locale = "tr" if raw_locale.startswith(("tr", "turkish")) else "en"
+        self.lang_combo.set_active_id(current_locale)
         self.lang_combo.set_tooltip_text(_("Language"))
         self.lang_combo.connect("changed", self._on_language_changed)
         bar.append(self.lang_combo)
@@ -2850,12 +2852,20 @@ _translator: gettext.NullTranslations = gettext.NullTranslations()
 
 def _find_locale_dir(lang: Optional[str] = None) -> Optional[str]:
     """Locate a compiled gettext locale directory."""
-    candidates = [
-        Path(__file__).parent.parent.parent / "po" / "locale",
-        Path(__file__).parent / "locale",
-        Path("/opt/librevm/share/locale"),
-        Path("/usr/share/locale"),
-    ]
+    candidates: List[Path] = []
+    env_locale_dir = os.environ.get("LIBREVM_LOCALE_DIR")
+    if env_locale_dir:
+        candidates.append(Path(env_locale_dir))
+    here = Path(__file__).resolve().parent
+    candidates.extend(
+        [
+            here.parent / "locale",
+            here.parent.parent / "po" / "locale",
+            here / "locale",
+            Path("/opt/librevm/share/locale"),
+            Path("/usr/share/locale"),
+        ]
+    )
     languages = [lang] if lang else None
     for candidate in candidates:
         if candidate.is_dir():

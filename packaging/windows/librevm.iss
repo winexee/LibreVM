@@ -66,4 +66,27 @@ Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\librevm.cmd"; Parameters: "--gui"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\librevm.cmd"; Parameters: "--gui"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent unchecked
+Filename: "{app}\librevm.cmd"; Parameters: "--gui"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent unchecked
+
+[Code]
+function HasMsysGtk4Runtime(): Boolean;
+begin
+  Result :=
+    (FileExists('C:\msys64\ucrt64\bin\python.exe') and
+     FileExists('C:\msys64\ucrt64\lib\girepository-1.0\Adw-1.typelib')) or
+    (FileExists('C:\msys64\mingw64\bin\python.exe') and
+     FileExists('C:\msys64\mingw64\lib\girepository-1.0\Adw-1.typelib'));
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and (not HasMsysGtk4Runtime()) then
+  begin
+    WizardForm.FinishedLabel.Caption :=
+      WizardForm.FinishedLabel.Caption + #13#10#13#10 +
+      'Note: GTK4/Libadwaita (PyGObject) was not detected under C:\msys64. ' +
+      'CLI mode ("LibreVM CLI") works immediately. To launch the graphical UI, ' +
+      'install MSYS2 (https://www.msys2.org/) and run in MSYS2 UCRT64:' + #13#10 +
+      'pacman -S --needed mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-gobject mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-libadwaita';
+  end;
+end;
