@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Unit tests for LibreVM state management"""
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -23,12 +25,19 @@ try:
         IdentityProfile,
         HostInfo,
         TaskRecord,
+        detect_system_language,
         format_duration,
         get_host_label,
         get_host_uptime_seconds,
         get_host_user,
         get_hostname,
+        get_settings_path,
         get_storage_usage,
+        load_settings,
+        normalize_language_code,
+        normalize_theme,
+        resolve_startup_language,
+        save_settings,
     )
     STATE_AVAILABLE = True
 except ImportError:
@@ -747,6 +756,225 @@ class TestLibreVMStateSubprocess(unittest.TestCase):
 
         self.assertFalse(opened)
         mock_popen.assert_not_called()
+
+    def test_create_vm_passwordless_sudo_opt_in_only(self):
+        with patch("librevm_state.subprocess.run") as mock_run, patch.object(
+            self.state, "refresh_vms"
+        ):
+            mock_run.return_value = _make_completed_process(stdout=json.dumps({"id": "vm-1"}))
+            self.state.create_vm(name="Default Sudo")
+            default_cmd = mock_run.call_args.args[0]
+            self.assertNotIn("--passwordless-sudo", default_cmd)
+
+            self.state.create_vm(name="Opt-In Sudo", passwordless_sudo=True)
+            optin_cmd = mock_run.call_args.args[0]
+            self.assertIn("--passwordless-sudo", optin_cmd)
+
+    def test_update_vm_success_eject_and_failure_with_recent_tasks(self):
+        self.state.vms = {
+            "vm-1": VmConfig(
+                id="vm-1",
+                name="App Server",
+                vcpus=2,
+                memory_mb=2048,
+                disk_size_gb=20,
+                firmware=FirmwareType.UEFI,
+                iso_path="/isos/old.iso",
+                status=VmStatus.STOPPED,
+            )
+        }
+
+        # 1. Success update with vCPU, RAM, disk grow, firmware, and ISO attach
+        updated_payload = {
+            "success": True,
+            "vm": {
+                "id": "vm-1",
+                "name": "App Server",
+                "os_type": "linux",
+                "vcpus": 4,
+                "memory_mb": 4096,
+                "disk_size_gb": 40,
+                "network_mode": "user-nat",
+                "firmware": "bios",
+                "iso_path": "/isos/new.iso",
+                "identity": {"username": "user", "hostname": "librevm", "authorized_keys": []},
+                "status": "stopped",
+                "created_at": "2026-12-01T10:00:00Z",
+                "updated_at": "2027-01-01T12:00:00Z",
+            },
+        }
+        done = threading.Event()
+        res = {}
+
+        def on_done(ok, err):
+            res["ok"] = ok
+            res["err"] = err
+            done.set()
+
+        with patch("librevm_state.subprocess.run") as mock_run:
+            mock_run.return_value = _make_completed_process(stdout=json.dumps(updated_payload))
+            self.state.update_vm(
+                "vm-1",
+                vcpus=4,
+                memory_mb=4096,
+                disk_size_gb=40,
+                firmware=FirmwareType.BIOS,
+                iso_path="/isos/new.iso",
+                callback=on_done,
+            )
+            self.assertTrue(done.wait(timeout=5))
+
+        self.assertTrue(res["ok"])
+        self.assertIsNone(res["err"])
+        cmd = mock_run.call_args.args[0]
+        self.assertEqual(
+            cmd,
+            [
+                "/usr/bin/librevm-core",
+                "update",
+                "--id",
+                "vm-1",
+                "--vcpus",
+                "4",
+                "--memory-mb",
+                "4096",
+                "--disk-size-gb",
+                "40",
+                "--firmware",
+                "bios",
+                "--iso",
+                "/isos/new.iso",
+            ],
+        )
+        self.assertGreaterEqual(mock_run.call_args.kwargs["timeout"], 60)
+
+        vm = self.state.get_vm("vm-1")
+        self.assertEqual(vm.vcpus, 4)
+        self.assertEqual(vm.memory_mb, 4096)
+        self.assertEqual(vm.disk_size_gb, 40)
+        self.assertEqual(vm.firmware, FirmwareType.BIOS)
+        self.assertEqual(vm.iso_path, "/isos/new.iso")
+
+        task = self.state.get_recent_tasks()[0]
+        self.assertEqual(task.task, "Update VM")
+        self.assertEqual(task.target, "App Server")
+        self.assertEqual(task.status, "succeeded")
+
+        # 2. Eject ISO
+        done_eject = threading.Event()
+        with patch("librevm_state.subprocess.run") as mock_run:
+            mock_run.return_value = _make_completed_process(stdout=json.dumps({"success": True}))
+            self.state.update_vm("vm-1", eject_iso=True, callback=lambda _ok, _err: done_eject.set())
+            self.assertTrue(done_eject.wait(timeout=5))
+        self.assertIn("--eject-iso", mock_run.call_args.args[0])
+        self.assertIsNone(self.state.get_vm("vm-1").iso_path)
+
+        # 3. Failure (e.g. running VM / disk shrink rejected)
+        done_fail = threading.Event()
+        fail_res = {}
+
+        def on_fail(ok, err):
+            fail_res["ok"] = ok
+            fail_res["err"] = err
+            done_fail.set()
+
+        with patch("librevm_state.subprocess.run") as mock_run:
+            mock_run.return_value = _make_completed_process(
+                stderr="VM is running; shut it down first", returncode=1
+            )
+            self.state.update_vm("vm-1", vcpus=8, callback=on_fail)
+            self.assertTrue(done_fail.wait(timeout=5))
+
+        self.assertFalse(fail_res["ok"])
+        self.assertIn("shut it down first", fail_res["err"])
+        fail_task = self.state.get_recent_tasks()[0]
+        self.assertEqual(fail_task.task, "Update VM")
+        self.assertEqual(fail_task.status, "failed")
+
+
+@unittest.skipUnless(STATE_AVAILABLE, "librevm_state not available")
+class TestSettingsAndStartupLocale(unittest.TestCase):
+    def test_normalize_language_and_theme(self):
+        self.assertEqual(normalize_language_code("tr"), "tr")
+        self.assertEqual(normalize_language_code("tr_TR.UTF-8"), "tr")
+        self.assertEqual(normalize_language_code("Turkish_Türkiye"), "tr")
+        self.assertEqual(normalize_language_code("Turkish_Turkey.1254"), "tr")
+        self.assertEqual(normalize_language_code("en_US.UTF-8"), "en")
+        self.assertEqual(normalize_language_code("English_United States"), "en")
+        self.assertIsNone(normalize_language_code("C"))
+        self.assertIsNone(normalize_language_code("POSIX"))
+        self.assertIsNone(normalize_language_code(""))
+        self.assertIsNone(normalize_language_code(None))
+
+        self.assertEqual(normalize_theme("system"), "system")
+        self.assertEqual(normalize_theme("LIGHT"), "light")
+        self.assertEqual(normalize_theme("dark"), "dark")
+        self.assertEqual(normalize_theme("invalid"), "system")
+
+    def test_settings_persistence_roundtrip_and_corrupt_fallback(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings_file = Path(tmpdir) / "LibreVM" / "settings.json"
+            self.assertEqual(load_settings(settings_file), {"language": None, "theme": "system"})
+
+            self.assertTrue(save_settings({"language": "tr", "theme": "dark"}, settings_file))
+            self.assertTrue(settings_file.is_file())
+            self.assertEqual(load_settings(settings_file), {"language": "tr", "theme": "dark"})
+
+            self.assertTrue(save_settings({"language": "en", "theme": "light"}, settings_file))
+            self.assertEqual(load_settings(settings_file), {"language": "en", "theme": "light"})
+
+            # Corrupt file falls back cleanly to defaults
+            settings_file.write_text("{not valid json", encoding="utf-8")
+            self.assertEqual(load_settings(settings_file), {"language": None, "theme": "system"})
+
+    def test_settings_path_platform_locations(self):
+        with patch.dict(os.environ, {"LIBREVM_SETTINGS_PATH": "/custom/settings.json"}, clear=False):
+            self.assertEqual(get_settings_path(), Path("/custom/settings.json"))
+
+        with patch.dict(os.environ, {"APPDATA": r"C:\Users\Test\AppData\Roaming"}, clear=False):
+            env_without = {k: v for k, v in os.environ.items() if k != "LIBREVM_SETTINGS_PATH"}
+            with patch.dict(os.environ, env_without, clear=True), patch.object(
+                librevm_state.sys, "platform", "win32"
+            ):
+                p = get_settings_path()
+                self.assertTrue(str(p).endswith(os.path.join("LibreVM", "settings.json")))
+
+        env_linux = {"XDG_CONFIG_HOME": "/home/test/.config"}
+        with patch.dict(os.environ, env_linux, clear=True), patch.object(
+            librevm_state.sys, "platform", "linux"
+        ):
+            self.assertEqual(get_settings_path(), Path("/home/test/.config/librevm/settings.json"))
+
+    def test_startup_language_priority_saved_overrides_system(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings_file = Path(tmpdir) / "settings.json"
+
+            # 1. No saved preference -> detects Turkish system locale (Windows-style Turkish_Türkiye)
+            with patch.dict(os.environ, {}, clear=True), patch.object(
+                librevm_state.locale, "getlocale", return_value=("Turkish_Türkiye", "1254")
+            ):
+                self.assertEqual(detect_system_language(), "tr")
+                self.assertEqual(resolve_startup_language(settings_file), "tr")
+
+            # 2. No saved preference -> detects tr_TR via LANG
+            with patch.dict(os.environ, {"LANG": "tr_TR.UTF-8"}, clear=True), patch.object(
+                librevm_state.locale, "getlocale", return_value=("en_US", "UTF-8")
+            ):
+                self.assertEqual(resolve_startup_language(settings_file), "tr")
+
+            # 3. Saved preference 'en' MUST override Turkish system locale
+            save_settings({"language": "en", "theme": "system"}, settings_file)
+            with patch.dict(os.environ, {"LANG": "tr_TR.UTF-8"}, clear=True), patch.object(
+                librevm_state.locale, "getlocale", return_value=("Turkish_Türkiye", "1254")
+            ):
+                self.assertEqual(resolve_startup_language(settings_file), "en")
+
+            # 4. Saved preference 'tr' MUST override English system locale
+            save_settings({"language": "tr", "theme": "dark"}, settings_file)
+            with patch.dict(os.environ, {"LANG": "en_US.UTF-8"}, clear=True), patch.object(
+                librevm_state.locale, "getlocale", return_value=("en_US", "UTF-8")
+            ):
+                self.assertEqual(resolve_startup_language(settings_file), "tr")
 
 
 if __name__ == "__main__":

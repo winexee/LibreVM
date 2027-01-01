@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
+import ast
 import gettext
-import locale
+import io
 import os
+import re
+import struct
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import gi
 gi.require_version('Gtk', '4.0')
@@ -22,10 +25,16 @@ from librevm_state import (
     HostInfo,
     TaskRecord,
     format_duration,
+    get_default_vms_dir,
     get_host_label,
     get_host_uptime_seconds,
     get_hostname,
     get_storage_usage,
+    load_settings,
+    normalize_language_code,
+    normalize_theme,
+    resolve_startup_language,
+    save_settings,
 )
 
 try:
@@ -38,10 +47,1875 @@ except ImportError:
 
 APP_ID = "org.librevm.LibreVM"
 TRANSLATION_DOMAIN = "librevm"
+GITHUB_URL = "https://github.com/winexee/LibreVM"
 
+NAV_EXPANDED_WIDTH = 264
+NAV_RAIL_WIDTH = 54
+
+
+# ------------------------------------------------------------------
+# Translation / Localization Engine
+# ------------------------------------------------------------------
+
+_translator: gettext.NullTranslations = gettext.NullTranslations()
+_active_language: Optional[str] = None
+_po_cache: Dict[str, gettext.GNUTranslations] = {}
+
+
+def _compile_po_to_mo_bytes(po_path: Path) -> Optional[bytes]:
+    """Parse a .po catalog and compile it into in-memory GNU .mo bytes."""
+    try:
+        entries: Dict[str, str] = {}
+        msgid: Optional[str] = None
+        msgstr: Optional[str] = None
+        mode: Optional[str] = None
+
+        for raw in po_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("msgid "):
+                if msgid is not None and msgstr is not None:
+                    entries[msgid] = msgstr
+                msgid = ast.literal_eval(line[6:].strip())
+                msgstr = None
+                mode = "id"
+            elif line.startswith("msgstr "):
+                msgstr = ast.literal_eval(line[7:].strip())
+                mode = "str"
+            elif line.startswith('"'):
+                val = ast.literal_eval(line)
+                if mode == "id" and msgid is not None:
+                    msgid += val
+                elif mode == "str" and msgstr is not None:
+                    msgstr += val
+
+        if msgid is not None and msgstr is not None:
+            entries[msgid] = msgstr
+
+        if not entries:
+            return None
+
+        keys = sorted(entries.keys())
+        ids = b""
+        strs = b""
+        offsets: List[Tuple[int, int, int, int]] = []
+        for k in keys:
+            kb = k.encode("utf-8")
+            vb = entries[k].encode("utf-8")
+            offsets.append((len(ids), len(kb), len(strs), len(vb)))
+            ids += kb + b"\0"
+            strs += vb + b"\0"
+
+        keystart = 7 * 4 + 16 * len(keys)
+        valstart = keystart + len(ids)
+        koffsets: List[int] = []
+        voffsets: List[int] = []
+        for o1, l1, o2, l2 in offsets:
+            koffsets.extend([l1, o1 + keystart])
+            voffsets.extend([l2, o2 + valstart])
+
+        header = struct.pack(
+            "Iiiiiii",
+            0x950412DE,
+            0,
+            len(keys),
+            7 * 4,
+            7 * 4 + len(keys) * 8,
+            0,
+            0,
+        )
+        return (
+            header
+            + struct.pack(f"{len(koffsets)}i", *koffsets)
+            + struct.pack(f"{len(voffsets)}i", *voffsets)
+            + ids
+            + strs
+        )
+    except Exception:
+        return None
+
+
+def _load_po_fallback(lang: str) -> Optional[gettext.GNUTranslations]:
+    """Load translations directly from repo po/<lang>.po when compiled .mo is absent."""
+    if lang in _po_cache:
+        return _po_cache[lang]
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here.parent.parent.parent / "po" / f"{lang}.po",
+        here.parent.parent / "po" / f"{lang}.po",
+        here / "po" / f"{lang}.po",
+    ]
+    for po_path in candidates:
+        if po_path.is_file():
+            mo_bytes = _compile_po_to_mo_bytes(po_path)
+            if mo_bytes:
+                trans = gettext.GNUTranslations(io.BytesIO(mo_bytes))
+                _po_cache[lang] = trans
+                return trans
+    return None
+
+
+def _find_locale_dir(lang: Optional[str] = None) -> Optional[str]:
+    """Locate a compiled gettext locale directory containing librevm.mo."""
+    candidates: List[Path] = []
+    env_locale_dir = os.environ.get("LIBREVM_LOCALE_DIR")
+    if env_locale_dir:
+        candidates.append(Path(env_locale_dir))
+    here = Path(__file__).resolve().parent
+    candidates.extend(
+        [
+            here.parent / "locale",
+            here.parent.parent.parent / "build" / "windows" / "locale",
+            here.parent.parent.parent / "po" / "locale",
+            here.parent.parent / "po" / "locale",
+            here / "locale",
+            Path("/opt/librevm/share/locale"),
+            Path("/usr/share/locale"),
+        ]
+    )
+    languages = [lang] if lang else None
+    for candidate in candidates:
+        if candidate.is_dir():
+            if gettext.find(TRANSLATION_DOMAIN, localedir=str(candidate), languages=languages):
+                return str(candidate)
+    return None
+
+
+def setup_gettext(lang: Optional[str] = None) -> str:
+    """Initialize module-level gettext translation cleanly without calling locale.setlocale.
+
+    Always passes an explicit language list (never `languages=None`) so Windows
+    environments without `LANG`/`LC_MESSAGES` load the resolved locale properly.
+    """
+    global _translator, _active_language
+    resolved = normalize_language_code(lang) or resolve_startup_language()
+    _active_language = resolved
+
+    localedir = _find_locale_dir(resolved)
+    if localedir is not None:
+        try:
+            _translator = gettext.translation(
+                TRANSLATION_DOMAIN,
+                localedir=localedir,
+                languages=[resolved],
+                fallback=False,
+            )
+            return resolved
+        except OSError:
+            pass
+
+    po_trans = _load_po_fallback(resolved)
+    if po_trans is not None:
+        _translator = po_trans
+        return resolved
+
+    _translator = gettext.NullTranslations()
+    return resolved
+
+
+def get_active_language() -> str:
+    """Return the currently active UI language code ('en' or 'tr')."""
+    if _active_language in ("en", "tr"):
+        return _active_language
+    return resolve_startup_language()
+
+
+def _(text: str) -> str:
+    return _translator.gettext(text)
+
+
+# ------------------------------------------------------------------
+# Shared UI & Formatting Helpers
+# ------------------------------------------------------------------
+
+def _format_ram(memory_mb: int) -> str:
+    if memory_mb >= 1024 and memory_mb % 1024 == 0:
+        return f"{memory_mb // 1024} GB"
+    if memory_mb >= 1024:
+        return f"{memory_mb / 1024.0:.1f} GB"
+    return f"{memory_mb} MB"
+
+
+def _slugify_vm_name(name: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", name.strip()).strip("-").lower()
+    return cleaned or "new-vm"
+
+
+def _resolve_icon_name(candidates: List[str], fallback: str = "applications-system-symbolic") -> str:
+    """Return the first symbolic icon name present in the active icon theme."""
+    try:
+        display = Gdk.Display.get_default()
+        if display is not None:
+            theme = Gtk.IconTheme.get_for_display(display)
+            for name in candidates:
+                if theme.has_icon(name):
+                    return name
+    except Exception:
+        pass
+    return candidates[0] if candidates else fallback
+
+
+def _create_icon_button_content(icon_name: str, label_text: str) -> Tuple[Gtk.Box, Gtk.Image, Gtk.Label]:
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    box.set_halign(Gtk.Align.CENTER)
+    icon = Gtk.Image.new_from_icon_name(icon_name)
+    icon.set_pixel_size(14)
+    lbl = Gtk.Label(label=label_text)
+    box.append(icon)
+    box.append(lbl)
+    return box, icon, lbl
+
+
+def _ram_safety_state(memory_mb: int, total_host_mb: int) -> Tuple[float, str, str]:
+    """Return (fraction, css_class, localized_status_text) for a RAM allocation."""
+    host_mb = total_host_mb if total_host_mb > 0 else 16384
+    frac = min(1.0, max(0.0, memory_mb / float(host_mb)))
+    if frac <= 0.50:
+        return frac, "ram-safe", _("Safe memory allocation ({:.0f}% of host RAM)").format(frac * 100)
+    if frac <= 0.75:
+        return frac, "ram-warning", _("High memory allocation ({:.0f}% of host RAM)").format(frac * 100)
+    return frac, "ram-critical", _("Critical memory allocation ({:.0f}% of host RAM)").format(frac * 100)
+
+
+# ------------------------------------------------------------------
+# Application CSS (Rectangular Frame + Light/Dark Themes + Buttons)
+# ------------------------------------------------------------------
+
+APP_CSS = """
+/* Sharp rectangular windows, headers, dialogs, and popovers */
+window,
+window.csd,
+window.background,
+decoration,
+headerbar,
+dialog,
+popover,
+popover > contents,
+popover > arrow,
+.dialog-vbox {
+    border-radius: 0px;
+}
+
+/* Top header bar (clean ESXi slate) */
+.esxi-topbar {
+    background-color: #243342;
+    border-bottom: 1px solid #18232d;
+    color: #eef3f7;
+    padding: 5px 10px;
+    min-height: 42px;
+}
+.esxi-brand-title {
+    color: #f3f7fa;
+    font-size: 15px;
+    font-weight: 700;
+    margin-right: 4px;
+}
+.esxi-topbar-btn {
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #eef3f7;
+    border: 1px solid rgba(238, 243, 247, 0.22);
+    border-radius: 2px;
+    padding: 4px 8px;
+    min-height: 28px;
+    min-width: 30px;
+}
+.esxi-topbar-btn:hover {
+    background-color: #35495c;
+    border-color: rgba(238, 243, 247, 0.36);
+}
+.esxi-topbar-btn:active {
+    background-color: #1c2936;
+}
+.esxi-window-controls button {
+    color: #eef3f7;
+    border-radius: 0px;
+}
+.esxi-window-controls button:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+}
+
+/* Left Navigator (Light mode defaults) */
+.esxi-navigator {
+    background-color: #e6ecf0;
+    border-right: 1px solid #c0cbd3;
+    color: #1c2732;
+}
+.esxi-navigator-collapsed {
+    min-width: 54px;
+}
+.esxi-nav-header {
+    background-color: #dbe3e9;
+    border-bottom: 1px solid #c0cbd3;
+    padding: 7px 12px;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.5px;
+    color: #2c3b4a;
+}
+.esxi-nav-list {
+    background-color: transparent;
+}
+.esxi-nav-row {
+    padding: 7px 10px;
+    border-left: 3px solid transparent;
+    color: #1c2732;
+    border-radius: 0px;
+}
+.esxi-nav-row:hover {
+    background-color: #d9e2e9;
+}
+.esxi-nav-row:selected {
+    background-color: #cfe1f1;
+    border-left: 3px solid #1d70b8;
+    color: #124e82;
+    font-weight: 600;
+}
+.esxi-nav-subrow {
+    padding-left: 28px;
+}
+.esxi-navigator-collapsed .esxi-nav-row,
+.esxi-navigator-collapsed .esxi-nav-subrow {
+    padding: 8px 0px;
+}
+.esxi-nav-icon {
+    color: #243342;
+    opacity: 1.0;
+}
+.esxi-nav-row:selected .esxi-nav-icon {
+    color: #124e82;
+}
+.esxi-nav-expand-btn {
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 0px 4px;
+    min-width: 20px;
+    min-height: 20px;
+    color: #2c3b4a;
+    font-weight: 700;
+    border-radius: 2px;
+}
+.esxi-nav-expand-btn:hover {
+    background-color: rgba(29, 112, 184, 0.14);
+    color: #1d70b8;
+}
+.esxi-badge {
+    background-color: #1d70b8;
+    color: #ffffff;
+    border-radius: 2px;
+    padding: 1px 6px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+/* Sidebar VM list cards */
+.esxi-nav-vm-container {
+    background-color: #edf1f4;
+    border-top: 1px solid #cdd6dd;
+    border-bottom: 1px solid #cdd6dd;
+    padding: 4px 6px;
+}
+.esxi-navigator-collapsed .esxi-nav-vm-container {
+    padding: 4px 2px;
+}
+.esxi-nav-vm-item {
+    background-color: #f7f9fb;
+    border: 1px solid #ccd5dc;
+    border-radius: 2px;
+    padding: 6px 8px;
+    margin: 2px 0px;
+}
+.esxi-nav-vm-item:hover {
+    border-color: #1d70b8;
+    background-color: #eef5fb;
+}
+.esxi-nav-vm-name-btn {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 0px;
+    min-height: 18px;
+    color: #1c2732;
+    font-weight: 600;
+    font-size: 12px;
+}
+.esxi-nav-vm-name-btn:hover {
+    color: #1d70b8;
+}
+.esxi-nav-vm-specs {
+    font-size: 11px;
+    color: #4f5f6d;
+}
+.esxi-nav-vm-btn {
+    background-color: #e9eff4;
+    color: #1f2a35;
+    border: 1px solid #c0cbd3;
+    border-radius: 2px;
+    padding: 2px 5px;
+    min-height: 22px;
+    min-width: 24px;
+}
+.esxi-nav-vm-btn:hover {
+    background-color: #d6e2ec;
+    border-color: #8ca2b5;
+}
+.esxi-nav-vm-btn:disabled {
+    opacity: 0.42;
+}
+.esxi-nav-vm-rail-btn {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 2px;
+    padding: 4px;
+    min-width: 36px;
+    min-height: 30px;
+}
+.esxi-nav-vm-rail-btn:hover {
+    background-color: #d6e2ec;
+    border-color: #9cb0c1;
+}
+
+/* Main workspace & toolbar */
+.esxi-main {
+    background-color: #dce3e8;
+    color: #1c2732;
+}
+.esxi-toolbar {
+    background-color: #f0f3f6;
+    border-bottom: 1px solid #c0cbd3;
+    padding: 7px 14px;
+}
+
+/* Modern crisp buttons */
+.esxi-primary-btn {
+    background-color: #1d70b8;
+    color: #ffffff;
+    border: 1px solid #15568f;
+    border-radius: 2px;
+    padding: 5px 14px;
+    min-height: 32px;
+    font-weight: 600;
+}
+.esxi-primary-btn:hover {
+    background-color: #175d9b;
+    border-color: #104575;
+}
+.esxi-primary-btn:active {
+    background-color: #114b7d;
+}
+.esxi-primary-btn:disabled {
+    background-color: #8db3d4;
+    border-color: #7ca4c7;
+    color: #eef4fa;
+}
+
+.esxi-success-btn {
+    background-color: #2e8540;
+    color: #ffffff;
+    border: 1px solid #226630;
+    border-radius: 2px;
+    padding: 5px 14px;
+    min-height: 32px;
+    font-weight: 600;
+}
+.esxi-success-btn:hover {
+    background-color: #256e35;
+}
+.esxi-success-btn:active {
+    background-color: #1d572a;
+}
+.esxi-success-btn:disabled {
+    opacity: 0.45;
+}
+
+.esxi-danger-btn {
+    background-color: #c93b3b;
+    color: #ffffff;
+    border: 1px solid #a12b2b;
+    border-radius: 2px;
+    padding: 5px 14px;
+    min-height: 32px;
+    font-weight: 600;
+}
+.esxi-danger-btn:hover {
+    background-color: #ad2f2f;
+}
+.esxi-danger-btn:active {
+    background-color: #8f2424;
+}
+.esxi-danger-btn:disabled {
+    opacity: 0.45;
+}
+
+.esxi-toolbar-btn,
+.esxi-toolbar-btn > button {
+    background-color: #ffffff;
+    color: #1c2732;
+    border: 1px solid #b9c6d0;
+    border-radius: 2px;
+    padding: 5px 12px;
+    min-height: 32px;
+    font-weight: 500;
+}
+.esxi-toolbar-btn:hover,
+.esxi-toolbar-btn > button:hover {
+    background-color: #e6edf3;
+    border-color: #8fa4b5;
+}
+.esxi-toolbar-btn:active,
+.esxi-toolbar-btn > button:active {
+    background-color: #d6e1ea;
+}
+.esxi-toolbar-btn:disabled,
+.esxi-toolbar-btn > button:disabled {
+    background-color: #eceff2;
+    color: #8a97a3;
+    border-color: #d2dae0;
+}
+
+/* Segmented option buttons (Settings & Dialogs) */
+.esxi-segment-btn {
+    background-color: #ffffff;
+    color: #1c2732;
+    border: 1px solid #b9c6d0;
+    border-radius: 2px;
+    padding: 6px 16px;
+    min-height: 32px;
+    font-weight: 500;
+}
+.esxi-segment-btn:hover {
+    background-color: #e9f0f6;
+}
+.esxi-segment-btn:checked {
+    background-color: #1d70b8;
+    color: #ffffff;
+    border-color: #15568f;
+    font-weight: 600;
+}
+
+/* Cards, headers, tables */
+.esxi-sub-header {
+    background-color: #e9eef2;
+    border-bottom: 1px solid #c0cbd3;
+    color: #1c2732;
+}
+.esxi-card {
+    background-color: #f8fafb;
+    border: 1px solid #c0cbd3;
+    border-radius: 2px;
+}
+.esxi-card-header {
+    background-color: #e8eef3;
+    border-bottom: 1px solid #c0cbd3;
+    padding: 8px 14px;
+    font-weight: 700;
+    font-size: 13px;
+    color: #243342;
+}
+.esxi-card-body {
+    background-color: #f8fafb;
+    padding: 14px;
+    color: #1c2732;
+}
+.esxi-accel-banner {
+    background-color: #eef2f5;
+    border: 1px solid #d2dbe2;
+    border-radius: 2px;
+    padding: 8px 10px;
+}
+.esxi-accel-title {
+    font-weight: 700;
+    color: #1c2732;
+}
+.esxi-stat-pill {
+    background-color: #eef2f5;
+    border: 1px solid #d2dbe2;
+    border-radius: 2px;
+    padding: 6px 14px;
+    min-width: 78px;
+}
+.esxi-metric-title {
+    font-weight: 600;
+    font-size: 12px;
+    color: #243342;
+}
+.esxi-metric-value {
+    font-weight: 700;
+    font-size: 12px;
+    color: #1c2732;
+}
+.esxi-progress trough {
+    background-color: #d4dde4;
+    min-height: 10px;
+    border-radius: 2px;
+}
+.esxi-progress progress {
+    background-color: #1d70b8;
+    min-height: 10px;
+    border-radius: 2px;
+}
+.ram-safe progress {
+    background-color: #2e8540;
+}
+.ram-warning progress {
+    background-color: #d9822b;
+}
+.ram-critical progress {
+    background-color: #c93b3b;
+}
+
+.esxi-table-header {
+    background-color: #e8eef3;
+    border-bottom: 1px solid #c0cbd3;
+    padding: 7px 10px;
+    font-weight: 700;
+    font-size: 12px;
+    color: #243342;
+}
+.esxi-table-list {
+    background-color: #f8fafb;
+}
+.esxi-table-row {
+    background-color: #f8fafb;
+    border-bottom: 1px solid #dde4ea;
+    padding: 6px 10px;
+    color: #1c2732;
+    border-left: 3px solid transparent;
+}
+.esxi-table-row:hover {
+    background-color: #edf4fa;
+}
+.esxi-table-row:selected {
+    background-color: #d2e4f3;
+    border-left: 3px solid #1d70b8;
+}
+.esxi-vm-name {
+    font-weight: 600;
+    color: #1c2732;
+}
+.esxi-vm-sub {
+    font-size: 11px;
+}
+.esxi-row-btn {
+    background-color: #ffffff;
+    color: #1c2732;
+    border: 1px solid #bac6d0;
+    border-radius: 2px;
+    padding: 3px 8px;
+    min-height: 28px;
+    min-width: 28px;
+}
+.esxi-row-btn:hover {
+    background-color: #e3ecf3;
+    border-color: #8ba2b5;
+}
+.esxi-row-btn:active {
+    background-color: #d1dfeb;
+}
+.esxi-row-btn:disabled {
+    background-color: #f0f3f5;
+    color: #9aa6b1;
+    border-color: #d7dfe6;
+}
+.esxi-row-btn-start {
+    color: #236e33;
+    border-color: #9bc4a3;
+}
+.esxi-row-btn-start:hover {
+    background-color: #e3f4e7;
+    border-color: #2e8540;
+}
+.esxi-row-btn-stop {
+    color: #a82d2d;
+    border-color: #d9a7a7;
+}
+.esxi-row-btn-stop:hover {
+    background-color: #faeaea;
+    border-color: #c93b3b;
+}
+
+.esxi-tasks-panel {
+    background-color: #f8fafb;
+    border-top: 2px solid #c0cbd3;
+}
+.esxi-tasks-header {
+    background-color: #e8eef3;
+    border-bottom: 1px solid #c0cbd3;
+    padding: 5px 12px;
+    font-weight: 700;
+    font-size: 12px;
+    color: #243342;
+}
+.esxi-switch-card {
+    background-color: #eef2f5;
+    border: 1px solid #c0cbd3;
+    border-radius: 2px;
+    padding: 12px;
+}
+
+/* Modal dialog styling */
+.librevm-modal-header {
+    background-color: #243342;
+    color: #eef3f7;
+    border-bottom: 1px solid #18232d;
+    padding: 10px 16px;
+}
+.librevm-modal-title {
+    color: #f4f8fb;
+    font-size: 15px;
+    font-weight: 700;
+}
+.librevm-modal-subtitle {
+    color: #b7c8d8;
+    font-size: 12px;
+}
+.librevm-modal-tabs {
+    background-color: #e8eef3;
+    border-bottom: 1px solid #c0cbd3;
+    padding: 6px 14px 0px 14px;
+}
+.librevm-tab-btn {
+    background-color: transparent;
+    color: #2c3b4a;
+    border: none;
+    border-bottom: 3px solid transparent;
+    border-radius: 0px;
+    padding: 8px 14px;
+    font-weight: 600;
+    box-shadow: none;
+}
+.librevm-tab-btn:hover {
+    background-color: rgba(29, 112, 184, 0.08);
+}
+.librevm-tab-btn:checked {
+    color: #1d70b8;
+    border-bottom: 3px solid #1d70b8;
+    background-color: #f8fafb;
+}
+.librevm-modal-body {
+    background-color: #f4f7f9;
+    color: #1c2732;
+}
+.librevm-modal-footer {
+    background-color: #e8eef3;
+    border-top: 1px solid #c0cbd3;
+    padding: 10px 16px;
+}
+.librevm-info-banner {
+    background-color: #e7f1fa;
+    border: 1px solid #b5d1ea;
+    border-radius: 2px;
+    padding: 8px 12px;
+    color: #184266;
+}
+.librevm-warn-banner {
+    background-color: #fdf2e6;
+    border: 1px solid #e7bf8e;
+    border-radius: 2px;
+    padding: 8px 12px;
+    color: #7c470b;
+    font-weight: 600;
+}
+
+/* Status & semantic colors */
+.status-running, .status-succeeded, .dot-running, .dot-succeeded, .success {
+    color: #2e8540;
+    font-weight: 600;
+}
+.status-paused, .status-warning, .dot-paused, .dot-warning, .warning {
+    color: #d9822b;
+    font-weight: 600;
+}
+.status-stopped, .dot-stopped {
+    color: #6b7885;
+    font-weight: 600;
+}
+.status-error, .status-failed, .dot-error, .dot-failed, .error {
+    color: #c93b3b;
+    font-weight: 600;
+}
+
+/* ------------------------------------------------------------------ */
+/* Dark Theme Overrides (active when .librevm-dark is set on window)  */
+/* ------------------------------------------------------------------ */
+.librevm-dark .esxi-topbar,
+.librevm-dark .librevm-modal-header {
+    background-color: #161d24;
+    border-bottom-color: #0e1318;
+}
+.librevm-dark .esxi-navigator {
+    background-color: #1d242b;
+    border-right-color: #2e3842;
+    color: #e3ebf2;
+}
+.librevm-dark .esxi-nav-header {
+    background-color: #181f26;
+    border-bottom-color: #2e3842;
+    color: #9fb1c2;
+}
+.librevm-dark .esxi-nav-row {
+    color: #e3ebf2;
+}
+.librevm-dark .esxi-nav-row:hover {
+    background-color: #27313b;
+}
+.librevm-dark .esxi-nav-row:selected {
+    background-color: #1e354c;
+    border-left-color: #4ea1eb;
+    color: #79bfff;
+}
+.librevm-dark .esxi-nav-icon {
+    color: #d4e0ec;
+}
+.librevm-dark .esxi-nav-row:selected .esxi-nav-icon {
+    color: #79bfff;
+}
+.librevm-dark .esxi-nav-expand-btn {
+    color: #c7d6e4;
+}
+.librevm-dark .esxi-nav-vm-container {
+    background-color: #181f26;
+    border-top-color: #2c3640;
+    border-bottom-color: #2c3640;
+}
+.librevm-dark .esxi-nav-vm-item {
+    background-color: #222b34;
+    border-color: #34404c;
+}
+.librevm-dark .esxi-nav-vm-item:hover {
+    border-color: #4ea1eb;
+    background-color: #283542;
+}
+.librevm-dark .esxi-nav-vm-name-btn {
+    color: #e6eef5;
+}
+.librevm-dark .esxi-nav-vm-specs {
+    color: #9fb1c2;
+}
+.librevm-dark .esxi-nav-vm-btn,
+.librevm-dark .esxi-row-btn,
+.librevm-dark .esxi-toolbar-btn,
+.librevm-dark .esxi-toolbar-btn > button,
+.librevm-dark .esxi-segment-btn {
+    background-color: #27313b;
+    color: #e6eef5;
+    border-color: #3b4957;
+}
+.librevm-dark .esxi-nav-vm-btn:hover,
+.librevm-dark .esxi-row-btn:hover,
+.librevm-dark .esxi-toolbar-btn:hover,
+.librevm-dark .esxi-toolbar-btn > button:hover,
+.librevm-dark .esxi-segment-btn:hover {
+    background-color: #323f4d;
+    border-color: #556a7e;
+}
+.librevm-dark .esxi-segment-btn:checked {
+    background-color: #1d70b8;
+    color: #ffffff;
+    border-color: #4ea1eb;
+}
+.librevm-dark .esxi-main,
+.librevm-dark .librevm-modal-body {
+    background-color: #151b21;
+    color: #e6eef5;
+}
+.librevm-dark .esxi-toolbar,
+.librevm-dark .esxi-sub-header,
+.librevm-dark .librevm-modal-tabs,
+.librevm-dark .librevm-modal-footer {
+    background-color: #1d242b;
+    border-color: #2e3842;
+    color: #e6eef5;
+}
+.librevm-dark .librevm-tab-btn {
+    color: #b7c8d8;
+}
+.librevm-dark .librevm-tab-btn:checked {
+    color: #6ab4f7;
+    border-bottom-color: #4ea1eb;
+    background-color: #232c35;
+}
+.librevm-dark .esxi-card,
+.librevm-dark .esxi-card-body,
+.librevm-dark .esxi-table-list,
+.librevm-dark .esxi-table-row,
+.librevm-dark .esxi-tasks-panel {
+    background-color: #1e262e;
+    border-color: #303b46;
+    color: #e6eef5;
+}
+.librevm-dark .esxi-card-header,
+.librevm-dark .esxi-table-header,
+.librevm-dark .esxi-tasks-header {
+    background-color: #252f39;
+    border-bottom-color: #35414d;
+    color: #dce7f2;
+}
+.librevm-dark .esxi-table-row:hover {
+    background-color: #26323e;
+}
+.librevm-dark .esxi-table-row:selected {
+    background-color: #1d364f;
+    border-left-color: #4ea1eb;
+}
+.librevm-dark .esxi-vm-name,
+.librevm-dark .esxi-accel-title,
+.librevm-dark .esxi-metric-title,
+.librevm-dark .esxi-metric-value {
+    color: #eef4fa;
+}
+.librevm-dark .esxi-accel-banner,
+.librevm-dark .esxi-stat-pill,
+.librevm-dark .esxi-switch-card {
+    background-color: #242e38;
+    border-color: #35424f;
+}
+.librevm-dark .esxi-progress trough {
+    background-color: #2e3944;
+}
+.librevm-dark .librevm-info-banner {
+    background-color: #1b2e42;
+    border-color: #2c4e70;
+    color: #c5e1fa;
+}
+.librevm-dark .librevm-warn-banner {
+    background-color: #3d2b16;
+    border-color: #704b1d;
+    color: #ffd59e;
+}
+.librevm-dark .status-running,
+.librevm-dark .status-succeeded,
+.librevm-dark .dot-running,
+.librevm-dark .dot-succeeded,
+.librevm-dark .success {
+    color: #52c468;
+}
+.librevm-dark .status-stopped,
+.librevm-dark .dot-stopped {
+    color: #96a4b2;
+}
+"""
+
+
+# ------------------------------------------------------------------
+# Modal Window: Create New Virtual Machine (VirtualBox-style)
+# ------------------------------------------------------------------
+
+OS_PROFILES: List[Tuple[str, OsType, int, int, int, FirmwareType]] = [
+    # (label, os_type, default_vcpus, default_ram_mb, default_disk_gb, default_firmware)
+    ("Ubuntu", OsType.LINUX, 2, 2048, 25, FirmwareType.UEFI),
+    ("Debian", OsType.LINUX, 2, 2048, 20, FirmwareType.UEFI),
+    ("Fedora", OsType.LINUX, 2, 4096, 30, FirmwareType.UEFI),
+    ("Windows", OsType.WINDOWS, 4, 4096, 50, FirmwareType.UEFI),
+    ("Other Linux", OsType.LINUX, 2, 2048, 20, FirmwareType.UEFI),
+]
+
+
+class NewVmDialog(Gtk.Window):
+    """Separate VirtualBox-style modal window for creating a new virtual machine."""
+
+    def __init__(self, parent: "LibreVMWindow"):
+        super().__init__(transient_for=parent, modal=True)
+        self.parent_window = parent
+        self.set_title(_("New Virtual Machine"))
+        self.set_default_size(680, 580)
+        self.set_resizable(True)
+        if parent.has_css_class("librevm-dark"):
+            self.add_css_class("librevm-dark")
+
+        host_info = parent.state.host_info
+        self._host_cores = host_info.cpu_cores if (host_info and host_info.cpu_cores > 0) else 8
+        self._host_ram_mb = (
+            host_info.total_memory_mb
+            if (host_info and host_info.total_memory_mb > 0)
+            else 16384
+        )
+        self._syncing = False
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_child(root)
+
+        # Modal Header
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        header.add_css_class("librevm-modal-header")
+        icon = parent._create_brand_icon(28)
+        header.append(icon)
+
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        title_box.set_hexpand(True)
+        title_lbl = Gtk.Label(label=_("Create New Virtual Machine"))
+        title_lbl.add_css_class("librevm-modal-title")
+        title_lbl.set_halign(Gtk.Align.START)
+        subtitle_lbl = Gtk.Label(label=_("Configure general profile, hardware resources, storage, and optional Linux automation"))
+        subtitle_lbl.add_css_class("librevm-modal-subtitle")
+        subtitle_lbl.set_halign(Gtk.Align.START)
+        title_box.append(title_lbl)
+        title_box.append(subtitle_lbl)
+        header.append(title_box)
+        root.append(header)
+
+        # Section Tabs
+        tabs_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        tabs_bar.add_css_class("librevm-modal-tabs")
+
+        self.section_stack = Gtk.Stack()
+        self.section_stack.set_vexpand(True)
+        self.section_stack.add_css_class("librevm-modal-body")
+
+        tab_defs = [
+            ("general", _("1. General")),
+            ("hardware", _("2. Hardware")),
+            ("storage", _("3. Storage")),
+            ("identity", _("4. Identity / Automation")),
+        ]
+        self._tab_buttons: Dict[str, Gtk.ToggleButton] = {}
+        first_tab: Optional[Gtk.ToggleButton] = None
+        for tab_id, tab_title in tab_defs:
+            btn = Gtk.ToggleButton(label=tab_title)
+            btn.add_css_class("librevm-tab-btn")
+            if first_tab is None:
+                first_tab = btn
+                btn.set_active(True)
+            else:
+                btn.set_group(first_tab)
+            btn.connect("toggled", self._on_tab_toggled, tab_id)
+            tabs_bar.append(btn)
+            self._tab_buttons[tab_id] = btn
+        root.append(tabs_bar)
+
+        self.section_stack.add_named(self._build_general_tab(), "general")
+        self.section_stack.add_named(self._build_hardware_tab(), "hardware")
+        self.section_stack.add_named(self._build_storage_tab(), "storage")
+        self.section_stack.add_named(self._build_identity_tab(), "identity")
+        self.section_stack.set_visible_child_name("general")
+        root.append(self.section_stack)
+
+        # Footer Bar: Live Validation + Cancel + Create
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        footer.add_css_class("librevm-modal-footer")
+
+        self.validation_label = Gtk.Label(label="")
+        self.validation_label.set_halign(Gtk.Align.START)
+        self.validation_label.set_hexpand(True)
+        self.validation_label.set_wrap(True)
+        footer.append(self.validation_label)
+
+        self.cancel_btn = Gtk.Button(label=_("Cancel"))
+        self.cancel_btn.add_css_class("esxi-toolbar-btn")
+        self.cancel_btn.connect("clicked", lambda _: self.close())
+        footer.append(self.cancel_btn)
+
+        self.create_btn = Gtk.Button(label=_("Create"))
+        self.create_btn.add_css_class("esxi-primary-btn")
+        self.create_btn.connect("clicked", self._on_create_clicked)
+        footer.append(self.create_btn)
+        root.append(footer)
+
+        self._update_location_preview()
+        self._update_ram_visuals()
+        self._update_identity_sensitivity()
+        self._validate()
+
+    def _on_tab_toggled(self, button: Gtk.ToggleButton, tab_id: str) -> None:
+        if button.get_active():
+            self.section_stack.set_visible_child_name(tab_id)
+
+    def _wrap_tab_page(self, content: Gtk.Widget) -> Gtk.ScrolledWindow:
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_vexpand(True)
+        scrolled.set_child(content)
+        return scrolled
+
+    def _build_general_tab(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(20)
+        box.set_margin_end(20)
+
+        grid = Gtk.Grid()
+        grid.set_row_spacing(12)
+        grid.set_column_spacing(16)
+
+        # VM Name
+        name_lbl = Gtk.Label(label=_("VM Name"))
+        name_lbl.set_halign(Gtk.Align.START)
+        self.name_entry = Gtk.Entry()
+        self.name_entry.set_hexpand(True)
+        self.name_entry.set_placeholder_text(_("e.g., Ubuntu Server 24.04"))
+        self.name_entry.connect("changed", self._on_name_changed)
+        grid.attach(name_lbl, 0, 0, 1, 1)
+        grid.attach(self.name_entry, 1, 0, 1, 1)
+
+        # Save Location Preview
+        loc_lbl = Gtk.Label(label=_("Storage Location"))
+        loc_lbl.set_halign(Gtk.Align.START)
+        self.location_preview_label = Gtk.Label(label="")
+        self.location_preview_label.add_css_class("monospace")
+        self.location_preview_label.add_css_class("dim-label")
+        self.location_preview_label.set_halign(Gtk.Align.START)
+        self.location_preview_label.set_ellipsize(3)
+        grid.attach(loc_lbl, 0, 1, 1, 1)
+        grid.attach(self.location_preview_label, 1, 1, 1, 1)
+
+        # OS Profile
+        os_lbl = Gtk.Label(label=_("OS Type / Profile"))
+        os_lbl.set_halign(Gtk.Align.START)
+        profile_names = [_(p[0]) for p in OS_PROFILES]
+        self.os_profile_dropdown = Gtk.DropDown.new_from_strings(profile_names)
+        self.os_profile_dropdown.set_selected(0)
+        self.os_profile_dropdown.set_hexpand(True)
+        self.os_profile_dropdown.connect("notify::selected", self._on_profile_changed)
+        grid.attach(os_lbl, 0, 2, 1, 1)
+        grid.attach(self.os_profile_dropdown, 1, 2, 1, 1)
+
+        # Network Mode
+        net_lbl = Gtk.Label(label=_("Network Mode"))
+        net_lbl.set_halign(Gtk.Align.START)
+        self.network_dropdown = Gtk.DropDown.new_from_strings(
+            [_("User NAT (Internet access)"), _("Isolated (No network)")]
+        )
+        self.network_dropdown.set_selected(0)
+        self.network_dropdown.set_hexpand(True)
+        grid.attach(net_lbl, 0, 3, 1, 1)
+        grid.attach(self.network_dropdown, 1, 3, 1, 1)
+
+        # ISO Image Selector
+        iso_lbl = Gtk.Label(label=_("ISO Image (Optional)"))
+        iso_lbl.set_halign(Gtk.Align.START)
+        iso_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        iso_box.set_hexpand(True)
+        self.iso_entry = Gtk.Entry()
+        self.iso_entry.set_hexpand(True)
+        self.iso_entry.set_placeholder_text(_("Path to installer ISO file"))
+        self.iso_entry.connect("changed", lambda _: self._validate())
+        iso_box.append(self.iso_entry)
+
+        iso_browse_btn = Gtk.Button(label=_("Browse"))
+        iso_browse_btn.add_css_class("esxi-toolbar-btn")
+        iso_browse_btn.connect("clicked", self._on_iso_browse)
+        iso_box.append(iso_browse_btn)
+
+        iso_clear_btn = Gtk.Button.new_from_icon_name("edit-clear-symbolic")
+        iso_clear_btn.add_css_class("esxi-row-btn")
+        iso_clear_btn.set_tooltip_text(_("Clear ISO"))
+        iso_clear_btn.connect("clicked", lambda _: self.iso_entry.set_text(""))
+        iso_box.append(iso_clear_btn)
+
+        grid.attach(iso_lbl, 0, 4, 1, 1)
+        grid.attach(iso_box, 1, 4, 1, 1)
+
+        box.append(grid)
+        return self._wrap_tab_page(box)
+
+    def _build_hardware_tab(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(20)
+        box.set_margin_end(20)
+
+        # vCPU Section
+        vcpu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        vcpu_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        vcpu_title = Gtk.Label(label=_("Processor (vCPU Cores)"))
+        vcpu_title.add_css_class("esxi-metric-title")
+        vcpu_title.set_halign(Gtk.Align.START)
+        vcpu_title.set_hexpand(True)
+        vcpu_header.append(vcpu_title)
+
+        max_vcpus = max(self._host_cores, 16)
+        self.vcpu_host_info = Gtk.Label(
+            label=_("Host CPU limit: {} logical cores").format(self._host_cores)
+        )
+        self.vcpu_host_info.add_css_class("dim-label")
+        vcpu_header.append(self.vcpu_host_info)
+        vcpu_box.append(vcpu_header)
+
+        vcpu_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.vcpu_adj = Gtk.Adjustment(value=2, lower=1, upper=max_vcpus, step_increment=1, page_increment=2)
+        self.vcpu_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.vcpu_adj)
+        self.vcpu_scale.set_digits(0)
+        self.vcpu_scale.set_draw_value(False)
+        self.vcpu_scale.set_hexpand(True)
+        vcpu_controls.append(self.vcpu_scale)
+
+        self.vcpu_spin = Gtk.SpinButton(adjustment=self.vcpu_adj, climb_rate=1, digits=0)
+        self.vcpu_spin.set_size_request(90, -1)
+        vcpu_controls.append(self.vcpu_spin)
+        vcpu_box.append(vcpu_controls)
+        box.append(vcpu_box)
+
+        # Memory (RAM) Section
+        ram_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        ram_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ram_title = Gtk.Label(label=_("Memory (RAM)"))
+        ram_title.add_css_class("esxi-metric-title")
+        ram_title.set_halign(Gtk.Align.START)
+        ram_title.set_hexpand(True)
+        ram_header.append(ram_title)
+
+        self.ram_summary_label = Gtk.Label(label="2048 MB (2.0 GB)")
+        self.ram_summary_label.add_css_class("esxi-metric-value")
+        self.ram_summary_label.add_css_class("monospace")
+        ram_header.append(self.ram_summary_label)
+        ram_box.append(ram_header)
+
+        ram_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        max_ram_mb = max(self._host_ram_mb, 8192)
+        self.ram_adj = Gtk.Adjustment(value=2048, lower=256, upper=max_ram_mb, step_increment=256, page_increment=1024)
+        self.ram_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.ram_adj)
+        self.ram_scale.set_digits(0)
+        self.ram_scale.set_draw_value(False)
+        self.ram_scale.set_hexpand(True)
+        ram_controls.append(self.ram_scale)
+
+        self.ram_spin = Gtk.SpinButton(adjustment=self.ram_adj, climb_rate=256, digits=0)
+        self.ram_spin.set_size_request(110, -1)
+        ram_controls.append(self.ram_spin)
+        ram_box.append(ram_controls)
+
+        self.ram_safety_bar = Gtk.ProgressBar()
+        self.ram_safety_bar.add_css_class("esxi-progress")
+        ram_box.append(self.ram_safety_bar)
+
+        self.ram_safety_label = Gtk.Label(label="")
+        self.ram_safety_label.set_halign(Gtk.Align.START)
+        ram_box.append(self.ram_safety_label)
+        box.append(ram_box)
+
+        self.ram_adj.connect("value-changed", lambda _: (self._update_ram_visuals(), self._validate()))
+        self.vcpu_adj.connect("value-changed", lambda _: self._validate())
+
+        # Firmware Section
+        fw_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        fw_lbl = Gtk.Label(label=_("Firmware"))
+        fw_lbl.add_css_class("esxi-metric-title")
+        fw_lbl.set_halign(Gtk.Align.START)
+        fw_lbl.set_size_request(120, -1)
+        fw_box.append(fw_lbl)
+
+        self.firmware_dropdown = Gtk.DropDown.new_from_strings([_("UEFI"), _("BIOS")])
+        self.firmware_dropdown.set_selected(0)
+        self.firmware_dropdown.set_hexpand(True)
+        fw_box.append(self.firmware_dropdown)
+        box.append(fw_box)
+
+        return self._wrap_tab_page(box)
+
+    def _build_storage_tab(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(20)
+        box.set_margin_end(20)
+
+        disk_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        disk_title = Gtk.Label(label=_("Virtual Hard Disk Size (GB)"))
+        disk_title.add_css_class("esxi-metric-title")
+        disk_title.set_halign(Gtk.Align.START)
+        disk_title.set_hexpand(True)
+        disk_header.append(disk_title)
+
+        self.disk_summary_label = Gtk.Label(label="25 GB (qcow2)")
+        self.disk_summary_label.add_css_class("esxi-metric-value")
+        self.disk_summary_label.add_css_class("monospace")
+        disk_header.append(self.disk_summary_label)
+        box.append(disk_header)
+
+        disk_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.disk_adj = Gtk.Adjustment(value=25, lower=1, upper=2048, step_increment=1, page_increment=10)
+        self.disk_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.disk_adj)
+        self.disk_scale.set_digits(0)
+        self.disk_scale.set_draw_value(False)
+        self.disk_scale.set_hexpand(True)
+        disk_controls.append(self.disk_scale)
+
+        self.disk_spin = Gtk.SpinButton(adjustment=self.disk_adj, climb_rate=5, digits=0)
+        self.disk_spin.set_size_request(100, -1)
+        disk_controls.append(self.disk_spin)
+        box.append(disk_controls)
+
+        self.disk_adj.connect("value-changed", self._on_disk_changed)
+
+        storage_info = get_storage_usage()
+        qcow_banner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        qcow_banner.add_css_class("librevm-info-banner")
+        qcow_title = Gtk.Label(label=_("Format: QCOW2 (Thin-provisioned copy-on-write disk)"))
+        qcow_title.set_halign(Gtk.Align.START)
+        qcow_title.add_css_class("esxi-metric-title")
+        qcow_desc = Gtk.Label(
+            label=_(
+                "Disk space grows on demand up to the configured limit. "
+                "Host free space: {} GB. You can expand this disk later when the VM is stopped."
+            ).format(storage_info["free_gb"])
+        )
+        qcow_desc.set_halign(Gtk.Align.START)
+        qcow_desc.set_wrap(True)
+        qcow_banner.append(qcow_title)
+        qcow_banner.append(qcow_desc)
+        box.append(qcow_banner)
+
+        return self._wrap_tab_page(box)
+
+    def _build_identity_tab(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(20)
+        box.set_margin_end(20)
+
+        self.identity_note_label = Gtk.Label(
+            label=_("Optional cloud-init unattended setup for Linux VMs. Leave password empty if not needed.")
+        )
+        self.identity_note_label.add_css_class("librevm-info-banner")
+        self.identity_note_label.set_halign(Gtk.Align.FILL)
+        self.identity_note_label.set_xalign(0.0)
+        self.identity_note_label.set_wrap(True)
+        box.append(self.identity_note_label)
+
+        self.identity_fields_grid = Gtk.Grid()
+        self.identity_fields_grid.set_row_spacing(12)
+        self.identity_fields_grid.set_column_spacing(16)
+
+        user_lbl = Gtk.Label(label=_("Username"))
+        user_lbl.set_halign(Gtk.Align.START)
+        self.username_entry = Gtk.Entry()
+        self.username_entry.set_hexpand(True)
+        self.username_entry.set_text("user")
+        self.identity_fields_grid.attach(user_lbl, 0, 0, 1, 1)
+        self.identity_fields_grid.attach(self.username_entry, 1, 0, 1, 1)
+
+        host_lbl = Gtk.Label(label=_("Hostname"))
+        host_lbl.set_halign(Gtk.Align.START)
+        self.hostname_entry = Gtk.Entry()
+        self.hostname_entry.set_hexpand(True)
+        self.hostname_entry.set_text("librevm")
+        self.identity_fields_grid.attach(host_lbl, 0, 1, 1, 1)
+        self.identity_fields_grid.attach(self.hostname_entry, 1, 1, 1, 1)
+
+        pw_lbl = Gtk.Label(label=_("Password (Optional)"))
+        pw_lbl.set_halign(Gtk.Align.START)
+        self.password_entry = Gtk.PasswordEntry()
+        self.password_entry.set_hexpand(True)
+        self.password_entry.props.placeholder_text = _("Leave empty for no password")
+        self.identity_fields_grid.attach(pw_lbl, 0, 2, 1, 1)
+        self.identity_fields_grid.attach(self.password_entry, 1, 2, 1, 1)
+
+        self.passwordless_sudo_check = Gtk.CheckButton(
+            label=_("Enable passwordless sudo (disabled by default for security)")
+        )
+        self.passwordless_sudo_check.set_active(False)
+        self.identity_fields_grid.attach(self.passwordless_sudo_check, 0, 3, 2, 1)
+
+        box.append(self.identity_fields_grid)
+        return self._wrap_tab_page(box)
+
+    def _selected_profile(self) -> Tuple[str, OsType, int, int, int, FirmwareType]:
+        idx = int(self.os_profile_dropdown.get_selected())
+        if 0 <= idx < len(OS_PROFILES):
+            return OS_PROFILES[idx]
+        return OS_PROFILES[0]
+
+    def _on_name_changed(self, _entry: Gtk.Entry) -> None:
+        self._update_location_preview()
+        self._validate()
+
+    def _update_location_preview(self) -> None:
+        slug = _slugify_vm_name(self.name_entry.get_text())
+        preview_path = get_default_vms_dir() / slug
+        self.location_preview_label.set_text(str(preview_path))
+
+    def _on_profile_changed(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
+        _name, _os_type, def_vcpus, def_ram, def_disk, def_fw = self._selected_profile()
+        self.vcpu_adj.set_value(min(def_vcpus, int(self.vcpu_adj.get_upper())))
+        self.ram_adj.set_value(min(def_ram, int(self.ram_adj.get_upper())))
+        self.disk_adj.set_value(def_disk)
+        self.firmware_dropdown.set_selected(0 if def_fw == FirmwareType.UEFI else 1)
+        self._update_identity_sensitivity()
+        self._update_ram_visuals()
+        self._validate()
+
+    def _update_identity_sensitivity(self) -> None:
+        _name, os_type, _vcpus, _ram, _disk, _fw = self._selected_profile()
+        is_linux = os_type == OsType.LINUX
+        self.identity_fields_grid.set_sensitive(is_linux)
+        if is_linux:
+            self.identity_note_label.set_text(
+                _("Optional cloud-init unattended setup for Linux VMs. Leave password empty if not needed.")
+            )
+        else:
+            self.identity_note_label.set_text(
+                _("Cloud-init identity automation is only used for Linux VMs.")
+            )
+
+    def _update_ram_visuals(self) -> None:
+        ram_mb = int(self.ram_adj.get_value())
+        self.ram_summary_label.set_text(f"{ram_mb} MB ({ram_mb / 1024.0:.1f} GB)")
+        frac, css_class, msg = _ram_safety_state(ram_mb, self._host_ram_mb)
+        for cls in ("ram-safe", "ram-warning", "ram-critical"):
+            self.ram_safety_bar.remove_css_class(cls)
+        self.ram_safety_bar.add_css_class(css_class)
+        self.ram_safety_bar.set_fraction(frac)
+        self.ram_safety_label.set_text(msg)
+
+    def _on_disk_changed(self, _adj: Gtk.Adjustment) -> None:
+        disk_gb = int(self.disk_adj.get_value())
+        self.disk_summary_label.set_text(f"{disk_gb} GB (qcow2)")
+        self._validate()
+
+    def _on_iso_browse(self, _button: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog.new()
+        dialog.set_title(_("Select ISO Image"))
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        iso_filter = Gtk.FileFilter.new()
+        iso_filter.set_name(_("ISO Images"))
+        iso_filter.add_pattern("*.iso")
+        iso_filter.add_pattern("*.ISO")
+        filters.append(iso_filter)
+        dialog.set_filters(filters)
+        dialog.open(self, None, self._on_iso_selected)
+
+    def _on_iso_selected(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+        try:
+            file = dialog.open_finish(result)
+            if file:
+                path = file.get_path()
+                if path:
+                    self.iso_entry.set_text(path)
+        except GLib.Error:
+            pass
+
+    def _validate(self) -> bool:
+        for cls in ("error", "warning", "success"):
+            self.validation_label.remove_css_class(cls)
+
+        name = self.name_entry.get_text().strip()
+        if not name:
+            self.validation_label.set_text(_("Please enter a name for the VM"))
+            self.validation_label.add_css_class("error")
+            self.create_btn.set_sensitive(False)
+            return False
+
+        iso_path = self.iso_entry.get_text().strip()
+        if iso_path and not Path(iso_path).is_file():
+            self.validation_label.set_text(_("ISO file does not exist: {}").format(iso_path))
+            self.validation_label.add_css_class("error")
+            self.create_btn.set_sensitive(False)
+            return False
+
+        ram_mb = int(self.ram_adj.get_value())
+        vcpus = int(self.vcpu_adj.get_value())
+        if vcpus > self._host_cores:
+            self.validation_label.set_text(
+                _("Warning: vCPU count ({}) exceeds host logical cores ({})").format(vcpus, self._host_cores)
+            )
+            self.validation_label.add_css_class("warning")
+        elif self._host_ram_mb > 0 and ram_mb > int(self._host_ram_mb * 0.75):
+            self.validation_label.set_text(
+                _("Warning: RAM allocation exceeds 75% of host memory")
+            )
+            self.validation_label.add_css_class("warning")
+        else:
+            self.validation_label.set_text(_("Ready to create virtual machine"))
+            self.validation_label.add_css_class("success")
+
+        self.create_btn.set_sensitive(True)
+        return True
+
+    def _on_create_clicked(self, _button: Gtk.Button) -> None:
+        if not self._validate():
+            return
+
+        _name, os_type, _vcpus, _ram, _disk, _fw = self._selected_profile()
+        firmware = FirmwareType.UEFI if self.firmware_dropdown.get_selected() == 0 else FirmwareType.BIOS
+        network_mode = NetworkMode.USER_NAT if self.network_dropdown.get_selected() == 0 else NetworkMode.ISOLATED
+
+        self.create_btn.set_sensitive(False)
+        self.create_btn.set_label(_("Creating..."))
+
+        def on_done(vm_id: Optional[str]) -> None:
+            if vm_id:
+                self.close()
+            else:
+                self.create_btn.set_sensitive(True)
+                self.create_btn.set_label(_("Create"))
+                error = self.parent_window.state.get_last_error()
+                msg = _("Failed to create VM: {}").format(error) if error else _("Failed to create VM")
+                self.validation_label.set_text(msg)
+                self.validation_label.add_css_class("error")
+
+        self.parent_window.state.create_vm(
+            name=self.name_entry.get_text().strip(),
+            os_type=os_type,
+            vcpus=int(self.vcpu_adj.get_value()),
+            memory_mb=int(self.ram_adj.get_value()),
+            disk_size_gb=int(self.disk_adj.get_value()),
+            network_mode=network_mode,
+            firmware=firmware,
+            iso_path=self.iso_entry.get_text().strip() or None,
+            username=self.username_entry.get_text().strip() or "user",
+            password=self.password_entry.get_text() if os_type == OsType.LINUX else "",
+            hostname=self.hostname_entry.get_text().strip() or "librevm",
+            passwordless_sudo=bool(self.passwordless_sudo_check.get_active()) if os_type == OsType.LINUX else False,
+            callback=on_done,
+        )
+
+
+# ------------------------------------------------------------------
+# Modal Window: Edit VM Hardware Settings
+# ------------------------------------------------------------------
+
+class EditVmDialog(Gtk.Window):
+    """Modal window to edit stopped VM hardware settings (vCPU, RAM, Disk grow, ISO, Firmware)."""
+
+    def __init__(self, parent: "LibreVMWindow", vm: VmConfig):
+        super().__init__(transient_for=parent, modal=True)
+        self.parent_window = parent
+        self.vm = vm
+        self._initial_iso = vm.iso_path or ""
+        self._iso_ejected = False
+        self.set_title(_("Edit VM Settings — {}").format(vm.name))
+        self.set_default_size(600, 500)
+        self.set_resizable(True)
+        if parent.has_css_class("librevm-dark"):
+            self.add_css_class("librevm-dark")
+
+        host_info = parent.state.host_info
+        self._host_cores = host_info.cpu_cores if (host_info and host_info.cpu_cores > 0) else 8
+        self._host_ram_mb = (
+            host_info.total_memory_mb
+            if (host_info and host_info.total_memory_mb > 0)
+            else 16384
+        )
+        self._is_editable = vm.status == VmStatus.STOPPED
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_child(root)
+
+        # Header
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        header.add_css_class("librevm-modal-header")
+        icon = Gtk.Image.new_from_icon_name("preferences-system-symbolic")
+        icon.set_pixel_size(24)
+        header.append(icon)
+
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        title_box.set_hexpand(True)
+        title_lbl = Gtk.Label(label=_("Edit Settings: {}").format(vm.name))
+        title_lbl.add_css_class("librevm-modal-title")
+        title_lbl.set_halign(Gtk.Align.START)
+        sub_lbl = Gtk.Label(label=_("Modify vCPU, memory, firmware, ISO image, or expand virtual disk"))
+        sub_lbl.add_css_class("librevm-modal-subtitle")
+        sub_lbl.set_halign(Gtk.Align.START)
+        title_box.append(title_lbl)
+        title_box.append(sub_lbl)
+        header.append(title_box)
+        root.append(header)
+
+        # Body
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        body.set_margin_top(16)
+        body.set_margin_bottom(16)
+        body.set_margin_start(20)
+        body.set_margin_end(20)
+
+        if not self._is_editable:
+            self.running_warn_label = Gtk.Label(
+                label=_("This virtual machine is currently running. Shut it down before changing hardware settings.")
+            )
+            self.running_warn_label.add_css_class("librevm-warn-banner")
+            self.running_warn_label.set_halign(Gtk.Align.FILL)
+            self.running_warn_label.set_xalign(0.0)
+            self.running_warn_label.set_wrap(True)
+            body.append(self.running_warn_label)
+        else:
+            self.running_warn_label = None
+
+        self.form_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.form_box.set_sensitive(self._is_editable)
+
+        # vCPU
+        vcpu_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        vcpu_lbl = Gtk.Label(label=_("vCPUs"))
+        vcpu_lbl.add_css_class("esxi-metric-title")
+        vcpu_lbl.set_halign(Gtk.Align.START)
+        vcpu_lbl.set_hexpand(True)
+        vcpu_head.append(vcpu_lbl)
+        vcpu_limit = Gtk.Label(label=_("Host CPU limit: {} logical cores").format(self._host_cores))
+        vcpu_limit.add_css_class("dim-label")
+        vcpu_head.append(vcpu_limit)
+        self.form_box.append(vcpu_head)
+
+        vcpu_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        max_vcpus = max(self._host_cores, vm.vcpus, 16)
+        self.vcpu_adj = Gtk.Adjustment(value=vm.vcpus, lower=1, upper=max_vcpus, step_increment=1, page_increment=2)
+        self.vcpu_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.vcpu_adj)
+        self.vcpu_scale.set_digits(0)
+        self.vcpu_scale.set_draw_value(False)
+        self.vcpu_scale.set_hexpand(True)
+        self.vcpu_spin = Gtk.SpinButton(adjustment=self.vcpu_adj, climb_rate=1, digits=0)
+        self.vcpu_spin.set_size_request(90, -1)
+        vcpu_row.append(self.vcpu_scale)
+        vcpu_row.append(self.vcpu_spin)
+        self.form_box.append(vcpu_row)
+
+        # Memory
+        ram_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ram_lbl = Gtk.Label(label=_("Memory (RAM)"))
+        ram_lbl.add_css_class("esxi-metric-title")
+        ram_lbl.set_halign(Gtk.Align.START)
+        ram_lbl.set_hexpand(True)
+        ram_head.append(ram_lbl)
+        self.ram_summary_label = Gtk.Label(label=f"{vm.memory_mb} MB")
+        self.ram_summary_label.add_css_class("esxi-metric-value")
+        self.ram_summary_label.add_css_class("monospace")
+        ram_head.append(self.ram_summary_label)
+        self.form_box.append(ram_head)
+
+        ram_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        max_ram_mb = max(self._host_ram_mb, vm.memory_mb, 8192)
+        self.ram_adj = Gtk.Adjustment(
+            value=vm.memory_mb, lower=256, upper=max_ram_mb, step_increment=256, page_increment=1024
+        )
+        self.ram_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.ram_adj)
+        self.ram_scale.set_digits(0)
+        self.ram_scale.set_draw_value(False)
+        self.ram_scale.set_hexpand(True)
+        self.ram_spin = Gtk.SpinButton(adjustment=self.ram_adj, climb_rate=256, digits=0)
+        self.ram_spin.set_size_request(110, -1)
+        ram_row.append(self.ram_scale)
+        ram_row.append(self.ram_spin)
+        self.form_box.append(ram_row)
+
+        self.ram_safety_bar = Gtk.ProgressBar()
+        self.ram_safety_bar.add_css_class("esxi-progress")
+        self.form_box.append(self.ram_safety_bar)
+
+        self.ram_safety_label = Gtk.Label(label="")
+        self.ram_safety_label.set_halign(Gtk.Align.START)
+        self.form_box.append(self.ram_safety_label)
+        self.ram_adj.connect("value-changed", lambda _: self._update_ram_visuals())
+
+        # Disk Size (Grow-Only)
+        disk_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        disk_lbl = Gtk.Label(label=_("Disk Size (GB)"))
+        disk_lbl.add_css_class("esxi-metric-title")
+        disk_lbl.set_halign(Gtk.Align.START)
+        disk_lbl.set_hexpand(True)
+        disk_head.append(disk_lbl)
+        disk_hint = Gtk.Label(
+            label=_("Current: {} GB (expand only; shrinking disabled)").format(vm.disk_size_gb)
+        )
+        disk_hint.add_css_class("dim-label")
+        disk_head.append(disk_hint)
+        self.form_box.append(disk_head)
+
+        disk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        max_disk_gb = max(2048, vm.disk_size_gb + 512)
+        self.disk_adj = Gtk.Adjustment(
+            value=vm.disk_size_gb,
+            lower=vm.disk_size_gb,
+            upper=max_disk_gb,
+            step_increment=1,
+            page_increment=10,
+        )
+        self.disk_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.disk_adj)
+        self.disk_scale.set_digits(0)
+        self.disk_scale.set_draw_value(False)
+        self.disk_scale.set_hexpand(True)
+        self.disk_spin = Gtk.SpinButton(adjustment=self.disk_adj, climb_rate=5, digits=0)
+        self.disk_spin.set_size_request(100, -1)
+        disk_row.append(self.disk_scale)
+        disk_row.append(self.disk_spin)
+        self.form_box.append(disk_row)
+
+        # Firmware
+        fw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        fw_lbl = Gtk.Label(label=_("Firmware"))
+        fw_lbl.add_css_class("esxi-metric-title")
+        fw_lbl.set_halign(Gtk.Align.START)
+        fw_lbl.set_size_request(110, -1)
+        self.firmware_dropdown = Gtk.DropDown.new_from_strings([_("UEFI"), _("BIOS")])
+        self.firmware_dropdown.set_selected(0 if vm.firmware == FirmwareType.UEFI else 1)
+        self.firmware_dropdown.set_hexpand(True)
+        fw_row.append(fw_lbl)
+        fw_row.append(self.firmware_dropdown)
+        self.form_box.append(fw_row)
+
+        # ISO Attach / Change / Eject
+        iso_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        iso_lbl = Gtk.Label(label=_("ISO Image"))
+        iso_lbl.add_css_class("esxi-metric-title")
+        iso_lbl.set_halign(Gtk.Align.START)
+        iso_lbl.set_size_request(110, -1)
+        iso_row.append(iso_lbl)
+
+        self.iso_entry = Gtk.Entry()
+        self.iso_entry.set_hexpand(True)
+        self.iso_entry.set_text(self._initial_iso)
+        self.iso_entry.set_placeholder_text(_("No ISO attached"))
+        self.iso_entry.connect("changed", self._on_iso_text_changed)
+        iso_row.append(self.iso_entry)
+
+        browse_btn = Gtk.Button(label=_("Browse"))
+        browse_btn.add_css_class("esxi-toolbar-btn")
+        browse_btn.connect("clicked", self._on_iso_browse)
+        iso_row.append(browse_btn)
+
+        self.eject_iso_btn = Gtk.Button(label=_("Eject ISO"))
+        self.eject_iso_btn.add_css_class("esxi-toolbar-btn")
+        self.eject_iso_btn.connect("clicked", self._on_eject_iso)
+        iso_row.append(self.eject_iso_btn)
+        self.form_box.append(iso_row)
+
+        body.append(self.form_box)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_vexpand(True)
+        scrolled.add_css_class("librevm-modal-body")
+        scrolled.set_child(body)
+        root.append(scrolled)
+
+        # Footer
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        footer.add_css_class("librevm-modal-footer")
+
+        self.status_label = Gtk.Label(label="")
+        self.status_label.set_halign(Gtk.Align.START)
+        self.status_label.set_hexpand(True)
+        self.status_label.set_wrap(True)
+        footer.append(self.status_label)
+
+        self.cancel_btn = Gtk.Button(label=_("Cancel"))
+        self.cancel_btn.add_css_class("esxi-toolbar-btn")
+        self.cancel_btn.connect("clicked", lambda _: self.close())
+        footer.append(self.cancel_btn)
+
+        self.save_btn = Gtk.Button(label=_("Save Changes"))
+        self.save_btn.add_css_class("esxi-primary-btn")
+        self.save_btn.set_sensitive(self._is_editable)
+        self.save_btn.connect("clicked", self._on_save_clicked)
+        footer.append(self.save_btn)
+        root.append(footer)
+
+        self._update_ram_visuals()
+        self._update_eject_sensitivity()
+
+    def _update_ram_visuals(self) -> None:
+        ram_mb = int(self.ram_adj.get_value())
+        self.ram_summary_label.set_text(f"{ram_mb} MB ({ram_mb / 1024.0:.1f} GB)")
+        frac, css_class, msg = _ram_safety_state(ram_mb, self._host_ram_mb)
+        for cls in ("ram-safe", "ram-warning", "ram-critical"):
+            self.ram_safety_bar.remove_css_class(cls)
+        self.ram_safety_bar.add_css_class(css_class)
+        self.ram_safety_bar.set_fraction(frac)
+        self.ram_safety_label.set_text(msg)
+
+    def _update_eject_sensitivity(self) -> None:
+        has_iso = bool(self.iso_entry.get_text().strip())
+        self.eject_iso_btn.set_sensitive(self._is_editable and has_iso)
+
+    def _on_iso_text_changed(self, _entry: Gtk.Entry) -> None:
+        if self.iso_entry.get_text().strip():
+            self._iso_ejected = False
+        self._update_eject_sensitivity()
+
+    def _on_eject_iso(self, _button: Gtk.Button) -> None:
+        self._iso_ejected = True
+        self.iso_entry.set_text("")
+        self._update_eject_sensitivity()
+
+    def _on_iso_browse(self, _button: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog.new()
+        dialog.set_title(_("Select ISO Image"))
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        iso_filter = Gtk.FileFilter.new()
+        iso_filter.set_name(_("ISO Images"))
+        iso_filter.add_pattern("*.iso")
+        iso_filter.add_pattern("*.ISO")
+        filters.append(iso_filter)
+        dialog.set_filters(filters)
+        dialog.open(self, None, self._on_iso_selected)
+
+    def _on_iso_selected(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+        try:
+            file = dialog.open_finish(result)
+            if file:
+                path = file.get_path()
+                if path:
+                    self._iso_ejected = False
+                    self.iso_entry.set_text(path)
+        except GLib.Error:
+            pass
+
+    def _on_save_clicked(self, _button: Gtk.Button) -> None:
+        if not self._is_editable:
+            return
+
+        new_iso = self.iso_entry.get_text().strip()
+        if new_iso and not Path(new_iso).is_file():
+            self.status_label.set_text(_("ISO file does not exist: {}").format(new_iso))
+            self.status_label.add_css_class("error")
+            return
+
+        new_vcpus = int(self.vcpu_adj.get_value())
+        new_ram = int(self.ram_adj.get_value())
+        new_disk = int(self.disk_adj.get_value())
+        new_fw = FirmwareType.UEFI if self.firmware_dropdown.get_selected() == 0 else FirmwareType.BIOS
+
+        eject_iso = False
+        iso_arg: Optional[str] = None
+        if not new_iso and (self._initial_iso or self._iso_ejected):
+            eject_iso = True
+        elif new_iso and new_iso != self._initial_iso:
+            iso_arg = new_iso
+
+        self.save_btn.set_sensitive(False)
+        self.save_btn.set_label(_("Saving..."))
+        self.status_label.remove_css_class("error")
+        self.status_label.set_text(_("Applying hardware settings..."))
+
+        def on_done(success: bool, error: Optional[str]) -> None:
+            if success:
+                self.parent_window._update_ui()
+                if (
+                    self.parent_window._current_detail_vm_id == self.vm.id
+                    and self.parent_window.content_stack.get_visible_child_name() == "detail"
+                ):
+                    self.parent_window._refresh_vm_detail(self.vm.id)
+                self.close()
+            else:
+                self.save_btn.set_sensitive(True)
+                self.save_btn.set_label(_("Save Changes"))
+                msg = _("Failed to update VM: {}").format(error) if error else _("Failed to update VM")
+                self.status_label.set_text(msg)
+                self.status_label.add_css_class("error")
+
+        self.parent_window.state.update_vm(
+            vm_id=self.vm.id,
+            vcpus=new_vcpus,
+            memory_mb=new_ram,
+            disk_size_gb=new_disk,
+            firmware=new_fw,
+            iso_path=iso_arg,
+            eject_iso=eject_iso,
+            callback=on_done,
+        )
+
+
+# ------------------------------------------------------------------
+# Main Application Window
+# ------------------------------------------------------------------
 
 class LibreVMWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application):
+        # Resolve & initialize startup translations BEFORE creating any widgets
+        self._settings: Dict[str, Any] = load_settings()
+        if _active_language is None:
+            setup_gettext(resolve_startup_language())
+
         super().__init__(application=app)
         self.set_default_size(1200, 800)
         self.set_title(_("LibreVM"))
@@ -49,17 +1923,30 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.state = LibreVMState()
         self.state.add_callback(self._on_state_changed)
         self._current_detail_vm_id: Optional[str] = None
-        self._navigator_visible: bool = True
+        self._navigator_collapsed: bool = False
+        self._host_tree_expanded: bool = False
         self._tasks_expanded: bool = True
         self._poll_source_id: Optional[int] = None
         self._destroyed: bool = False
         self._nav_rows: Dict[str, Gtk.ListBoxRow] = {}
         self._nav_labels: Dict[str, Gtk.Label] = {}
+        self._nav_icons: Dict[str, Gtk.Image] = {}
         self._table_header_labels: List[List[Gtk.Label]] = []
+        self._active_create_dialog: Optional[NewVmDialog] = None
+        self._active_edit_dialog: Optional[EditVmDialog] = None
+        self._updating_settings_controls: bool = False
+        self._style_manager = Adw.StyleManager.get_default()
+        self._style_dark_handler_id: Optional[int] = None
+        self._css_provider: Optional[Gtk.CssProvider] = None
 
         self._configure_icon_theme()
-        self._setup_ui()
         self._setup_css()
+        self._apply_theme(self._settings.get("theme", "system"), persist=False)
+        self._style_dark_handler_id = self._style_manager.connect(
+            "notify::dark", self._on_style_dark_changed
+        )
+
+        self._setup_ui()
 
         self.connect("close-request", self._on_window_cleanup)
         self.connect("destroy", self._on_window_cleanup)
@@ -69,7 +1956,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._poll_source_id = GLib.timeout_add_seconds(5, self._on_periodic_refresh)
 
     # ------------------------------------------------------------------
-    # Lifecycle & icon setup
+    # Lifecycle, theme & icon setup
     # ------------------------------------------------------------------
 
     def _configure_icon_theme(self) -> None:
@@ -108,18 +1995,50 @@ class LibreVMWindow(Adw.ApplicationWindow):
                 return candidate
         return None
 
-    def _create_brand_icon(self) -> Gtk.Image:
+    def _create_brand_icon(self, pixel_size: int = 24) -> Gtk.Image:
         icon_path = self._resolve_brand_icon_path()
         if icon_path is not None:
             try:
                 image = Gtk.Image.new_from_file(str(icon_path))
-                image.set_pixel_size(24)
+                image.set_pixel_size(pixel_size)
                 return image
             except Exception:
                 pass
         image = Gtk.Image.new_from_icon_name("computer-symbolic")
-        image.set_pixel_size(24)
+        image.set_pixel_size(pixel_size)
         return image
+
+    def _sync_dark_css_class(self) -> None:
+        is_dark = bool(self._style_manager.get_dark())
+        targets: List[Optional[Gtk.Widget]] = [
+            self,
+            self._active_create_dialog,
+            self._active_edit_dialog,
+        ]
+        for target in targets:
+            if target is None:
+                continue
+            if is_dark:
+                target.add_css_class("librevm-dark")
+            else:
+                target.remove_css_class("librevm-dark")
+
+    def _on_style_dark_changed(self, *_args: Any) -> None:
+        if not self._destroyed:
+            self._sync_dark_css_class()
+
+    def _apply_theme(self, theme: str, persist: bool = True) -> None:
+        normalized = normalize_theme(theme)
+        self._settings["theme"] = normalized
+        scheme_map = {
+            "system": Adw.ColorScheme.DEFAULT,
+            "light": Adw.ColorScheme.FORCE_LIGHT,
+            "dark": Adw.ColorScheme.FORCE_DARK,
+        }
+        self._style_manager.set_color_scheme(scheme_map[normalized])
+        self._sync_dark_css_class()
+        if persist:
+            save_settings(self._settings)
 
     def destroy(self) -> None:
         self._on_window_cleanup()
@@ -133,6 +2052,21 @@ class LibreVMWindow(Adw.ApplicationWindow):
             except Exception:
                 pass
             self._poll_source_id = None
+        if self._style_dark_handler_id is not None:
+            try:
+                self._style_manager.disconnect(self._style_dark_handler_id)
+            except Exception:
+                pass
+            self._style_dark_handler_id = None
+        for dlg in (self._active_create_dialog, self._active_edit_dialog):
+            if dlg is not None:
+                try:
+                    dlg.close()
+                    dlg.destroy()
+                except Exception:
+                    pass
+        self._active_create_dialog = None
+        self._active_edit_dialog = None
         return False
 
     def _on_periodic_refresh(self) -> bool:
@@ -154,11 +2088,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         root_box.append(self._setup_top_header())
 
-        self.split_view = Adw.NavigationSplitView()
-        self.split_view.set_vexpand(True)
-        self.split_view.set_min_sidebar_width(220)
-        self.split_view.set_max_sidebar_width(280)
-        root_box.append(self.split_view)
+        self.main_split = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.main_split.set_vexpand(True)
+        root_box.append(self.main_split)
 
         self._setup_navigator()
         self._setup_main_pane()
@@ -167,9 +2099,10 @@ class LibreVMWindow(Adw.ApplicationWindow):
         handle = Gtk.WindowHandle()
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         bar.add_css_class("esxi-topbar")
+        self.topbar_box = bar
 
-        # Far left: icon + LibreVM title + Navigator collapse/expand button
-        self.brand_icon = self._create_brand_icon()
+        # Left side ONLY: LibreVM icon + title + Navigator rail toggle
+        self.brand_icon = self._create_brand_icon(24)
         self.brand_icon.add_css_class("esxi-brand-icon")
         bar.append(self.brand_icon)
 
@@ -179,7 +2112,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         self.nav_toggle_btn = Gtk.Button.new_from_icon_name("sidebar-show-symbolic")
         self.nav_toggle_btn.add_css_class("esxi-topbar-btn")
-        self.nav_toggle_btn.set_tooltip_text(_("Toggle Navigator"))
+        self.nav_toggle_btn.set_tooltip_text(_("Collapse Navigator"))
         self.nav_toggle_btn.connect("clicked", self._on_toggle_navigator)
         bar.append(self.nav_toggle_btn)
 
@@ -187,125 +2120,221 @@ class LibreVMWindow(Adw.ApplicationWindow):
         spacer.set_hexpand(True)
         bar.append(spacer)
 
-        # Right side: quick VM search, host user@hostname, TR/EN selector, Help, window controls
-        self.search_entry = Gtk.SearchEntry()
-        self.search_entry.add_css_class("esxi-search")
-        self.search_entry.set_placeholder_text(_("Search VMs..."))
-        self.search_entry.set_size_request(210, -1)
-        self.search_entry.connect("search-changed", self._on_search_changed)
-        bar.append(self.search_entry)
-
-        host_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        host_box.add_css_class("esxi-host-chip")
-        host_icon = Gtk.Image.new_from_icon_name("avatar-default-symbolic")
-        host_icon.set_pixel_size(14)
-        host_box.append(host_icon)
-        self.host_user_label = Gtk.Label(label=get_host_label())
-        self.host_user_label.add_css_class("esxi-host-label")
-        host_box.append(self.host_user_label)
-        bar.append(host_box)
-
-        self.lang_combo = Gtk.ComboBoxText()
-        self.lang_combo.add_css_class("esxi-lang-combo")
-        self.lang_combo.append("en", "EN")
-        self.lang_combo.append("tr", "TR")
-        raw_locale = (locale.getlocale()[0] or "en").lower()
-        current_locale = "tr" if raw_locale.startswith(("tr", "turkish")) else "en"
-        self.lang_combo.set_active_id(current_locale)
-        self.lang_combo.set_tooltip_text(_("Language"))
-        self.lang_combo.connect("changed", self._on_language_changed)
-        bar.append(self.lang_combo)
-
-        self.help_btn = Gtk.Button(label=_("Help"))
-        self.help_btn.add_css_class("esxi-topbar-btn")
-        self.help_btn.set_tooltip_text(_("Help & About"))
-        self.help_btn.connect("clicked", self._on_help_clicked)
-        bar.append(self.help_btn)
-
-        controls = Gtk.WindowControls(side=Gtk.PackType.END)
-        controls.add_css_class("esxi-window-controls")
-        bar.append(controls)
+        # Right side ONLY: native window controls (_, □, ×)
+        self.window_controls = Gtk.WindowControls(side=Gtk.PackType.END)
+        self.window_controls.add_css_class("esxi-window-controls")
+        bar.append(self.window_controls)
 
         handle.set_child(bar)
         return handle
 
     # ------------------------------------------------------------------
-    # Left Collapsible Navigator
+    # Left Collapsible Navigator (Icon-Only Rail + VMs above Host)
     # ------------------------------------------------------------------
 
     def _setup_navigator(self) -> None:
         self.navigator_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.navigator_box.add_css_class("esxi-navigator")
+        self.navigator_box.set_size_request(NAV_EXPANDED_WIDTH, -1)
+        self.navigator_box.set_vexpand(True)
 
-        nav_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        nav_header.add_css_class("esxi-nav-header")
+        self.nav_header_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.nav_header_box.add_css_class("esxi-nav-header")
         self.nav_header_label = Gtk.Label(label=_("Navigator"))
         self.nav_header_label.set_halign(Gtk.Align.START)
         self.nav_header_label.set_hexpand(True)
-        nav_header.append(self.nav_header_label)
-        self.navigator_box.append(nav_header)
+        self.nav_header_box.append(self.nav_header_label)
+        self.navigator_box.append(self.nav_header_box)
 
+        nav_scroll_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        # Top section: Virtual Machines header row (above Host)
+        self.vms_nav_list = Gtk.ListBox()
+        self.vms_nav_list.add_css_class("esxi-nav-list")
+        self.vms_nav_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.vms_nav_list.connect("row-selected", self._on_nav_selected)
+
+        self.vm_count_badge = Gtk.Label(label="0/0")
+        self.vm_count_badge.add_css_class("esxi-badge")
+
+        vms_row = self._build_nav_row(
+            nav_id="vms",
+            label_text=_("Virtual Machines"),
+            icon_name="system-run-symbolic",
+            is_sub=False,
+            trailing_widget=self.vm_count_badge,
+        )
+        self.vms_nav_list.append(vms_row)
+        nav_scroll_content.append(self.vms_nav_list)
+
+        # Dynamic VM list directly below Virtual Machines & above Host
+        self.nav_vm_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.nav_vm_list_box.add_css_class("esxi-nav-vm-container")
+        nav_scroll_content.append(self.nav_vm_list_box)
+
+        # Main navigation tree: Host (collapsible -> Manage, Monitor), Storage, Networking, Settings, About
         self.navigator_list = Gtk.ListBox()
         self.navigator_list.add_css_class("esxi-nav-list")
         self.navigator_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.navigator_list.connect("row-selected", self._on_nav_selected)
 
-        nav_items = [
-            ("host", _("Host"), "computer-symbolic", False),
-            ("host_manage", _("Manage"), "emblem-system-symbolic", True),
-            ("host_monitor", _("Monitor"), "utilities-system-monitor-symbolic", True),
-            ("vms", _("Virtual Machines"), "system-run-symbolic", False),
-            ("storage", _("Storage"), "drive-harddisk-symbolic", False),
-            ("networking", _("Networking"), "network-wired-symbolic", False),
+        self.host_expand_btn = Gtk.Button(label="▸")
+        self.host_expand_btn.add_css_class("esxi-nav-expand-btn")
+        self.host_expand_btn.set_tooltip_text(_("Expand / Collapse Host"))
+        self.host_expand_btn.connect("clicked", self._on_toggle_host_tree)
+
+        monitor_icon = _resolve_icon_name(
+            [
+                "power-profile-performance-symbolic",
+                "utilities-system-monitor-symbolic",
+                "applications-utilities-symbolic",
+                "video-display-symbolic",
+            ]
+        )
+        settings_icon = _resolve_icon_name(
+            ["preferences-system-symbolic", "emblem-system-symbolic"]
+        )
+        about_icon = _resolve_icon_name(
+            ["help-about-symbolic", "dialog-information-symbolic"]
+        )
+
+        nav_items: List[Tuple[str, str, str, bool, Optional[Gtk.Widget]]] = [
+            ("host", _("Host"), "computer-symbolic", False, self.host_expand_btn),
+            ("host_manage", _("Manage"), "emblem-system-symbolic", True, None),
+            ("host_monitor", _("Monitor"), monitor_icon, True, None),
+            ("storage", _("Storage"), "drive-harddisk-symbolic", False, None),
+            ("networking", _("Networking"), "network-wired-symbolic", False, None),
+            ("settings", _("Settings"), settings_icon, False, None),
+            ("about", _("About"), about_icon, False, None),
         ]
 
-        self.vm_count_badge = Gtk.Label(label="0/0")
-        self.vm_count_badge.add_css_class("esxi-badge")
-
-        for nav_id, label_text, icon_name, is_sub in nav_items:
-            row = Gtk.ListBoxRow()
-            row.nav_id = nav_id
-            row.add_css_class("esxi-nav-row")
-            if is_sub:
-                row.add_css_class("esxi-nav-subrow")
-
-            row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            icon = Gtk.Image.new_from_icon_name(icon_name)
-            icon.set_pixel_size(16)
-            row_box.append(icon)
-
-            lbl = Gtk.Label(label=label_text)
-            lbl.set_halign(Gtk.Align.START)
-            lbl.set_hexpand(True)
-            row_box.append(lbl)
-            self._nav_labels[nav_id] = lbl
-
-            if nav_id == "vms":
-                row_box.append(self.vm_count_badge)
-
-            row.set_child(row_box)
+        for nav_id, label_text, icon_name, is_sub, leading_widget in nav_items:
+            row = self._build_nav_row(
+                nav_id=nav_id,
+                label_text=label_text,
+                icon_name=icon_name,
+                is_sub=is_sub,
+                leading_widget=leading_widget,
+            )
             self.navigator_list.append(row)
-            self._nav_rows[nav_id] = row
+
+        nav_scroll_content.append(self.navigator_list)
 
         scrolled = Gtk.ScrolledWindow()
-        scrolled.set_child(self.navigator_list)
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_child(nav_scroll_content)
         scrolled.set_vexpand(True)
         self.navigator_box.append(scrolled)
 
-        sidebar_page = Adw.NavigationPage.new(self.navigator_box, _("Navigator"))
-        self.split_view.set_sidebar(sidebar_page)
+        self.main_split.append(self.navigator_box)
+        self._apply_host_tree_visibility()
         self.navigator_list.select_row(self._nav_rows["host"])
 
-    def _on_toggle_navigator(self, _button: Optional[Gtk.Button] = None) -> None:
-        self._navigator_visible = not self._navigator_visible
-        self.split_view.set_collapsed(not self._navigator_visible)
-        self.split_view.set_show_content(True)
-        self.navigator_box.set_visible(self._navigator_visible)
+    def _build_nav_row(
+        self,
+        nav_id: str,
+        label_text: str,
+        icon_name: str,
+        is_sub: bool = False,
+        leading_widget: Optional[Gtk.Widget] = None,
+        trailing_widget: Optional[Gtk.Widget] = None,
+    ) -> Gtk.ListBoxRow:
+        row = Gtk.ListBoxRow()
+        row.nav_id = nav_id
+        row.add_css_class("esxi-nav-row")
+        if is_sub:
+            row.add_css_class("esxi-nav-subrow")
+        row.set_tooltip_text(label_text)
 
-    def _on_nav_selected(self, _list_box: Gtk.ListBox, row: Optional[Gtk.ListBoxRow]) -> None:
+        row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_box.set_valign(Gtk.Align.CENTER)
+        row.row_box = row_box
+
+        if leading_widget is not None:
+            row_box.append(leading_widget)
+
+        icon = Gtk.Image.new_from_icon_name(icon_name)
+        icon.set_pixel_size(16)
+        icon.add_css_class("esxi-nav-icon")
+        row_box.append(icon)
+        self._nav_icons[nav_id] = icon
+
+        lbl = Gtk.Label(label=label_text)
+        lbl.set_halign(Gtk.Align.START)
+        lbl.set_hexpand(True)
+        lbl.set_ellipsize(3)
+        row_box.append(lbl)
+        self._nav_labels[nav_id] = lbl
+
+        if trailing_widget is not None:
+            row_box.append(trailing_widget)
+
+        row.set_child(row_box)
+        self._nav_rows[nav_id] = row
+        return row
+
+    def _apply_host_tree_visibility(self) -> None:
+        self.host_expand_btn.set_label("▾" if self._host_tree_expanded else "▸")
+        for sub_id in ("host_manage", "host_monitor"):
+            row = self._nav_rows.get(sub_id)
+            if row is not None:
+                row.set_visible(self._host_tree_expanded)
+
+    def _on_toggle_host_tree(self, _button: Optional[Gtk.Button] = None) -> None:
+        self._host_tree_expanded = not self._host_tree_expanded
+        self._apply_host_tree_visibility()
+
+    def _on_toggle_navigator(self, _button: Optional[Gtk.Button] = None) -> None:
+        """Toggle between expanded sidebar and ~54px icon-only rail (never fully hidden)."""
+        self._navigator_collapsed = not self._navigator_collapsed
+        collapsed = self._navigator_collapsed
+
+        # Sidebar stays visible in both modes!
+        self.navigator_box.set_visible(True)
+        if collapsed:
+            self.navigator_box.add_css_class("esxi-navigator-collapsed")
+            self.navigator_box.set_size_request(NAV_RAIL_WIDTH, -1)
+            self.nav_toggle_btn.set_tooltip_text(_("Expand Navigator"))
+        else:
+            self.navigator_box.remove_css_class("esxi-navigator-collapsed")
+            self.navigator_box.set_size_request(NAV_EXPANDED_WIDTH, -1)
+            self.nav_toggle_btn.set_tooltip_text(_("Collapse Navigator"))
+
+        self.nav_header_box.set_visible(not collapsed)
+        self.vm_count_badge.set_visible(not collapsed)
+        self.host_expand_btn.set_visible(not collapsed)
+
+        for nav_id, lbl in self._nav_labels.items():
+            lbl.set_visible(not collapsed)
+            row = self._nav_rows.get(nav_id)
+            if row is not None and hasattr(row, "row_box"):
+                row.row_box.set_halign(Gtk.Align.CENTER if collapsed else Gtk.Align.FILL)
+
+        self._update_sidebar_vm_list()
+
+    def _select_nav_item(self, nav_id: str) -> None:
+        row = self._nav_rows.get(nav_id)
+        if row is None:
+            return
+        if nav_id == "vms":
+            self.navigator_list.unselect_all()
+            self.vms_nav_list.select_row(row)
+        else:
+            self.vms_nav_list.unselect_all()
+            if nav_id in ("host_manage", "host_monitor") and not self._host_tree_expanded:
+                self._host_tree_expanded = True
+                self._apply_host_tree_visibility()
+            self.navigator_list.select_row(row)
+
+    def _on_nav_selected(self, list_box: Gtk.ListBox, row: Optional[Gtk.ListBoxRow]) -> None:
         if row is None:
             return
         nav_id = getattr(row, "nav_id", None)
+        if list_box is self.vms_nav_list:
+            self.navigator_list.unselect_all()
+        else:
+            self.vms_nav_list.unselect_all()
+
         page_map = {
             "host": "overview",
             "host_manage": "host_manage",
@@ -313,12 +2342,120 @@ class LibreVMWindow(Adw.ApplicationWindow):
             "vms": "vms",
             "storage": "storage",
             "networking": "networking",
+            "settings": "settings",
+            "about": "about",
         }
         target_page = page_map.get(nav_id)
         if target_page and hasattr(self, "content_stack"):
             self._current_detail_vm_id = None
             self.content_stack.set_visible_child_name(target_page)
             self._update_toolbar_sensitivity()
+
+    def _update_sidebar_vm_list(self) -> None:
+        """Render the VM list directly above Host in the Navigator."""
+        self._clear_box(self.nav_vm_list_box)
+        vms = sorted(self.state.get_all_vms(), key=lambda v: v.name.lower())
+
+        if not vms:
+            if not self._navigator_collapsed:
+                empty_lbl = Gtk.Label(label=_("No virtual machines yet"))
+                empty_lbl.add_css_class("dim-label")
+                empty_lbl.add_css_class("esxi-nav-vm-specs")
+                empty_lbl.set_halign(Gtk.Align.START)
+                empty_lbl.set_margin_start(6)
+                empty_lbl.set_margin_top(2)
+                empty_lbl.set_margin_bottom(2)
+                self.nav_vm_list_box.append(empty_lbl)
+            return
+
+        for vm in vms:
+            ram_str = _format_ram(vm.memory_mb)
+            status_text = _(vm.status.value.capitalize())
+            specs_line = f"{vm.vcpus} vCPU · {ram_str} · {vm.disk_size_gb} GB"
+            tooltip = f"{vm.name} ({status_text}) — {specs_line}"
+
+            if self._navigator_collapsed:
+                rail_btn = Gtk.Button()
+                rail_btn.vm_id = vm.id
+                rail_btn.add_css_class("esxi-nav-vm-rail-btn")
+                rail_btn.set_tooltip_text(tooltip)
+                rail_btn.set_halign(Gtk.Align.CENTER)
+
+                inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+                inner.set_halign(Gtk.Align.CENTER)
+                dot = Gtk.Label(label="●")
+                dot.add_css_class(f"dot-{vm.status.value}")
+                inner.append(dot)
+                vm_icon = Gtk.Image.new_from_icon_name("computer-symbolic")
+                vm_icon.set_pixel_size(14)
+                vm_icon.add_css_class("esxi-nav-icon")
+                inner.append(vm_icon)
+                rail_btn.set_child(inner)
+                rail_btn.connect("clicked", lambda _btn, vid=vm.id: self._show_vm_detail(vid))
+                self.nav_vm_list_box.append(rail_btn)
+                continue
+
+            item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            item.vm_id = vm.id
+            item.add_css_class("esxi-nav-vm-item")
+            item.set_tooltip_text(tooltip)
+
+            # Row 1: status dot + VM name
+            top_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            dot = Gtk.Label(label="●")
+            dot.add_css_class(f"dot-{vm.status.value}")
+            top_line.append(dot)
+
+            name_btn = Gtk.Button()
+            name_btn.add_css_class("esxi-nav-vm-name-btn")
+            name_btn.set_hexpand(True)
+            name_lbl = Gtk.Label(label=vm.name)
+            name_lbl.set_halign(Gtk.Align.START)
+            name_lbl.set_ellipsize(3)
+            name_btn.set_child(name_lbl)
+            name_btn.connect("clicked", lambda _btn, vid=vm.id: self._show_vm_detail(vid))
+            top_line.append(name_btn)
+            item.append(top_line)
+
+            # Row 2: vCPU / RAM / Disk directly visible
+            specs_lbl = Gtk.Label(label=specs_line)
+            specs_lbl.add_css_class("esxi-nav-vm-specs")
+            specs_lbl.add_css_class("monospace")
+            specs_lbl.set_halign(Gtk.Align.START)
+            specs_lbl.set_ellipsize(3)
+            item.append(specs_lbl)
+
+            # Row 3: Quick actions (Start/Stop, Console, Edit Settings)
+            btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            if vm.status == VmStatus.RUNNING:
+                power_btn = Gtk.Button.new_from_icon_name("media-playback-stop-symbolic")
+                power_btn.add_css_class("esxi-nav-vm-btn")
+                power_btn.add_css_class("esxi-row-btn-stop")
+                power_btn.set_tooltip_text(_("Stop"))
+                power_btn.connect("clicked", lambda btn, vid=vm.id: self._on_stop_vm(vid, False, btn))
+            else:
+                power_btn = Gtk.Button.new_from_icon_name("media-playback-start-symbolic")
+                power_btn.add_css_class("esxi-nav-vm-btn")
+                power_btn.add_css_class("esxi-row-btn-start")
+                power_btn.set_tooltip_text(_("Start"))
+                power_btn.connect("clicked", lambda btn, vid=vm.id: self._on_start_vm(vid, btn))
+            btn_row.append(power_btn)
+
+            console_btn = Gtk.Button.new_from_icon_name("utilities-terminal-symbolic")
+            console_btn.add_css_class("esxi-nav-vm-btn")
+            console_btn.set_tooltip_text(_("Open Console"))
+            console_btn.set_sensitive(vm.status == VmStatus.RUNNING)
+            console_btn.connect("clicked", lambda btn, vid=vm.id: self._on_open_console(vid, btn))
+            btn_row.append(console_btn)
+
+            edit_btn = Gtk.Button.new_from_icon_name("emblem-system-symbolic")
+            edit_btn.add_css_class("esxi-nav-vm-btn")
+            edit_btn.set_tooltip_text(_("Edit Settings"))
+            edit_btn.connect("clicked", lambda _btn, v=vm: self._open_edit_vm_dialog(v))
+            btn_row.append(edit_btn)
+
+            item.append(btn_row)
+            self.nav_vm_list_box.append(item)
 
     # ------------------------------------------------------------------
     # Right Main Pane: Action Toolbar + Content Stack + Recent Tasks
@@ -327,13 +2464,15 @@ class LibreVMWindow(Adw.ApplicationWindow):
     def _setup_main_pane(self) -> None:
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         main_box.add_css_class("esxi-main")
+        main_box.set_hexpand(True)
+        main_box.set_vexpand(True)
 
         main_box.append(self._setup_action_toolbar())
 
         self.content_stack = Gtk.Stack()
         self.content_stack.set_vexpand(True)
         self.content_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self.content_stack.set_transition_duration(120)
+        self.content_stack.set_transition_duration(110)
 
         self._setup_overview_page()
         self._setup_host_manage_page()
@@ -341,38 +2480,54 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._setup_vms_page()
         self._setup_storage_page()
         self._setup_networking_page()
+        self._setup_settings_page()
+        self._setup_about_page()
         self._setup_vm_detail_page()
-        self._setup_new_vm_wizard()
 
         self.content_stack.set_visible_child_name("overview")
         main_box.append(self.content_stack)
 
         main_box.append(self._setup_recent_tasks_panel())
 
-        content_page = Adw.NavigationPage.new(main_box, _("LibreVM"))
-        self.split_view.set_content(content_page)
+        self.main_split.append(main_box)
         self._update_toolbar_sensitivity()
 
     def _setup_action_toolbar(self) -> Gtk.Widget:
         self.action_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.action_toolbar.add_css_class("esxi-toolbar")
 
-        self.toolbar_create_btn = Gtk.Button(label=_("+ Create / Register VM"))
+        self.toolbar_create_btn = Gtk.Button()
+        create_box, _create_icon, self.toolbar_create_label = _create_icon_button_content(
+            "list-add-symbolic", _("+ Create / Register VM")
+        )
+        self.toolbar_create_btn.set_child(create_box)
         self.toolbar_create_btn.add_css_class("esxi-primary-btn")
         self.toolbar_create_btn.connect("clicked", self._on_new_vm)
         self.action_toolbar.append(self.toolbar_create_btn)
 
-        self.toolbar_shutdown_btn = Gtk.Button(label=_("Shut down"))
+        self.toolbar_shutdown_btn = Gtk.Button()
+        sd_box, _sd_icon, self.toolbar_shutdown_label = _create_icon_button_content(
+            "system-shutdown-symbolic", _("Shut down")
+        )
+        self.toolbar_shutdown_btn.set_child(sd_box)
         self.toolbar_shutdown_btn.add_css_class("esxi-toolbar-btn")
         self.toolbar_shutdown_btn.connect("clicked", self._on_toolbar_shutdown)
         self.action_toolbar.append(self.toolbar_shutdown_btn)
 
-        self.toolbar_reboot_btn = Gtk.Button(label=_("Reboot"))
+        self.toolbar_reboot_btn = Gtk.Button()
+        rb_box, _rb_icon, self.toolbar_reboot_label = _create_icon_button_content(
+            "system-reboot-symbolic", _("Reboot")
+        )
+        self.toolbar_reboot_btn.set_child(rb_box)
         self.toolbar_reboot_btn.add_css_class("esxi-toolbar-btn")
         self.toolbar_reboot_btn.connect("clicked", self._on_toolbar_reboot)
         self.action_toolbar.append(self.toolbar_reboot_btn)
 
-        self.toolbar_refresh_btn = Gtk.Button(label=_("Refresh"))
+        self.toolbar_refresh_btn = Gtk.Button()
+        rf_box, _rf_icon, self.toolbar_refresh_label = _create_icon_button_content(
+            "view-refresh-symbolic", _("Refresh")
+        )
+        self.toolbar_refresh_btn.set_child(rf_box)
         self.toolbar_refresh_btn.add_css_class("esxi-toolbar-btn")
         self.toolbar_refresh_btn.connect("clicked", self._on_toolbar_refresh)
         self.action_toolbar.append(self.toolbar_refresh_btn)
@@ -404,6 +2559,12 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.action_console_btn.set_halign(Gtk.Align.FILL)
         self.action_console_btn.connect("clicked", self._on_action_console)
         popover_box.append(self.action_console_btn)
+
+        self.action_edit_btn = Gtk.Button(label=_("Edit Settings"))
+        self.action_edit_btn.add_css_class("flat")
+        self.action_edit_btn.set_halign(Gtk.Align.FILL)
+        self.action_edit_btn.connect("clicked", self._on_action_edit)
+        popover_box.append(self.action_edit_btn)
 
         self.action_snapshots_btn = Gtk.Button(label=_("Snapshots"))
         self.action_snapshots_btn.add_css_class("flat")
@@ -466,7 +2627,6 @@ class LibreVMWindow(Adw.ApplicationWindow):
         return card
 
     def _create_card(self, child: Gtk.Widget) -> Gtk.Box:
-        """Create a styled card container."""
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         card.add_css_class("esxi-card")
         card.append(child)
@@ -540,16 +2700,15 @@ class LibreVMWindow(Adw.ApplicationWindow):
         header_bar.append(count_label)
         card.append(header_bar)
 
-        # Column headers
         col_defs = [
             (_("Status"), 105, False),
-            (_("Name"), 180, True),
-            (_("vCPU"), 55, False),
-            (_("RAM"), 75, False),
-            (_("Disk"), 70, False),
-            (_("Console / Port"), 115, False),
-            (_("Uptime"), 95, False),
-            (_("Quick Actions"), 210, False),
+            (_("Name"), 170, True),
+            (_("vCPU"), 52, False),
+            (_("RAM"), 72, False),
+            (_("Disk"), 68, False),
+            (_("Console / Port"), 110, False),
+            (_("Uptime"), 90, False),
+            (_("Quick Actions"), 255, False),
         ]
         col_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         col_header.add_css_class("esxi-table-header")
@@ -585,7 +2744,6 @@ class LibreVMWindow(Adw.ApplicationWindow):
         row.add_css_class("esxi-table-row")
         row.vm_id = vm.id
 
-        # Double-click opens VM details
         gesture = Gtk.GestureClick.new()
         gesture.connect("pressed", self._on_vm_row_clicked, vm.id)
         row.add_controller(gesture)
@@ -593,7 +2751,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         box.set_valign(Gtk.Align.CENTER)
 
-        # 1. Status (colored dot + status text)
+        # 1. Status
         status_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         status_box.set_size_request(105, -1)
         dot = Gtk.Label(label="●")
@@ -605,14 +2763,14 @@ class LibreVMWindow(Adw.ApplicationWindow):
         status_box.append(status_lbl)
         box.append(status_box)
 
-        # 2. Name (with subtitle)
+        # 2. Name
         name_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-        name_box.set_size_request(180, -1)
+        name_box.set_size_request(170, -1)
         name_box.set_hexpand(True)
         name_lbl = Gtk.Label(label=vm.name)
         name_lbl.add_css_class("esxi-vm-name")
         name_lbl.set_halign(Gtk.Align.START)
-        name_lbl.set_ellipsize(3)  # Pango.EllipsizeMode.END
+        name_lbl.set_ellipsize(3)
         name_box.append(name_lbl)
         sub = f"{vm.os_type.value.capitalize()} · {vm.firmware.value.upper()} · {vm.network_mode.value}"
         sub_lbl = Gtk.Label(label=sub)
@@ -624,47 +2782,43 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         # 3. vCPU
         vcpu_lbl = Gtk.Label(label=str(vm.vcpus))
-        vcpu_lbl.set_size_request(55, -1)
+        vcpu_lbl.set_size_request(52, -1)
         vcpu_lbl.set_halign(Gtk.Align.START)
         box.append(vcpu_lbl)
 
         # 4. RAM
-        ram_text = (
-            f"{vm.memory_mb // 1024} GB"
-            if vm.memory_mb >= 1024 and vm.memory_mb % 1024 == 0
-            else f"{vm.memory_mb} MB"
-        )
-        ram_lbl = Gtk.Label(label=ram_text)
-        ram_lbl.set_size_request(75, -1)
+        ram_lbl = Gtk.Label(label=_format_ram(vm.memory_mb))
+        ram_lbl.set_size_request(72, -1)
         ram_lbl.set_halign(Gtk.Align.START)
         box.append(ram_lbl)
 
         # 5. Disk
         disk_lbl = Gtk.Label(label=f"{vm.disk_size_gb} GB")
-        disk_lbl.set_size_request(70, -1)
+        disk_lbl.set_size_request(68, -1)
         disk_lbl.set_halign(Gtk.Align.START)
         box.append(disk_lbl)
 
         # 6. Console / Port
         console_lbl = Gtk.Label(label=self.state.get_vm_console_label(vm.id))
-        console_lbl.set_size_request(115, -1)
+        console_lbl.set_size_request(110, -1)
         console_lbl.set_halign(Gtk.Align.START)
         console_lbl.add_css_class("monospace")
         box.append(console_lbl)
 
         # 7. Uptime
         uptime_lbl = Gtk.Label(label=self.state.get_vm_uptime(vm.id))
-        uptime_lbl.set_size_request(95, -1)
+        uptime_lbl.set_size_request(90, -1)
         uptime_lbl.set_halign(Gtk.Align.START)
         uptime_lbl.add_css_class("monospace")
         box.append(uptime_lbl)
 
         # 8. Quick Actions
         actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        actions_box.set_size_request(210, -1)
+        actions_box.set_size_request(255, -1)
 
         start_btn = Gtk.Button.new_from_icon_name("media-playback-start-symbolic")
         start_btn.add_css_class("esxi-row-btn")
+        start_btn.add_css_class("esxi-row-btn-start")
         start_btn.set_tooltip_text(_("Start"))
         start_btn.set_sensitive(vm.status != VmStatus.RUNNING)
         start_btn.connect("clicked", lambda btn, vid=vm.id: self._on_start_vm(vid, btn))
@@ -672,6 +2826,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         stop_btn = Gtk.Button.new_from_icon_name("media-playback-stop-symbolic")
         stop_btn.add_css_class("esxi-row-btn")
+        stop_btn.add_css_class("esxi-row-btn-stop")
         stop_btn.set_tooltip_text(_("Stop"))
         stop_btn.set_sensitive(vm.status == VmStatus.RUNNING)
         stop_btn.connect("clicked", lambda btn, vid=vm.id: self._on_stop_vm(vid, False, btn))
@@ -683,6 +2838,12 @@ class LibreVMWindow(Adw.ApplicationWindow):
         console_btn.set_sensitive(vm.status == VmStatus.RUNNING)
         console_btn.connect("clicked", lambda btn, vid=vm.id: self._on_open_console(vid, btn))
         actions_box.append(console_btn)
+
+        edit_btn = Gtk.Button.new_from_icon_name("emblem-system-symbolic")
+        edit_btn.add_css_class("esxi-row-btn")
+        edit_btn.set_tooltip_text(_("Edit Settings"))
+        edit_btn.connect("clicked", lambda _btn, v=vm: self._open_edit_vm_dialog(v))
+        actions_box.append(edit_btn)
 
         snap_btn = Gtk.Button.new_from_icon_name("document-save-symbolic")
         snap_btn.add_css_class("esxi-row-btn")
@@ -754,6 +2915,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.action_start_btn.set_sensitive(has_stopped)
         self.action_force_stop_btn.set_sensitive(has_running)
         self.action_console_btn.set_sensitive(has_running)
+        self.action_edit_btn.set_sensitive(has_any)
         self.action_snapshots_btn.set_sensitive(has_any)
         self.action_details_btn.set_sensitive(has_any)
         self.action_delete_btn.set_sensitive(has_any)
@@ -764,7 +2926,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
             self.toolbar_selection_label.set_text("")
 
     # ------------------------------------------------------------------
-    # Pages: Overview, Host Manage, Host Monitor, VMs, Storage, Networking
+    # Pages: Overview, Host Manage, Host Monitor, VMs, Storage, Networking, Settings, About
     # ------------------------------------------------------------------
 
     def _setup_overview_page(self) -> None:
@@ -774,13 +2936,11 @@ class LibreVMWindow(Adw.ApplicationWindow):
         outer.set_margin_start(14)
         outer.set_margin_end(14)
 
-        # Host Summary Card (Left: Host metadata + accel status; Right: CPU/RAM/Storage bars)
         summary_body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
 
         left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         left_col.set_hexpand(True)
 
-        # Host key-value grid
         info_grid = Gtk.Grid()
         info_grid.set_row_spacing(6)
         info_grid.set_column_spacing(16)
@@ -812,7 +2972,6 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         left_col.append(info_grid)
 
-        # KVM / WHPX Acceleration Status row
         accel_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         accel_box.add_css_class("esxi-accel-banner")
         self.kvm_status_icon = Gtk.Image.new_from_icon_name("dialog-question-symbolic")
@@ -833,7 +2992,6 @@ class LibreVMWindow(Adw.ApplicationWindow):
         accel_box.append(accel_text)
         left_col.append(accel_box)
 
-        # Compact VM count pills
         pills_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.total_vms_card = self._create_stat_pill(_("Total VMs"), "0")
         self.running_vms_card = self._create_stat_pill(_("Running"), "0")
@@ -844,11 +3002,8 @@ class LibreVMWindow(Adw.ApplicationWindow):
         left_col.append(pills_box)
 
         summary_body.append(left_col)
-
-        # Divider
         summary_body.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
 
-        # Right column: CPU / Memory / Storage progress bars
         right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         right_col.set_hexpand(True)
         self.overview_cpu_bar = self._create_resource_bar(_("CPU"))
@@ -862,7 +3017,6 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.host_summary_card = self._create_esxi_card(_("Host Summary"), summary_body)
         outer.append(self.host_summary_card)
 
-        # Multi-VM Live Status Table below Host Summary Card
         self.host_vm_table = self._create_vm_table(_("Virtual Machines"))
         outer.append(self.host_vm_table)
 
@@ -913,7 +3067,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
         box.append(self.monitor_util_card)
 
         self.monitor_breakdown_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self.monitor_breakdown_card = self._create_esxi_card(_("VM Resource Allocation Breakdown"), self.monitor_breakdown_box)
+        self.monitor_breakdown_card = self._create_esxi_card(
+            _("VM Resource Allocation Breakdown"), self.monitor_breakdown_box
+        )
         box.append(self.monitor_breakdown_card)
 
         scrolled = Gtk.ScrolledWindow()
@@ -976,8 +3132,165 @@ class LibreVMWindow(Adw.ApplicationWindow):
         scrolled.set_vexpand(True)
         self.content_stack.add_named(scrolled, "networking")
 
+    def _setup_settings_page(self) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(16)
+        box.set_margin_bottom(16)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+
+        # Appearance / Theme Card
+        theme_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.settings_theme_desc = Gtk.Label(
+            label=_("Choose how LibreVM looks. Changes apply immediately and are saved automatically.")
+        )
+        self.settings_theme_desc.add_css_class("dim-label")
+        self.settings_theme_desc.set_halign(Gtk.Align.START)
+        self.settings_theme_desc.set_wrap(True)
+        theme_body.append(self.settings_theme_desc)
+
+        theme_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.theme_buttons: Dict[str, Gtk.ToggleButton] = {}
+        current_theme = normalize_theme(self._settings.get("theme", "system"))
+        first_theme_btn: Optional[Gtk.ToggleButton] = None
+        for theme_id, label_text in (
+            ("system", _("System")),
+            ("light", _("Light")),
+            ("dark", _("Dark")),
+        ):
+            btn = Gtk.ToggleButton(label=label_text)
+            btn.add_css_class("esxi-segment-btn")
+            if first_theme_btn is None:
+                first_theme_btn = btn
+            else:
+                btn.set_group(first_theme_btn)
+            if theme_id == current_theme:
+                btn.set_active(True)
+            btn.connect("toggled", self._on_theme_toggled, theme_id)
+            theme_row.append(btn)
+            self.theme_buttons[theme_id] = btn
+        theme_body.append(theme_row)
+
+        self.settings_theme_card = self._create_esxi_card(_("Theme"), theme_body)
+        box.append(self.settings_theme_card)
+
+        # Language Card
+        lang_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.settings_lang_desc = Gtk.Label(
+            label=_("Select the interface language. Changes take effect immediately and persist across restarts.")
+        )
+        self.settings_lang_desc.add_css_class("dim-label")
+        self.settings_lang_desc.set_halign(Gtk.Align.START)
+        self.settings_lang_desc.set_wrap(True)
+        lang_body.append(self.settings_lang_desc)
+
+        lang_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.lang_buttons: Dict[str, Gtk.ToggleButton] = {}
+        active_lang = get_active_language()
+        first_lang_btn: Optional[Gtk.ToggleButton] = None
+        for lang_id, label_text in (
+            ("tr", "Türkçe"),
+            ("en", "English"),
+        ):
+            btn = Gtk.ToggleButton(label=label_text)
+            btn.add_css_class("esxi-segment-btn")
+            if first_lang_btn is None:
+                first_lang_btn = btn
+            else:
+                btn.set_group(first_lang_btn)
+            if lang_id == active_lang:
+                btn.set_active(True)
+            btn.connect("toggled", self._on_language_toggled, lang_id)
+            lang_row.append(btn)
+            self.lang_buttons[lang_id] = btn
+        lang_body.append(lang_row)
+
+        self.settings_lang_card = self._create_esxi_card(_("Language"), lang_body)
+        box.append(self.settings_lang_card)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_child(box)
+        scrolled.set_vexpand(True)
+        self.content_stack.add_named(scrolled, "settings")
+
+    def _setup_about_page(self) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(20)
+        box.set_margin_bottom(20)
+        box.set_margin_start(20)
+        box.set_margin_end(20)
+
+        about_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        about_body.set_margin_top(8)
+        about_body.set_margin_bottom(8)
+
+        hero = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        hero.set_valign(Gtk.Align.CENTER)
+        self.about_icon = self._create_brand_icon(64)
+        hero.append(self.about_icon)
+
+        hero_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.about_title_label = Gtk.Label(label=f"LibreVM {APP_VERSION}")
+        self.about_title_label.add_css_class("title-1")
+        self.about_title_label.set_halign(Gtk.Align.START)
+        hero_text.append(self.about_title_label)
+
+        self.about_desc_label = Gtk.Label(
+            label=_(
+                "Open-source Virtual Machine Manager powered by QEMU/KVM with a Rust core engine "
+                "and an ESXi-inspired GTK4/Libadwaita desktop interface."
+            )
+        )
+        self.about_desc_label.add_css_class("dim-label")
+        self.about_desc_label.set_halign(Gtk.Align.START)
+        self.about_desc_label.set_wrap(True)
+        hero_text.append(self.about_desc_label)
+        hero.append(hero_text)
+        about_body.append(hero)
+
+        about_body.append(Gtk.Separator())
+
+        meta_grid = Gtk.Grid()
+        meta_grid.set_row_spacing(8)
+        meta_grid.set_column_spacing(20)
+
+        self.about_ver_key = Gtk.Label(label=_("Version"))
+        self.about_ver_key.add_css_class("dim-label")
+        self.about_ver_key.set_halign(Gtk.Align.START)
+        self.about_ver_val = Gtk.Label(label=APP_VERSION)
+        self.about_ver_val.add_css_class("monospace")
+        self.about_ver_val.set_halign(Gtk.Align.START)
+        meta_grid.attach(self.about_ver_key, 0, 0, 1, 1)
+        meta_grid.attach(self.about_ver_val, 1, 0, 1, 1)
+
+        self.about_license_key = Gtk.Label(label=_("License"))
+        self.about_license_key.add_css_class("dim-label")
+        self.about_license_key.set_halign(Gtk.Align.START)
+        self.about_license_val = Gtk.Label(label="MIT License")
+        self.about_license_val.set_halign(Gtk.Align.START)
+        meta_grid.attach(self.about_license_key, 0, 1, 1, 1)
+        meta_grid.attach(self.about_license_val, 1, 1, 1, 1)
+
+        self.about_repo_key = Gtk.Label(label=_("GitHub Repository"))
+        self.about_repo_key.add_css_class("dim-label")
+        self.about_repo_key.set_halign(Gtk.Align.START)
+        self.about_repo_link = Gtk.LinkButton.new_with_label(GITHUB_URL, GITHUB_URL)
+        self.about_repo_link.set_halign(Gtk.Align.START)
+        meta_grid.attach(self.about_repo_key, 0, 2, 1, 1)
+        meta_grid.attach(self.about_repo_link, 1, 2, 1, 1)
+
+        about_body.append(meta_grid)
+
+        self.about_card = self._create_esxi_card(_("About LibreVM"), about_body)
+        box.append(self.about_card)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_child(box)
+        scrolled.set_vexpand(True)
+        self.content_stack.add_named(scrolled, "about")
+
     # ------------------------------------------------------------------
-    # VM Detail Page & New VM Wizard
+    # VM Detail Page
     # ------------------------------------------------------------------
 
     def _setup_vm_detail_page(self) -> None:
@@ -1003,152 +3316,6 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.detail_box.append(scrolled)
 
         self.content_stack.add_named(self.detail_box, "detail")
-
-    def _setup_new_vm_wizard(self) -> None:
-        self.wizard = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-
-        wizard_header = Adw.HeaderBar()
-        wizard_header.add_css_class("esxi-sub-header")
-        self.wizard_title_widget = Adw.WindowTitle.new(_("New Virtual Machine"), "")
-        wizard_header.set_title_widget(self.wizard_title_widget)
-        wizard_back_btn = Gtk.Button.new_from_icon_name("go-previous-symbolic")
-        wizard_back_btn.set_tooltip_text(_("Back to Overview"))
-        wizard_back_btn.connect("clicked", lambda _: self._show_overview())
-        wizard_header.pack_start(wizard_back_btn)
-        self.wizard.append(wizard_header)
-
-        wizard_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        wizard_box.set_margin_top(16)
-        wizard_box.set_margin_bottom(16)
-        wizard_box.set_margin_start(20)
-        wizard_box.set_margin_end(20)
-
-        self.wizard_name = self._create_entry_row(_("Name"), _("My VM"))
-        wizard_box.append(self.wizard_name)
-
-        self.wizard_os_type = Adw.ComboRow()
-        self.wizard_os_type.set_title(_("Operating System"))
-        os_model = Gtk.StringList.new([_("Linux"), _("Windows"), _("BSD"), _("Other")])
-        self.wizard_os_type.set_model(os_model)
-        wizard_box.append(self.wizard_os_type)
-
-        self.wizard_firmware = Adw.ComboRow()
-        self.wizard_firmware.set_title(_("Firmware"))
-        firmware_model = Gtk.StringList.new([_("UEFI"), _("BIOS")])
-        self.wizard_firmware.set_model(firmware_model)
-        wizard_box.append(self.wizard_firmware)
-
-        self.wizard_network = Adw.ComboRow()
-        self.wizard_network.set_title(_("Network Mode"))
-        network_model = Gtk.StringList.new([_("User NAT (Internet access)"), _("Isolated (No network)")])
-        self.wizard_network.set_model(network_model)
-        wizard_box.append(self.wizard_network)
-
-        self.wizard_iso = self._create_entry_row(_("ISO Image (Optional)"), _("Path to ISO file"))
-        iso_btn = Gtk.Button.new_from_icon_name("document-open-symbolic")
-        iso_btn.set_valign(Gtk.Align.CENTER)
-        iso_btn.connect("clicked", self._on_iso_select)
-        self.wizard_iso.add_suffix(iso_btn)
-        wizard_box.append(self.wizard_iso)
-
-        self.wizard_vcpus = Adw.SpinRow()
-        self.wizard_vcpus.set_title(_("vCPUs"))
-        self.wizard_vcpus.set_range(1, 256)
-        self.wizard_vcpus.set_value(2)
-        wizard_box.append(self.wizard_vcpus)
-
-        self.wizard_memory = Adw.SpinRow()
-        self.wizard_memory.set_title(_("Memory (MB)"))
-        self.wizard_memory.set_range(256, 1048576)
-        adj = self.wizard_memory.get_adjustment()
-        adj.set_step_increment(128)
-        adj.set_page_increment(1024)
-        self.wizard_memory.set_value(2048)
-        wizard_box.append(self.wizard_memory)
-
-        self.wizard_disk = Adw.SpinRow()
-        self.wizard_disk.set_title(_("Disk Size (GB)"))
-        self.wizard_disk.set_range(1, 1048576)
-        adj = self.wizard_disk.get_adjustment()
-        adj.set_step_increment(1)
-        adj.set_page_increment(10)
-        self.wizard_disk.set_value(20)
-        wizard_box.append(self.wizard_disk)
-
-        self.wizard_username = self._create_entry_row(_("Username"), "user", "user")
-        wizard_box.append(self.wizard_username)
-
-        self.wizard_password = self._create_password_entry_row(_("Password (Optional)"), _("Leave empty for no password"))
-        wizard_box.append(self.wizard_password)
-
-        self.wizard_hostname = self._create_entry_row(_("Hostname"), "librevm", "librevm")
-        wizard_box.append(self.wizard_hostname)
-
-        actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        actions_box.set_halign(Gtk.Align.END)
-
-        self.wizard_cancel_btn = Gtk.Button(label=_("Cancel"))
-        self.wizard_cancel_btn.connect("clicked", lambda _: self._show_overview())
-        actions_box.append(self.wizard_cancel_btn)
-
-        self.wizard_create_btn = Gtk.Button(label=_("Create VM"))
-        self.wizard_create_btn.add_css_class("esxi-primary-btn")
-        self.wizard_create_btn.connect("clicked", self._on_create_vm)
-        actions_box.append(self.wizard_create_btn)
-        wizard_box.append(actions_box)
-
-        scrolled = Gtk.ScrolledWindow()
-        scrolled.set_child(wizard_box)
-        scrolled.set_vexpand(True)
-        self.wizard.append(scrolled)
-
-        self.content_stack.add_named(self.wizard, "wizard")
-
-    def _create_entry_row(self, title: str, placeholder: str = "", text: str = "") -> Adw.ActionRow:
-        """Create an entry row with placeholder support."""
-        row = Adw.ActionRow()
-        row.set_title(title)
-
-        entry = Gtk.Entry()
-        entry.set_hexpand(True)
-        entry.set_valign(Gtk.Align.CENTER)
-        entry.set_text(text)
-        if placeholder:
-            entry.props.placeholder_text = placeholder
-
-        row.add_suffix(entry)
-        row.set_activatable_widget(entry)
-        row.entry = entry
-        return row
-
-    def _create_password_entry_row(self, title: str, placeholder: str = "") -> Adw.ActionRow:
-        """Create a password entry row with placeholder support."""
-        row = Adw.ActionRow()
-        row.set_title(title)
-
-        entry = Gtk.PasswordEntry()
-        entry.set_hexpand(True)
-        entry.set_valign(Gtk.Align.CENTER)
-        if placeholder:
-            entry.props.placeholder_text = placeholder
-
-        row.add_suffix(entry)
-        row.set_activatable_widget(entry)
-        row.entry = entry
-        return row
-
-    def _get_entry_text(self, row: Adw.ActionRow) -> str:
-        """Read text from an entry or password entry row."""
-        entry = getattr(row, "entry", None)
-        if entry is not None:
-            return entry.get_text()
-        return ""
-
-    def _set_entry_text(self, row: Adw.ActionRow, text: str) -> None:
-        """Set text on an entry or password entry row."""
-        entry = getattr(row, "entry", None)
-        if entry is not None:
-            entry.set_text(text)
 
     # ------------------------------------------------------------------
     # Bottom Recent Tasks Panel
@@ -1220,272 +3387,16 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.tasks_toggle_btn.set_icon_name(icon)
 
     # ------------------------------------------------------------------
-    # ESXi CSS Theme
+    # CSS Loading
     # ------------------------------------------------------------------
 
     def _setup_css(self) -> None:
-        css = b"""
-        .esxi-topbar {
-            background-color: #2c3b4a;
-            border-bottom: 1px solid #1f2a35;
-            color: #eef3f7;
-            padding: 6px 12px;
-            min-height: 44px;
-        }
-        .esxi-brand-title {
-            color: #eef3f7;
-            font-size: 16px;
-            font-weight: 700;
-            margin-right: 6px;
-        }
-        .esxi-topbar-btn {
-            background-color: transparent;
-            color: #eef3f7;
-            border: 1px solid rgba(238, 243, 247, 0.2);
-            border-radius: 3px;
-            padding: 4px 10px;
-            min-height: 28px;
-        }
-        .esxi-topbar-btn:hover {
-            background-color: #3a4c5e;
-        }
-        .esxi-host-chip {
-            color: #eef3f7;
-            padding: 2px 8px;
-        }
-        .esxi-host-label {
-            color: #eef3f7;
-            font-size: 12px;
-            font-weight: 600;
-        }
-        .esxi-search {
-            background-color: #22303d;
-            color: #eef3f7;
-            border: 1px solid #405366;
-            border-radius: 3px;
-            min-height: 28px;
-        }
-        .esxi-lang-combo button {
-            background-color: #22303d;
-            color: #eef3f7;
-            border: 1px solid #405366;
-            border-radius: 3px;
-            min-height: 28px;
-        }
-        .esxi-window-controls button {
-            color: #eef3f7;
-        }
-        .esxi-navigator {
-            background-color: #e6ecf0;
-            border-right: 1px solid #c2ccd4;
-            color: #1f2a35;
-        }
-        .esxi-nav-header {
-            background-color: #dce4ea;
-            border-bottom: 1px solid #c2ccd4;
-            padding: 8px 12px;
-            font-weight: 700;
-            font-size: 12px;
-            color: #2c3b4a;
-        }
-        .esxi-nav-list {
-            background-color: #e6ecf0;
-        }
-        .esxi-nav-row {
-            padding: 8px 12px;
-            border-left: 3px solid transparent;
-            color: #1f2a35;
-        }
-        .esxi-nav-row:hover {
-            background-color: #dce4ea;
-        }
-        .esxi-nav-row:selected {
-            background-color: #d4e4f1;
-            border-left: 3px solid #1d70b8;
-            color: #1d70b8;
-            font-weight: 600;
-        }
-        .esxi-nav-subrow {
-            padding-left: 30px;
-        }
-        .esxi-badge {
-            background-color: #1d70b8;
-            color: #ffffff;
-            border-radius: 10px;
-            padding: 1px 7px;
-            font-size: 11px;
-            font-weight: 700;
-        }
-        .esxi-main {
-            background-color: #dce3e8;
-            color: #1f2a35;
-        }
-        .esxi-toolbar {
-            background-color: #eef2f5;
-            border-bottom: 1px solid #c2ccd4;
-            padding: 6px 12px;
-        }
-        .esxi-primary-btn {
-            background-color: #1d70b8;
-            color: #ffffff;
-            border: 1px solid #165994;
-            border-radius: 3px;
-            padding: 5px 12px;
-            font-weight: 600;
-        }
-        .esxi-primary-btn:hover {
-            background-color: #18609e;
-        }
-        .esxi-toolbar-btn {
-            background-color: #f5f7f9;
-            color: #1f2a35;
-            border: 1px solid #c2ccd4;
-            border-radius: 3px;
-            padding: 5px 10px;
-        }
-        .esxi-toolbar-btn:hover {
-            background-color: #e9eef2;
-        }
-        .esxi-sub-header {
-            background-color: #e9eef2;
-            border-bottom: 1px solid #c2ccd4;
-            color: #1f2a35;
-        }
-        .esxi-card {
-            background-color: #f5f7f9;
-            border: 1px solid #c2ccd4;
-            border-radius: 3px;
-        }
-        .esxi-card-header {
-            background-color: #e9eef2;
-            border-bottom: 1px solid #c2ccd4;
-            padding: 7px 12px;
-            font-weight: 700;
-            font-size: 13px;
-            color: #2c3b4a;
-        }
-        .esxi-card-body {
-            background-color: #f5f7f9;
-            padding: 12px;
-            color: #1f2a35;
-        }
-        .esxi-accel-banner {
-            background-color: #eef2f5;
-            border: 1px solid #d5dde4;
-            border-radius: 3px;
-            padding: 8px 10px;
-        }
-        .esxi-accel-title {
-            font-weight: 700;
-            color: #1f2a35;
-        }
-        .esxi-stat-pill {
-            background-color: #eef2f5;
-            border: 1px solid #d5dde4;
-            border-radius: 3px;
-            padding: 6px 14px;
-            min-width: 78px;
-        }
-        .esxi-metric-title {
-            font-weight: 600;
-            font-size: 12px;
-            color: #2c3b4a;
-        }
-        .esxi-metric-value {
-            font-weight: 700;
-            font-size: 12px;
-            color: #1f2a35;
-        }
-        .esxi-progress trough {
-            background-color: #d5dde4;
-            min-height: 10px;
-            border-radius: 2px;
-        }
-        .esxi-progress progress {
-            background-color: #2d74a8;
-            min-height: 10px;
-            border-radius: 2px;
-        }
-        .esxi-table-header {
-            background-color: #e9eef2;
-            border-bottom: 1px solid #c2ccd4;
-            padding: 6px 10px;
-            font-weight: 700;
-            font-size: 12px;
-            color: #2c3b4a;
-        }
-        .esxi-table-list {
-            background-color: #f5f7f9;
-        }
-        .esxi-table-row {
-            background-color: #f5f7f9;
-            border-bottom: 1px solid #dde4ea;
-            padding: 6px 10px;
-            color: #1f2a35;
-            border-left: 3px solid transparent;
-        }
-        .esxi-table-row:hover {
-            background-color: #eef4f9;
-        }
-        .esxi-table-row:selected {
-            background-color: #d4e4f1;
-            border-left: 3px solid #1d70b8;
-        }
-        .esxi-vm-name {
-            font-weight: 600;
-            color: #1f2a35;
-        }
-        .esxi-vm-sub {
-            font-size: 11px;
-        }
-        .esxi-row-btn {
-            background-color: #eef2f5;
-            color: #1f2a35;
-            border: 1px solid #c2ccd4;
-            border-radius: 3px;
-            padding: 2px 6px;
-            min-height: 24px;
-        }
-        .esxi-row-btn:hover {
-            background-color: #dce4ea;
-        }
-        .esxi-tasks-panel {
-            background-color: #f5f7f9;
-            border-top: 2px solid #c2ccd4;
-        }
-        .esxi-tasks-header {
-            background-color: #e9eef2;
-            border-bottom: 1px solid #c2ccd4;
-            padding: 5px 12px;
-            font-weight: 700;
-            font-size: 12px;
-            color: #2c3b4a;
-        }
-        .esxi-switch-card {
-            background-color: #eef2f5;
-            border: 1px solid #c2ccd4;
-            border-radius: 3px;
-            padding: 12px;
-        }
-        .status-running, .status-succeeded, .dot-running, .dot-succeeded, .success {
-            color: #3e9c35;
-            font-weight: 600;
-        }
-        .status-paused, .status-warning, .dot-paused, .dot-warning, .warning {
-            color: #d9822b;
-            font-weight: 600;
-        }
-        .status-stopped, .dot-stopped {
-            color: #6c7a86;
-            font-weight: 600;
-        }
-        .status-error, .status-failed, .dot-error, .dot-failed, .error {
-            color: #c93b3b;
-            font-weight: 600;
-        }
-        """
         provider = Gtk.CssProvider()
-        provider.load_from_data(css)
+        if hasattr(provider, "load_from_string"):
+            provider.load_from_string(APP_CSS)
+        else:
+            provider.load_from_data(APP_CSS.encode("utf-8"))
+        self._css_provider = provider
         display = Gdk.Display.get_default()
         if display is not None:
             Gtk.StyleContext.add_provider_for_display(
@@ -1503,6 +3414,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
     def _update_ui(self) -> None:
         self._update_overview()
         self._update_vm_list()
+        self._update_sidebar_vm_list()
         self._update_host_manage_page()
         self._update_host_monitor_page()
         self._update_storage_page()
@@ -1534,6 +3446,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._update_stat_card(self.running_vms_card, str(running))
         self._update_stat_card(self.stopped_vms_card, str(stopped))
         self.vm_count_badge.set_text(f"{running}/{total}")
+        vms_row = self._nav_rows.get("vms")
+        if vms_row is not None:
+            vms_row.set_tooltip_text(f"{_('Virtual Machines')} ({running}/{total})")
         self._update_host_uptime_and_storage()
 
         hi = self.state.host_info
@@ -1561,7 +3476,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
                 self.kvm_status_icon.set_from_icon_name("dialog-error-symbolic")
                 self.kvm_status_icon.add_css_class("error")
                 self.kvm_status_title.set_text(_("WHPX Not Available"))
-                self.kvm_status_subtitle.set_text(_("Enable Windows Hypervisor Platform or use TCG software emulation"))
+                self.kvm_status_subtitle.set_text(
+                    _("Enable Windows Hypervisor Platform or use TCG software emulation")
+                )
         else:
             if hi.kvm_available and hi.kvm_accessible:
                 self.kvm_status_icon.set_from_icon_name("emblem-ok-symbolic")
@@ -1577,9 +3494,10 @@ class LibreVMWindow(Adw.ApplicationWindow):
                 self.kvm_status_icon.set_from_icon_name("dialog-error-symbolic")
                 self.kvm_status_icon.add_css_class("error")
                 self.kvm_status_title.set_text(_("KVM Not Available"))
-                self.kvm_status_subtitle.set_text(_("Enable virtualization in BIOS/UEFI and ensure KVM module is loaded"))
+                self.kvm_status_subtitle.set_text(
+                    _("Enable virtualization in BIOS/UEFI and ensure KVM module is loaded")
+                )
 
-        # CPU bar (allocated running vCPUs vs host cores)
         running_vcpus = sum(vm.vcpus for vm in vms if vm.status == VmStatus.RUNNING)
         cpu_frac = min(1.0, running_vcpus / hi.cpu_cores) if hi.cpu_cores > 0 else 0.0
         cpu_pct = int(round(cpu_frac * 100))
@@ -1589,7 +3507,6 @@ class LibreVMWindow(Adw.ApplicationWindow):
             bar_widget.value_label.set_text(f"{cpu_pct}%")
             bar_widget.detail_label.set_text(cpu_detail)
 
-        # Memory bar (used host RAM vs total host RAM)
         used_mem_mb = max(0, hi.total_memory_mb - hi.available_memory_mb)
         mem_frac = min(1.0, used_mem_mb / hi.total_memory_mb) if hi.total_memory_mb > 0 else 0.0
         mem_pct = int(round(mem_frac * 100))
@@ -1653,9 +3570,6 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._populate_vm_table(self.host_vm_table, vms)
         self._populate_vm_table(self.vms_table, vms)
 
-        if self.search_entry.get_text():
-            self._on_search_changed(self.search_entry)
-
     def _update_host_manage_page(self) -> None:
         hi = self.state.host_info
         self._clear_box(self.manage_caps_box)
@@ -1710,7 +3624,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         settings_grid.set_column_spacing(20)
         settings_rows = [
             (_("Core Binary"), self.state.core_binary),
-            (_("Active Language"), (self.lang_combo.get_active_id() or "en").upper()),
+            (_("Active Language"), get_active_language().upper()),
             (_("Host Operator"), get_host_label()),
         ]
         for idx, (k, v) in enumerate(settings_rows):
@@ -1854,9 +3768,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
             name.set_halign(Gtk.Align.START)
             row.append(name)
 
-            mode_label = (
-                _("User NAT") if vm.network_mode == NetworkMode.USER_NAT else _("Isolated")
-            )
+            mode_label = _("User NAT") if vm.network_mode == NetworkMode.USER_NAT else _("Isolated")
             mode = Gtk.Label(label=mode_label)
             mode.set_size_request(130, -1)
             mode.set_halign(Gtk.Align.START)
@@ -1949,18 +3861,8 @@ class LibreVMWindow(Adw.ApplicationWindow):
         return row
 
     # ------------------------------------------------------------------
-    # Search, Toolbar & Actions Menu Handlers
+    # Toolbar, Dialog & Settings Handlers
     # ------------------------------------------------------------------
-
-    def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
-        query = entry.get_text().lower().strip()
-        for list_box in (self.host_vm_table.list_box, self.vms_table.list_box):
-            for child in list(list_box):
-                vm_id = getattr(child, "vm_id", None)
-                if vm_id is not None:
-                    vm = self.state.get_vm(vm_id)
-                    visible = bool(vm and (not query or query in vm.name.lower()))
-                    child.set_visible(visible)
 
     def _on_toolbar_refresh(self, _button: Gtk.Button) -> None:
         self.state.refresh_host_info()
@@ -1995,6 +3897,12 @@ class LibreVMWindow(Adw.ApplicationWindow):
         for vm in running:
             self._open_console_by_id(vm.id)
 
+    def _on_action_edit(self, _button: Gtk.Button) -> None:
+        self.actions_popover.popdown()
+        selected = self._get_selected_vms()
+        if selected:
+            self._open_edit_vm_dialog(selected[0])
+
     def _on_action_snapshots(self, _button: Gtk.Button) -> None:
         self.actions_popover.popdown()
         selected = self._get_selected_vms()
@@ -2015,18 +3923,80 @@ class LibreVMWindow(Adw.ApplicationWindow):
         elif len(selected) > 1:
             self._confirm_delete_multiple(selected)
 
-    def _on_help_clicked(self, _button: Gtk.Button) -> None:
-        body = _(
-            "LibreVM {} — Virtual Machine Manager powered by QEMU/KVM.\n\n"
-            "• Use the left Navigator to switch between Host, Virtual Machines, Storage, and Networking.\n"
-            "• Select one or more VMs in the table to power on, shut down, reboot, open console, or manage snapshots.\n"
-            "• Double-click a VM row to inspect full specifications."
-        ).format(APP_VERSION)
-        dialog = Adw.MessageDialog.new(self, _("About LibreVM"), body)
-        dialog.add_response("ok", _("OK"))
-        dialog.set_default_response("ok")
-        dialog.set_close_response("ok")
+    def _on_new_vm(self, _button: Optional[Gtk.Button] = None) -> NewVmDialog:
+        """Open the separate VirtualBox-style modal Create New VM window."""
+        if self._active_create_dialog is not None:
+            self._active_create_dialog.present()
+            return self._active_create_dialog
+
+        dialog = NewVmDialog(self)
+        self._active_create_dialog = dialog
+
+        def _on_close(_dlg: Gtk.Window) -> bool:
+            if self._active_create_dialog is dialog:
+                self._active_create_dialog = None
+            return False
+
+        dialog.connect("close-request", _on_close)
+        dialog.connect("destroy", lambda _dlg: setattr(self, "_active_create_dialog", None))
         dialog.present()
+        return dialog
+
+    def _open_edit_vm_dialog(self, vm: VmConfig) -> EditVmDialog:
+        """Open the modal Edit VM Settings window for the given VM."""
+        latest = self.state.get_vm(vm.id) or vm
+        if self._active_edit_dialog is not None:
+            try:
+                self._active_edit_dialog.close()
+            except Exception:
+                pass
+            self._active_edit_dialog = None
+
+        dialog = EditVmDialog(self, latest)
+        self._active_edit_dialog = dialog
+
+        def _on_close(_dlg: Gtk.Window) -> bool:
+            if self._active_edit_dialog is dialog:
+                self._active_edit_dialog = None
+            return False
+
+        dialog.connect("close-request", _on_close)
+        dialog.connect("destroy", lambda _dlg: setattr(self, "_active_edit_dialog", None))
+        dialog.present()
+        return dialog
+
+    def _on_theme_toggled(self, button: Gtk.ToggleButton, theme_id: str) -> None:
+        if self._updating_settings_controls or not button.get_active():
+            return
+        self._apply_theme(theme_id, persist=True)
+
+    def _on_language_toggled(self, button: Gtk.ToggleButton, lang_id: str) -> None:
+        if self._updating_settings_controls or not button.get_active():
+            return
+        self.set_language(lang_id, persist=True)
+
+    def set_language(self, lang: str, persist: bool = True) -> None:
+        """Switch UI language immediately without calling locale.setlocale."""
+        resolved = setup_gettext(lang)
+        self._settings["language"] = resolved
+        if persist:
+            save_settings(self._settings)
+
+        self._updating_settings_controls = True
+        try:
+            btn = self.lang_buttons.get(resolved)
+            if btn is not None and not btn.get_active():
+                btn.set_active(True)
+        finally:
+            self._updating_settings_controls = False
+
+        self._retranslate_static_ui()
+        self._update_ui()
+        if (
+            self._current_detail_vm_id
+            and self.content_stack.get_visible_child_name() == "detail"
+        ):
+            self._refresh_vm_detail(self._current_detail_vm_id)
 
     # ------------------------------------------------------------------
     # VM Detail View
@@ -2082,7 +4052,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
             actions_box.append(reboot_btn)
 
             force_stop_btn = Gtk.Button(label=_("Force Stop"))
-            force_stop_btn.add_css_class("destructive-action")
+            force_stop_btn.add_css_class("esxi-danger-btn")
             force_stop_btn.connect("clicked", lambda btn: self._on_stop_vm(vm.id, True, btn))
             actions_box.append(force_stop_btn)
 
@@ -2092,7 +4062,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
             actions_box.append(console_btn)
         else:
             start_btn = Gtk.Button(label=_("Start"))
-            start_btn.add_css_class("esxi-primary-btn")
+            start_btn.add_css_class("esxi-success-btn")
             start_btn.connect("clicked", lambda btn: self._on_start_vm(vm.id, btn))
             actions_box.append(start_btn)
 
@@ -2102,13 +4072,18 @@ class LibreVMWindow(Adw.ApplicationWindow):
             console_btn.set_tooltip_text(_("VM must be running to open console"))
             actions_box.append(console_btn)
 
+        edit_btn = Gtk.Button(label=_("Edit Settings"))
+        edit_btn.add_css_class("esxi-toolbar-btn")
+        edit_btn.connect("clicked", lambda _btn: self._open_edit_vm_dialog(vm))
+        actions_box.append(edit_btn)
+
         snapshot_btn = Gtk.Button(label=_("Snapshots"))
         snapshot_btn.add_css_class("esxi-toolbar-btn")
         snapshot_btn.connect("clicked", lambda _: self._show_snapshots(vm))
         actions_box.append(snapshot_btn)
 
         delete_btn = Gtk.Button(label=_("Delete"))
-        delete_btn.add_css_class("destructive-action")
+        delete_btn.add_css_class("esxi-danger-btn")
         delete_btn.connect("clicked", lambda _: self._confirm_delete(vm))
         actions_box.append(delete_btn)
 
@@ -2124,7 +4099,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
             (_("OS Type"), vm.os_type.value.capitalize()),
             (_("Firmware"), vm.firmware.value.upper()),
             (_("vCPUs"), str(vm.vcpus)),
-            (_("Memory"), f"{vm.memory_mb} MB"),
+            (_("Memory"), f"{vm.memory_mb} MB ({_format_ram(vm.memory_mb)})"),
             (_("Disk Size"), f"{vm.disk_size_gb} GB"),
             (_("Network"), _(vm.network_mode.value.replace('-', ' ').title())),
             (_("Console / Port"), self.state.get_vm_console_label(vm.id)),
@@ -2160,50 +4135,47 @@ class LibreVMWindow(Adw.ApplicationWindow):
     def _show_overview(self) -> None:
         self._current_detail_vm_id = None
         self.content_stack.set_visible_child_name("overview")
-        if "host" in self._nav_rows:
-            self.navigator_list.select_row(self._nav_rows["host"])
-        self._update_toolbar_sensitivity()
-
-    def _on_new_vm(self, _button: Optional[Gtk.Button]) -> None:
-        self._current_detail_vm_id = None
-        self._reset_wizard()
-        self.content_stack.set_visible_child_name("wizard")
+        self._select_nav_item("host")
         self._update_toolbar_sensitivity()
 
     # ------------------------------------------------------------------
-    # Language Switching (Safe, no locale.setlocale)
+    # Live UI Retranslation
     # ------------------------------------------------------------------
 
     def _retranslate_static_ui(self) -> None:
         self.set_title(_("LibreVM"))
         self.brand_title.set_text(_("LibreVM"))
-        self.nav_toggle_btn.set_tooltip_text(_("Toggle Navigator"))
-        self.search_entry.set_placeholder_text(_("Search VMs..."))
-        self.lang_combo.set_tooltip_text(_("Language"))
-        self.help_btn.set_label(_("Help"))
-        self.help_btn.set_tooltip_text(_("Help & About"))
+        self.nav_toggle_btn.set_tooltip_text(
+            _("Expand Navigator") if self._navigator_collapsed else _("Collapse Navigator")
+        )
 
         self.nav_header_label.set_text(_("Navigator"))
+        self.host_expand_btn.set_tooltip_text(_("Expand / Collapse Host"))
         nav_texts = {
+            "vms": _("Virtual Machines"),
             "host": _("Host"),
             "host_manage": _("Manage"),
             "host_monitor": _("Monitor"),
-            "vms": _("Virtual Machines"),
             "storage": _("Storage"),
             "networking": _("Networking"),
+            "settings": _("Settings"),
+            "about": _("About"),
         }
         for nav_id, text in nav_texts.items():
             if nav_id in self._nav_labels:
                 self._nav_labels[nav_id].set_text(text)
+            if nav_id in self._nav_rows:
+                self._nav_rows[nav_id].set_tooltip_text(text)
 
-        self.toolbar_create_btn.set_label(_("+ Create / Register VM"))
-        self.toolbar_shutdown_btn.set_label(_("Shut down"))
-        self.toolbar_reboot_btn.set_label(_("Reboot"))
-        self.toolbar_refresh_btn.set_label(_("Refresh"))
+        self.toolbar_create_label.set_text(_("+ Create / Register VM"))
+        self.toolbar_shutdown_label.set_text(_("Shut down"))
+        self.toolbar_reboot_label.set_text(_("Reboot"))
+        self.toolbar_refresh_label.set_text(_("Refresh"))
         self.toolbar_actions_btn.set_label(_("Actions"))
         self.action_start_btn.set_label(_("Start"))
         self.action_force_stop_btn.set_label(_("Force Stop"))
         self.action_console_btn.set_label(_("Open Console"))
+        self.action_edit_btn.set_label(_("Edit Settings"))
         self.action_snapshots_btn.set_label(_("Snapshots"))
         self.action_details_btn.set_label(_("View Details"))
         self.action_delete_btn.set_label(_("Delete"))
@@ -2249,6 +4221,33 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.network_switches_card.header_label.set_text(_("Virtual Switches"))
         self.network_vms_card.header_label.set_text(_("VM Network Assignments"))
 
+        # Settings page
+        self.settings_theme_card.header_label.set_text(_("Theme"))
+        self.settings_theme_desc.set_text(
+            _("Choose how LibreVM looks. Changes apply immediately and are saved automatically.")
+        )
+        self.theme_buttons["system"].set_label(_("System"))
+        self.theme_buttons["light"].set_label(_("Light"))
+        self.theme_buttons["dark"].set_label(_("Dark"))
+        self.settings_lang_card.header_label.set_text(_("Language"))
+        self.settings_lang_desc.set_text(
+            _("Select the interface language. Changes take effect immediately and persist across restarts.")
+        )
+
+        # About page
+        self.about_card.header_label.set_text(_("About LibreVM"))
+        self.about_desc_label.set_text(
+            _(
+                "Open-source Virtual Machine Manager powered by QEMU/KVM with a Rust core engine "
+                "and an ESXi-inspired GTK4/Libadwaita desktop interface."
+            )
+        )
+        self.about_ver_key.set_text(_("Version"))
+        self.about_license_key.set_text(_("License"))
+        self.about_repo_key.set_text(_("GitHub Repository"))
+
+        self.detail_back_btn.set_tooltip_text(_("Back to Overview"))
+
         self.tasks_header_label.set_text(_("Recent Tasks"))
         self.tasks_toggle_btn.set_tooltip_text(_("Toggle Recent Tasks"))
         task_titles = [
@@ -2261,112 +4260,6 @@ class LibreVMWindow(Adw.ApplicationWindow):
         ]
         for lbl, text in zip(self._task_col_labels, task_titles):
             lbl.set_text(text)
-
-        self.wizard_title_widget.set_title(_("New Virtual Machine"))
-        self.wizard_name.set_title(_("Name"))
-        self.wizard_os_type.set_title(_("Operating System"))
-        self.wizard_firmware.set_title(_("Firmware"))
-        self.wizard_network.set_title(_("Network Mode"))
-        self.wizard_iso.set_title(_("ISO Image (Optional)"))
-        self.wizard_vcpus.set_title(_("vCPUs"))
-        self.wizard_memory.set_title(_("Memory (MB)"))
-        self.wizard_disk.set_title(_("Disk Size (GB)"))
-        self.wizard_username.set_title(_("Username"))
-        self.wizard_password.set_title(_("Password (Optional)"))
-        self.wizard_hostname.set_title(_("Hostname"))
-        self.wizard_cancel_btn.set_label(_("Cancel"))
-        self.wizard_create_btn.set_label(_("Create VM"))
-
-    def _on_language_changed(self, combo: Gtk.ComboBoxText) -> None:
-        """Change the application language safely using gettext.translation."""
-        lang = combo.get_active_id()
-        if lang:
-            setup_gettext(lang)
-            self._retranslate_static_ui()
-            self._update_ui()
-            if (
-                self._current_detail_vm_id
-                and self.content_stack.get_visible_child_name() == "detail"
-            ):
-                self._refresh_vm_detail(self._current_detail_vm_id)
-
-    # ------------------------------------------------------------------
-    # Wizard Actions
-    # ------------------------------------------------------------------
-
-    def _reset_wizard(self) -> None:
-        self._set_entry_text(self.wizard_name, "")
-        self.wizard_os_type.set_selected(0)
-        self.wizard_firmware.set_selected(0)
-        self.wizard_network.set_selected(0)
-        self._set_entry_text(self.wizard_iso, "")
-        self.wizard_vcpus.set_value(2)
-        self.wizard_memory.set_value(2048)
-        self.wizard_disk.set_value(20)
-        self._set_entry_text(self.wizard_username, "user")
-        self._set_entry_text(self.wizard_password, "")
-        self._set_entry_text(self.wizard_hostname, "librevm")
-
-    def _on_iso_select(self, _button: Gtk.Button) -> None:
-        dialog = Gtk.FileDialog.new()
-        dialog.set_title(_("Select ISO Image"))
-        filters = Gio.ListStore.new(Gtk.FileFilter)
-        iso_filter = Gtk.FileFilter.new()
-        iso_filter.set_name(_("ISO Images"))
-        iso_filter.add_pattern("*.iso")
-        iso_filter.add_pattern("*.ISO")
-        filters.append(iso_filter)
-        dialog.set_filters(filters)
-        dialog.open(self, None, self._on_iso_selected)
-
-    def _on_iso_selected(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
-        try:
-            file = dialog.open_finish(result)
-            if file:
-                path = file.get_path()
-                if path:
-                    self._set_entry_text(self.wizard_iso, path)
-        except GLib.Error:
-            pass
-
-    def _on_create_vm(self, _button: Gtk.Button) -> None:
-        name = self._get_entry_text(self.wizard_name).strip()
-        if not name:
-            self._show_error(_("Please enter a name for the VM"))
-            return
-
-        os_types = [OsType.LINUX, OsType.WINDOWS, OsType.BSD, OsType.OTHER]
-        firmware_types = [FirmwareType.UEFI, FirmwareType.BIOS]
-        network_modes = [NetworkMode.USER_NAT, NetworkMode.ISOLATED]
-
-        create_btn = _button
-        create_btn.set_sensitive(False)
-        create_btn.set_label(_("Creating..."))
-
-        def on_create_done(vm_id: Optional[str]) -> None:
-            create_btn.set_sensitive(True)
-            create_btn.set_label(_("Create VM"))
-            if vm_id:
-                self._show_overview()
-            else:
-                error = self.state.get_last_error()
-                msg = _("Failed to create VM: {}").format(error) if error else _("Failed to create VM")
-                self._show_error(msg)
-
-        self.state.create_vm(
-            name=name,
-            os_type=os_types[self.wizard_os_type.get_selected()],
-            vcpus=int(self.wizard_vcpus.get_value()),
-            memory_mb=int(self.wizard_memory.get_value()),
-            disk_size_gb=int(self.wizard_disk.get_value()),
-            network_mode=network_modes[self.wizard_network.get_selected()],
-            firmware=firmware_types[self.wizard_firmware.get_selected()],
-            iso_path=self._get_entry_text(self.wizard_iso).strip() or None,
-            username=self._get_entry_text(self.wizard_username).strip() or "user",
-            password=self._get_entry_text(self.wizard_password),
-            hostname=self._get_entry_text(self.wizard_hostname).strip() or "librevm",
-            callback=on_create_done,
-        )
 
     # ------------------------------------------------------------------
     # VM Power & Console Operations
@@ -2507,13 +4400,11 @@ class LibreVMWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------------
 
     def _show_snapshots(self, vm: VmConfig) -> None:
-        """Show snapshot management dialog with Create/Restore/Delete actions."""
         dialog = Adw.Dialog.new()
         dialog.set_child(self._build_snapshot_dialog_content(vm))
         dialog.present(self)
 
     def _build_snapshot_dialog_content(self, vm: VmConfig) -> Gtk.Widget:
-        """Build the snapshot management dialog content."""
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         main_box.set_margin_top(24)
         main_box.set_margin_bottom(24)
@@ -2559,7 +4450,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         action_box.append(restore_btn)
 
         delete_btn = Gtk.Button(label=_("Delete"))
-        delete_btn.add_css_class("destructive-action")
+        delete_btn.add_css_class("esxi-danger-btn")
         delete_btn.set_sensitive(False)
         if vm.status != VmStatus.STOPPED:
             delete_btn.set_tooltip_text(_("VM must be stopped to delete snapshot"))
@@ -2567,6 +4458,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         action_box.append(delete_btn)
 
         close_btn = Gtk.Button(label=_("Close"))
+        close_btn.add_css_class("esxi-toolbar-btn")
         close_btn.connect("clicked", lambda _: self._close_snapshot_dialog(main_box))
         action_box.append(close_btn)
 
@@ -2601,7 +4493,6 @@ class LibreVMWindow(Adw.ApplicationWindow):
         return main_box
 
     def _populate_snapshot_list(self, snapshots: List[Dict[str, Any]], dialog_box: Gtk.Box) -> None:
-        """Populate the snapshot list box."""
         for child in list(self.snapshot_list_box):
             self.snapshot_list_box.remove(child)
 
@@ -2629,7 +4520,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
             box.set_margin_start(10)
             box.set_margin_end(10)
 
-            icon = Gtk.Image.new_from_icon_name("system-save-symbolic")
+            icon = Gtk.Image.new_from_icon_name("document-save-symbolic")
             icon.set_pixel_size(22)
             box.append(icon)
 
@@ -2640,10 +4531,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
             text_box.append(name_label)
 
             created_at = snap.get("created_at", "")
-            if created_at:
-                details_label = Gtk.Label(label=_("Created: {}").format(created_at))
-            else:
-                details_label = Gtk.Label(label=_("Date unknown"))
+            details_label = Gtk.Label(
+                label=_("Created: {}").format(created_at) if created_at else _("Date unknown")
+            )
             details_label.add_css_class("dim-label")
             details_label.set_halign(Gtk.Align.START)
             text_box.append(details_label)
@@ -2682,7 +4572,11 @@ class LibreVMWindow(Adw.ApplicationWindow):
                             callback=lambda snaps: self._populate_snapshot_list(snaps, dialog_box),
                         )
                     else:
-                        msg = _("Failed to create snapshot: {}").format(error) if error else _("Failed to create snapshot")
+                        msg = (
+                            _("Failed to create snapshot: {}").format(error)
+                            if error
+                            else _("Failed to create snapshot")
+                        )
                         self._show_error(msg)
 
                 self.state.create_snapshot(vm.id, name, callback=on_created)
@@ -2719,7 +4613,11 @@ class LibreVMWindow(Adw.ApplicationWindow):
                         ):
                             self._refresh_vm_detail(vm.id)
                     else:
-                        msg = _("Failed to restore snapshot: {}").format(error) if error else _("Failed to restore snapshot")
+                        msg = (
+                            _("Failed to restore snapshot: {}").format(error)
+                            if error
+                            else _("Failed to restore snapshot")
+                        )
                         self._show_error(msg)
 
                 self.state.apply_snapshot(vm.id, snap_name, callback=on_restored)
@@ -2754,7 +4652,11 @@ class LibreVMWindow(Adw.ApplicationWindow):
                             callback=lambda snaps: self._populate_snapshot_list(snaps, dialog_box),
                         )
                     else:
-                        msg = _("Failed to delete snapshot: {}").format(error) if error else _("Failed to delete snapshot")
+                        msg = (
+                            _("Failed to delete snapshot: {}").format(error)
+                            if error
+                            else _("Failed to delete snapshot")
+                        )
                         self._show_error(msg)
 
                 self.state.delete_snapshot(vm.id, snap_name, callback=on_deleted)
@@ -2847,55 +4749,9 @@ class LibreVMApp(Adw.Application):
         window.present()
 
 
-_translator: gettext.NullTranslations = gettext.NullTranslations()
-
-
-def _find_locale_dir(lang: Optional[str] = None) -> Optional[str]:
-    """Locate a compiled gettext locale directory."""
-    candidates: List[Path] = []
-    env_locale_dir = os.environ.get("LIBREVM_LOCALE_DIR")
-    if env_locale_dir:
-        candidates.append(Path(env_locale_dir))
-    here = Path(__file__).resolve().parent
-    candidates.extend(
-        [
-            here.parent / "locale",
-            here.parent.parent / "po" / "locale",
-            here / "locale",
-            Path("/opt/librevm/share/locale"),
-            Path("/usr/share/locale"),
-        ]
-    )
-    languages = [lang] if lang else None
-    for candidate in candidates:
-        if candidate.is_dir():
-            if gettext.find(TRANSLATION_DOMAIN, localedir=str(candidate), languages=languages):
-                return str(candidate)
-    for candidate in candidates:
-        if candidate.is_dir():
-            return str(candidate)
-    return None
-
-
-def setup_gettext(lang: Optional[str] = None) -> None:
-    """Initialize module-level gettext translation without calling locale.setlocale."""
-    global _translator
-    localedir = _find_locale_dir(lang)
-    languages = [lang] if lang else None
-    _translator = gettext.translation(
-        TRANSLATION_DOMAIN,
-        localedir=localedir,
-        languages=languages,
-        fallback=True,
-    )
-
-
-def _(text: str) -> str:
-    return _translator.gettext(text)
-
-
 def main() -> int:
-    setup_gettext()
+    # Load saved user language preference (or system locale) BEFORE constructing any widgets
+    setup_gettext(resolve_startup_language())
     app = LibreVMApp()
     return app.run(sys.argv)
 

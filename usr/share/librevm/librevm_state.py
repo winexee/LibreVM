@@ -2,6 +2,7 @@ import ctypes
 import getpass
 import inspect
 import json
+import locale
 import os
 import shutil
 import socket
@@ -51,6 +52,7 @@ class IdentityProfile:
     password: str = ""
     hostname: str = "librevm"
     authorized_keys: List[str] = field(default_factory=list)
+    passwordless_sudo: bool = False
 
 
 @dataclass
@@ -85,6 +87,7 @@ class VmConfig:
                 "password": self.identity.password,
                 "hostname": self.identity.hostname,
                 "authorized_keys": self.identity.authorized_keys,
+                "passwordless_sudo": self.identity.passwordless_sudo,
             },
             "status": self.status.value,
             "created_at": self.created_at,
@@ -109,6 +112,7 @@ class VmConfig:
                 password=identity_data.get("password", ""),
                 hostname=identity_data.get("hostname", "librevm"),
                 authorized_keys=identity_data.get("authorized_keys", []),
+                passwordless_sudo=bool(identity_data.get("passwordless_sudo", False)),
             ),
             status=VmStatus(data.get("status", "stopped")),
             created_at=data.get("created_at", ""),
@@ -140,6 +144,139 @@ class TaskRecord:
     result: str = "Running"
     completed_at: str = "—"
     status: str = "running"
+
+
+SUPPORTED_LANGUAGES = ("en", "tr")
+SUPPORTED_THEMES = ("system", "light", "dark")
+
+
+def normalize_language_code(raw: Optional[str]) -> Optional[str]:
+    """Normalize a locale or language string (e.g. 'Turkish_Türkiye', 'tr_TR', 'en_US') to 'tr' or 'en'."""
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned in ("c", "posix", "c.utf-8", "c.utf8"):
+        return None
+    # Strip encoding and modifier suffixes like '.utf-8' or '@euro'
+    base = cleaned.split(".", 1)[0].split("@", 1)[0]
+    if base in ("tr", "tur", "turkish", "türkçe") or base.startswith(("tr_", "tr-", "turkish_", "turkish-")):
+        return "tr"
+    if base in ("en", "eng", "english") or base.startswith(("en_", "en-", "english_", "english-")):
+        return "en"
+    return None
+
+
+def normalize_theme(raw: Optional[str]) -> str:
+    """Normalize a theme preference to 'system', 'light', or 'dark'."""
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in SUPPORTED_THEMES:
+            return cleaned
+    return "system"
+
+
+def get_settings_path() -> Path:
+    """Return the cross-platform path for persisted LibreVM GUI settings."""
+    env_override = os.environ.get("LIBREVM_SETTINGS_PATH")
+    if env_override:
+        return Path(env_override)
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+        return base / "LibreVM" / "settings.json"
+    xdg_config = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg_config) if xdg_config else (Path.home() / ".config")
+    return base / "librevm" / "settings.json"
+
+
+def get_default_vms_dir() -> Path:
+    """Return the default VM storage directory matching librevm-core StoragePaths."""
+    env_data = os.environ.get("LIBREVM_DATA_DIR")
+    if env_data:
+        return Path(env_data) / "vms"
+    if sys.platform == "win32":
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        base = Path(local_appdata) if local_appdata else (Path.home() / "AppData" / "Local")
+        return base / "librevm" / "vms"
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")
+    return base / "librevm" / "vms"
+
+
+def load_settings(path: Optional[Path] = None) -> Dict[str, Any]:
+    """Load persisted user settings (language and theme) safely with defaults."""
+    target = Path(path) if path is not None else get_settings_path()
+    defaults: Dict[str, Any] = {"language": None, "theme": "system"}
+    try:
+        if not target.is_file():
+            return defaults
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return defaults
+        return {
+            "language": normalize_language_code(raw.get("language")),
+            "theme": normalize_theme(raw.get("theme")),
+        }
+    except (OSError, ValueError, TypeError):
+        return defaults
+
+
+def save_settings(settings: Dict[str, Any], path: Optional[Path] = None) -> bool:
+    """Persist user settings atomically to settings.json."""
+    target = Path(path) if path is not None else get_settings_path()
+    payload: Dict[str, Any] = {
+        "language": normalize_language_code(settings.get("language")),
+        "theme": normalize_theme(settings.get("theme")),
+    }
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp_path, target)
+        return True
+    except OSError as e:
+        print(f"Failed to save settings to {target}: {e}")
+        return False
+
+
+def detect_system_language() -> str:
+    """Detect the system UI language ('tr' or 'en') across Linux and Windows."""
+    for env_key in ("LIBREVM_LANG", "LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        raw = os.environ.get(env_key)
+        if not raw:
+            continue
+        candidates = raw.split(":") if env_key == "LANGUAGE" else [raw]
+        for candidate in candidates:
+            norm = normalize_language_code(candidate)
+            if norm is not None:
+                return norm
+
+    try:
+        loc_name = locale.getlocale()[0]
+        norm = normalize_language_code(loc_name)
+        if norm is not None:
+            return norm
+    except Exception:
+        pass
+
+    if sys.platform == "win32":
+        try:
+            lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            # Primary language ID 0x1F is LANG_TURKISH
+            if (int(lang_id) & 0x3FF) == 0x1F:
+                return "tr"
+        except Exception:
+            pass
+
+    return "en"
+
+
+def resolve_startup_language(settings_path: Optional[Path] = None) -> str:
+    """Resolve the startup UI language: saved user preference first, then system locale."""
+    saved = load_settings(settings_path).get("language")
+    if saved in SUPPORTED_LANGUAGES:
+        return saved
+    return detect_system_language()
 
 
 def get_host_user() -> str:
@@ -548,6 +685,7 @@ class LibreVMState:
         username: str = "user",
         password: str = "",
         hostname: str = "librevm",
+        passwordless_sudo: bool = False,
         callback: Optional[Callable[[Optional[str]], None]] = None,
     ) -> Optional[str]:
         """Create a VM. If callback is provided, runs asynchronously and calls callback with VM ID or None on error."""
@@ -565,6 +703,8 @@ class LibreVMState:
         ]
         if iso_path:
             args.extend(["--iso-path", iso_path])
+        if passwordless_sudo:
+            args.append("--passwordless-sudo")
 
         stdin_input = None
         if password:
@@ -688,6 +828,72 @@ class LibreVMState:
             except RuntimeError as e:
                 error = str(e)
                 print(f"Failed to reboot VM: {e}")
+            finally:
+                self._finish_task(task, success, None if success else error)
+                self._notify()
+                self._dispatch_result_callback(callback, success, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def update_vm(
+        self,
+        vm_id: str,
+        vcpus: Optional[int] = None,
+        memory_mb: Optional[int] = None,
+        disk_size_gb: Optional[int] = None,
+        firmware: Optional[FirmwareType] = None,
+        iso_path: Optional[str] = None,
+        eject_iso: bool = False,
+        callback: Optional[Callable[[bool, Optional[str]], None]] = None,
+    ) -> None:
+        """Update hardware settings of a stopped VM via `librevm-core update`."""
+        args = ["update", "--id", vm_id]
+        if vcpus is not None:
+            args.extend(["--vcpus", str(vcpus)])
+        if memory_mb is not None:
+            args.extend(["--memory-mb", str(memory_mb)])
+        if disk_size_gb is not None:
+            args.extend(["--disk-size-gb", str(disk_size_gb)])
+        if firmware is not None:
+            fw_value = firmware.value if isinstance(firmware, FirmwareType) else str(firmware)
+            args.extend(["--firmware", fw_value])
+        if eject_iso:
+            args.append("--eject-iso")
+        elif iso_path is not None:
+            args.extend(["--iso", iso_path])
+
+        def worker():
+            task = self._start_task("Update VM", self._vm_target_label(vm_id))
+            success = False
+            error: Optional[str] = None
+            try:
+                data = self._run_core_command(args, timeout=60)
+                vm_data = data.get("vm") if isinstance(data, dict) else None
+                with self._lock:
+                    if isinstance(vm_data, dict) and vm_data.get("id"):
+                        self.vms[vm_id] = VmConfig.from_dict(vm_data)
+                    elif vm_id in self.vms:
+                        vm = self.vms[vm_id]
+                        if vcpus is not None:
+                            vm.vcpus = vcpus
+                        if memory_mb is not None:
+                            vm.memory_mb = memory_mb
+                        if disk_size_gb is not None:
+                            vm.disk_size_gb = disk_size_gb
+                        if firmware is not None:
+                            vm.firmware = (
+                                firmware
+                                if isinstance(firmware, FirmwareType)
+                                else FirmwareType(str(firmware).lower())
+                            )
+                        if eject_iso:
+                            vm.iso_path = None
+                        elif iso_path is not None:
+                            vm.iso_path = iso_path
+                success = True
+            except RuntimeError as e:
+                error = str(e)
+                print(f"Failed to update VM: {e}")
             finally:
                 self._finish_task(task, success, None if success else error)
                 self._notify()
