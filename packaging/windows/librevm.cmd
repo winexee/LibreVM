@@ -27,6 +27,13 @@ if not exist "%LOCALE_DIR%" (
     )
 )
 
+set "RUNTIME_DIR=%APP_DIR%\runtime"
+if not exist "%RUNTIME_DIR%\bin\python.exe" (
+    if exist "%APP_DIR%\..\..\build\windows\runtime\bin\python.exe" (
+        for %%I in ("%APP_DIR%\..\..\build\windows\runtime") do set "RUNTIME_DIR=%%~fI"
+    )
+)
+
 set "GUI_SCRIPT=%SHARE_DIR%\librevm_gui.py"
 set "LOG_BASE=%LOCALAPPDATA%"
 if "%LOG_BASE%"=="" set "LOG_BASE=%TEMP%"
@@ -131,6 +138,10 @@ set "SELECTED_MSYS_PREFIX="
 set "PROBE_ERR=%TEMP%\librevm-probe-%RANDOM%%RANDOM%.tmp"
 set "LAST_PROBE_ERR="
 
+rem 0. Bundled self-contained runtime next to librevm.cmd (%~dp0runtime\bin\python.exe)
+call :probe_bundled_runtime "%RUNTIME_DIR%"
+if not "%SELECTED_PY_MODE%"=="" goto :launch_gui
+
 rem 1. MSYS2 UCRT64 Python
 call :probe_msys "C:\msys64\ucrt64"
 if not "%SELECTED_PY_MODE%"=="" goto :launch_gui
@@ -151,6 +162,46 @@ rem No interpreter with PyGObject + GTK4 + Libadwaita found
 if "%FOUND_PY_DESC%"=="" goto :missing_python
 goto :missing_gtk
 
+:probe_bundled_runtime
+set "CAND_PREFIX=%~1"
+set "CAND_BIN=%CAND_PREFIX%\bin\python.exe"
+if not exist "%CAND_BIN%" exit /b 0
+set "OLD_PATH=%PATH%"
+set "OLD_PYHOME=%PYTHONHOME%"
+set "OLD_NOUSERSITE=%PYTHONNOUSERSITE%"
+set "OLD_GI=%GI_TYPELIB_PATH%"
+set "OLD_GSET=%GSETTINGS_SCHEMA_DIR%"
+set "OLD_PIXBUF=%GDK_PIXBUF_MODULE_FILE%"
+set "OLD_XDG=%XDG_DATA_DIRS%"
+set "OLD_FONTS=%FONTCONFIG_PATH%"
+set "PATH=%CAND_PREFIX%\bin;%APP_DIR%;%BASE_PATH%"
+set "PYTHONHOME=%CAND_PREFIX%"
+set "PYTHONNOUSERSITE=1"
+set "GI_TYPELIB_PATH=%CAND_PREFIX%\lib\girepository-1.0"
+set "GSETTINGS_SCHEMA_DIR=%CAND_PREFIX%\share\glib-2.0\schemas"
+set "XDG_DATA_DIRS=%CAND_PREFIX%\share"
+if exist "%CAND_PREFIX%\etc\fonts" set "FONTCONFIG_PATH=%CAND_PREFIX%\etc\fonts"
+for /d %%D in ("%CAND_PREFIX%\lib\gdk-pixbuf-2.0\*") do if exist "%%~D\loaders.cache" set "GDK_PIXBUF_MODULE_FILE=%%~D\loaders.cache"
+if "%FOUND_PY_DESC%"=="" set "FOUND_PY_DESC=%CAND_BIN%"
+"%CAND_BIN%" -c "import gi; gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1')" >nul 2>"%PROBE_ERR%"
+if errorlevel 1 (
+    call :capture_probe_err "%CAND_BIN%"
+    set "PATH=%OLD_PATH%"
+    set "PYTHONHOME=%OLD_PYHOME%"
+    set "PYTHONNOUSERSITE=%OLD_NOUSERSITE%"
+    set "GI_TYPELIB_PATH=%OLD_GI%"
+    set "GSETTINGS_SCHEMA_DIR=%OLD_GSET%"
+    set "GDK_PIXBUF_MODULE_FILE=%OLD_PIXBUF%"
+    set "XDG_DATA_DIRS=%OLD_XDG%"
+    set "FONTCONFIG_PATH=%OLD_FONTS%"
+    exit /b 0
+)
+set "SELECTED_PY_MODE=bin"
+set "SELECTED_PY_BIN=%CAND_BIN%"
+set "SELECTED_MSYS_PREFIX=%CAND_PREFIX%"
+if exist "%PROBE_ERR%" del /f /q "%PROBE_ERR%" >nul 2>&1
+exit /b 0
+
 :probe_msys
 set "CAND_PREFIX=%~1"
 set "CAND_BIN=%CAND_PREFIX%\bin\python.exe"
@@ -158,11 +209,13 @@ if not exist "%CAND_BIN%" exit /b 0
 set "OLD_PATH=%PATH%"
 set "OLD_GI=%GI_TYPELIB_PATH%"
 set "OLD_GSET=%GSETTINGS_SCHEMA_DIR%"
+set "OLD_PIXBUF=%GDK_PIXBUF_MODULE_FILE%"
 set "OLD_XDG=%XDG_DATA_DIRS%"
 set "PATH=%CAND_PREFIX%\bin;%APP_DIR%;%BASE_PATH%"
 set "GI_TYPELIB_PATH=%CAND_PREFIX%\lib\girepository-1.0"
 set "GSETTINGS_SCHEMA_DIR=%CAND_PREFIX%\share\glib-2.0\schemas"
 set "XDG_DATA_DIRS=%CAND_PREFIX%\share"
+for /d %%D in ("%CAND_PREFIX%\lib\gdk-pixbuf-2.0\*") do if exist "%%~D\loaders.cache" set "GDK_PIXBUF_MODULE_FILE=%%~D\loaders.cache"
 if "%FOUND_PY_DESC%"=="" set "FOUND_PY_DESC=%CAND_BIN%"
 "%CAND_BIN%" -c "import gi; gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1')" >nul 2>"%PROBE_ERR%"
 if errorlevel 1 (
@@ -170,6 +223,7 @@ if errorlevel 1 (
     set "PATH=%OLD_PATH%"
     set "GI_TYPELIB_PATH=%OLD_GI%"
     set "GSETTINGS_SCHEMA_DIR=%OLD_GSET%"
+    set "GDK_PIXBUF_MODULE_FILE=%OLD_PIXBUF%"
     set "XDG_DATA_DIRS=%OLD_XDG%"
     exit /b 0
 )
@@ -221,20 +275,21 @@ exit /b 0
 
 :missing_python
 if exist "%PROBE_ERR%" del /f /q "%PROBE_ERR%" >nul 2>&1
-call :log_line "ERROR: No working Python 3 interpreter found (checked MSYS2 ucrt64/mingw64, py -3, python)."
+call :log_line "ERROR: No working Python 3 interpreter found (checked bundled runtime, MSYS2 ucrt64/mingw64, py -3, python)."
 echo.
 echo ============================================================================
 echo  LibreVM GUI could not start: Python 3 + GTK4/Libadwaita runtime not found.
 echo ============================================================================
 echo.
 echo  Checked:
+echo    - %RUNTIME_DIR%\bin\python.exe
 echo    - C:\msys64\ucrt64\bin\python.exe
 echo    - C:\msys64\mingw64\bin\python.exe
 echo    - py -3
 echo    - python on PATH
 echo.
-echo  To run the LibreVM GUI on Windows, install MSYS2 ^(https://www.msys2.org/^)
-echo  and run in an MSYS2 UCRT64 shell:
+echo  To run the LibreVM GUI on Windows, reinstall the self-contained LibreVM
+echo  Windows installer or install MSYS2 ^(https://www.msys2.org/^) and run:
 echo    pacman -S --needed mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-gobject mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-libadwaita
 echo.
 echo  CLI mode works right now without GTK4:
@@ -260,7 +315,8 @@ echo  Detected Python: %FOUND_PY_DESC%
 if not "%LAST_PROBE_ERR%"=="" echo  Python error:    %LAST_PROBE_ERR%
 echo.
 echo  Standard Python for Windows does not bundle GTK4/Libadwaita ^(gi^).
-echo  Install MSYS2 ^(https://www.msys2.org/^) and run in MSYS2 UCRT64:
+echo  Reinstall the self-contained LibreVM Windows installer, or install MSYS2
+echo  ^(https://www.msys2.org/^) and run in MSYS2 UCRT64:
 echo    pacman -S --needed mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-gobject mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-libadwaita
 echo.
 echo  CLI mode works right now without GTK4:

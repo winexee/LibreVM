@@ -20,7 +20,7 @@ Pre-built offline installers and checksums are published on [GitHub Releases](ht
 | **Ubuntu 24.04 LTS (x86_64)** | Offline `.deb` bundle | [`librevm_1.0.0-1_amd64_ubuntu2404.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.0.0-1_amd64_ubuntu2404.deb) |
 | **Debian 12 Bookworm (x86_64)** | Offline `.deb` bundle | [`librevm_1.0.0-1_amd64_debian12.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.0.0-1_amd64_debian12.deb) |
 | **Debian 13 Trixie (x86_64)** | Offline `.deb` bundle | [`librevm_1.0.0-1_amd64_debian13.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.0.0-1_amd64_debian13.deb) |
-| **Windows 10/11 (x64)** | Inno Setup installer | [`LibreVM-1.0.0-windows-x64-setup.exe`](https://github.com/winexee/LibreVM/releases/latest/download/LibreVM-1.0.0-windows-x64-setup.exe) |
+| **Windows 10/11 (x64)** | Self-contained Inno Setup installer (bundled GTK4/Libadwaita UI runtime) | [`LibreVM-1.0.0-windows-x64-setup.exe`](https://github.com/winexee/LibreVM/releases/latest/download/LibreVM-1.0.0-windows-x64-setup.exe) |
 | **Checksums** | SHA-256 manifest | [`SHA256SUMS.txt`](https://github.com/winexee/LibreVM/releases/latest/download/SHA256SUMS.txt) |
 
 ### Offline `.deb` Installation (Linux)
@@ -37,7 +37,7 @@ sudo dpkg -i librevm_1.0.0-1_amd64_*.deb
 
 - **Offline `/opt/librevm` Runtime Bundle:** The `.deb` packages bundle `librevm-core`, `qemu-system-x86_64`, `qemu-img`, `xorriso`, SPICE console viewer, OVMF UEFI firmware, QEMU BIOS/ROM data, GTK4/Libadwaita/PyGObject libraries & typelibs, and compiled `.mo` translations under `/opt/librevm`.
 - **Host Components Intentionally Not Bundled:** For ABI and driver compatibility, `libc6`, Linux kernel `/dev/kvm`, host GPU/OpenGL/Vulkan/X11/Wayland drivers, `dbus`, and host `python3` are provided by the target host OS. Note that Debian 12 (Bookworm) ships Libadwaita 1.2 while some modern Libadwaita widgets target `>= 1.5` (Ubuntu 24.04 / Debian 13).
-- **Windows x64 Status:** `LibreVM-1.0.0-windows-x64-setup.exe` installs `librevm-core.exe`, the `librevm.cmd` launcher (`--cli` / `--gui`), GUI modules, icon, and compiled EN/TR translations. Native Windows QEMU+WHPX process lifecycle (`QemuProcess`/QMP/file locking) and a bundled Windows GTK4/PyGObject runtime are still in progress; Linux with KVM remains the primary full-featured runtime.
+- **Windows x64 Status:** `LibreVM-1.0.0-windows-x64-setup.exe` now bundles a self-contained MSYS2 UCRT64 Python + GTK4/Libadwaita/PyGObject runtime under `runtime\`, along with `librevm-core.exe`, `librevm.cmd`, GUI modules, icons, and compiled EN/TR translations—so the ESXi-style desktop UI launches directly on Windows without installing MSYS2 separately. However, the native Windows WHPX/QEMU hypervisor backend (`QemuProcess`/QMP/file locking) is still under development; Linux with KVM remains the primary full-featured VM execution platform.
 
 ---
 

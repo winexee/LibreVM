@@ -16,7 +16,7 @@ Hazır çevrimdışı kurulum paketleri ve doğrulama özetleri [GitHub Releases
 | **Ubuntu 24.04 LTS (x86_64)** | Çevrimdışı `.deb` paketi | [`librevm_1.0.0-1_amd64_ubuntu2404.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.0.0-1_amd64_ubuntu2404.deb) |
 | **Debian 12 Bookworm (x86_64)** | Çevrimdışı `.deb` paketi | [`librevm_1.0.0-1_amd64_debian12.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.0.0-1_amd64_debian12.deb) |
 | **Debian 13 Trixie (x86_64)** | Çevrimdışı `.deb` paketi | [`librevm_1.0.0-1_amd64_debian13.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.0.0-1_amd64_debian13.deb) |
-| **Windows 10/11 (x64)** | Inno Setup kurulumu | [`LibreVM-1.0.0-windows-x64-setup.exe`](https://github.com/winexee/LibreVM/releases/latest/download/LibreVM-1.0.0-windows-x64-setup.exe) |
+| **Windows 10/11 (x64)** | Çevrimdışı Inno Setup kurulumu (gömülü GTK4/Libadwaita arayüz çalışma zamanı) | [`LibreVM-1.0.0-windows-x64-setup.exe`](https://github.com/winexee/LibreVM/releases/latest/download/LibreVM-1.0.0-windows-x64-setup.exe) |
 | **Doğrulama Özeti** | SHA-256 listesi | [`SHA256SUMS.txt`](https://github.com/winexee/LibreVM/releases/latest/download/SHA256SUMS.txt) |
 
 ### Çevrimdışı `.deb` Kurulumu (Linux)
@@ -33,7 +33,7 @@ sudo dpkg -i librevm_1.0.0-1_amd64_*.deb
 
 - **Çevrimdışı `/opt/librevm` Çalışma Zamanı Paketi:** `.deb` paketleri `librevm-core`, `qemu-system-x86_64`, `qemu-img`, `xorriso`, SPICE istemcisi, OVMF UEFI firmware, QEMU BIOS/ROM verileri, GTK4/Libadwaita/PyGObject kütüphaneleri/typelib'leri ve derlenmiş `.mo` çevirilerini `/opt/librevm` altında taşır.
 - **Paket Dışında Bırakılan Temel Sistem Bileşenleri:** ABI ve sürücü uyumluluğu nedeniyle `libc6`, Linux çekirdeği `/dev/kvm`, ana bilgisayar GPU/OpenGL/Vulkan/X11/Wayland sürücüleri, `dbus` ve sistem `python3` çalışma zamanı hedef işletim sisteminden sağlanır. Debian 12 (Bookworm) Libadwaita 1.2 sunduğu için bazı güncel Libadwaita bileşenleri `>= 1.5` (Ubuntu 24.04 / Debian 13) hedefler.
-- **Windows x64 Durumu:** `LibreVM-1.0.0-windows-x64-setup.exe` paketi `librevm-core.exe`, `librevm.cmd` başlatıcısı (`--cli` / `--gui`), GUI modülleri, uygulama simgesi ve derlenmiş TR/EN çevirilerini içerir. Yerel Windows QEMU+WHPX süreç yaşam döngüsü (`QemuProcess`/QMP/dosya kilidi) ve gömülü Windows GTK4/PyGObject çalışma zamanı geliştirme aşamasındadır; tam özellikli ana platform KVM destekli Linux'tur.
+- **Windows x64 Durumu:** `LibreVM-1.0.0-windows-x64-setup.exe` paketi artık harici MSYS2 kurulumu gerektirmeden ESXi tarzı arayüzü doğrudan açabilmesi için gömülü MSYS2 UCRT64 Python + GTK4/Libadwaita/PyGObject çalışma zamanını (`runtime\`), `librevm-core.exe`, `librevm.cmd`, GUI modülleri, uygulama simgesi ve derlenmiş TR/EN çevirilerini birlikte taşır. Buna karşın yerel Windows WHPX/QEMU hypervisor arka ucu (`QemuProcess`/QMP/dosya kilidi) hâlâ geliştirme aşamasındadır; tam özellikli sanal makine çalıştırma için ana platform KVM destekli Linux'tur.
 
 ## 🏗️ Mimari
 

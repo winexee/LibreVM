@@ -54,6 +54,9 @@ Source: "..\..\usr\share\librevm\librevm.svg"; DestDir: "{app}\share\librevm"; F
 Source: "..\..\build\windows\locale\en\LC_MESSAGES\librevm.mo"; DestDir: "{app}\share\locale\en\LC_MESSAGES"; Flags: ignoreversion
 Source: "..\..\build\windows\locale\tr\LC_MESSAGES\librevm.mo"; DestDir: "{app}\share\locale\tr\LC_MESSAGES"; Flags: ignoreversion
 
+; Self-contained MSYS2 UCRT64 Python + GTK4/Libadwaita runtime
+Source: "..\..\build\windows\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
+
 ; Documentation and license
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -69,9 +72,10 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\librevm.cmd"; Parameters: "
 Filename: "{app}\librevm.cmd"; Parameters: "--gui"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent unchecked
 
 [Code]
-function HasMsysGtk4Runtime(): Boolean;
+function HasGtk4Runtime(): Boolean;
 begin
   Result :=
+    FileExists(ExpandConstant('{app}\runtime\bin\python.exe')) or
     (FileExists('C:\msys64\ucrt64\bin\python.exe') and
      FileExists('C:\msys64\ucrt64\lib\girepository-1.0\Adw-1.typelib')) or
     (FileExists('C:\msys64\mingw64\bin\python.exe') and
@@ -80,13 +84,14 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if (CurPageID = wpFinished) and (not HasMsysGtk4Runtime()) then
+  if (CurPageID = wpFinished) and (not HasGtk4Runtime()) then
   begin
     WizardForm.FinishedLabel.Caption :=
       WizardForm.FinishedLabel.Caption + #13#10#13#10 +
-      'Note: GTK4/Libadwaita (PyGObject) was not detected under C:\msys64. ' +
-      'CLI mode ("LibreVM CLI") works immediately. To launch the graphical UI, ' +
-      'install MSYS2 (https://www.msys2.org/) and run in MSYS2 UCRT64:' + #13#10 +
+      'Note: GTK4/Libadwaita (PyGObject) was not detected in the installation ' +
+      'bundle or under C:\msys64. CLI mode ("LibreVM CLI") works immediately. ' +
+      'To launch the graphical UI, install MSYS2 (https://www.msys2.org/) and ' +
+      'run in MSYS2 UCRT64:' + #13#10 +
       'pacman -S --needed mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-gobject mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-libadwaita';
   end;
 end;

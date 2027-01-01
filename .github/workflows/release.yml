@@ -128,6 +128,19 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup MSYS2 UCRT64 with GTK4 and Libadwaita
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-gobject
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libadwaita
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+
       - name: Build Rust release binary
         shell: pwsh
         run: |
@@ -135,6 +148,126 @@ jobs:
             cargo build --release --locked --workspace
           } else {
             cargo build --release --workspace
+          }
+
+      - name: Stage minimal UCRT64 GTK4/Libadwaita runtime
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          PREFIX="/ucrt64"
+          RUNTIME="${PWD}/build/windows/runtime"
+          rm -rf "${RUNTIME}"
+          mkdir -p \
+            "${RUNTIME}/bin" \
+            "${RUNTIME}/lib/girepository-1.0" \
+            "${RUNTIME}/lib/gdk-pixbuf-2.0" \
+            "${RUNTIME}/share/glib-2.0/schemas" \
+            "${RUNTIME}/share/icons" \
+            "${RUNTIME}/share/locale" \
+            "${RUNTIME}/etc"
+
+          # Python executables, helpers, and runtime DLLs
+          for exe in python.exe pythonw.exe gspawn-win64-helper.exe gspawn-win64-helper-console.exe gdbus.exe; do
+            if [ -f "${PREFIX}/bin/${exe}" ]; then
+              cp -f "${PREFIX}/bin/${exe}" "${RUNTIME}/bin/"
+            fi
+          done
+          cp -f "${PREFIX}/bin/"*.dll "${RUNTIME}/bin/"
+
+          # Python stdlib + site-packages (trimmed of tests, caches, headers, static libs)
+          PY_VER="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+          mkdir -p "${RUNTIME}/lib/python${PY_VER}"
+          cp -a "${PREFIX}/lib/python${PY_VER}/." "${RUNTIME}/lib/python${PY_VER}/"
+          rm -rf \
+            "${RUNTIME}/lib/python${PY_VER}/test" \
+            "${RUNTIME}/lib/python${PY_VER}/idlelib" \
+            "${RUNTIME}/lib/python${PY_VER}/tkinter" \
+            "${RUNTIME}/lib/python${PY_VER}/turtledemo" \
+            "${RUNTIME}/lib/python${PY_VER}/ensurepip" \
+            "${RUNTIME}/lib/python${PY_VER}/lib2to3" \
+            "${RUNTIME}/lib/python${PY_VER}/"config-*
+          find "${RUNTIME}/lib/python${PY_VER}" -type d \( -name "__pycache__" -o -name "tests" -o -name "test" \) -exec rm -rf {} +
+          find "${RUNTIME}/lib/python${PY_VER}" -type f \( -name "*.pyc" -o -name "*.pyo" -o -name "*.a" -o -name "*.h" \) -delete
+
+          # GObject Introspection typelibs
+          cp -a "${PREFIX}/lib/girepository-1.0/." "${RUNTIME}/lib/girepository-1.0/"
+
+          # GdkPixbuf loaders (SVG/PNG/etc.) with portable relative loaders.cache
+          cp -a "${PREFIX}/lib/gdk-pixbuf-2.0/." "${RUNTIME}/lib/gdk-pixbuf-2.0/"
+          find "${RUNTIME}/lib/gdk-pixbuf-2.0" -type f -name "*.a" -delete
+          PIXBUF_VER_DIR=""
+          for d in "${RUNTIME}/lib/gdk-pixbuf-2.0/"*; do
+            if [ -d "${d}" ]; then
+              PIXBUF_VER_DIR="${d}"
+              break
+            fi
+          done
+          if [ -n "${PIXBUF_VER_DIR}" ] && [ -d "${PIXBUF_VER_DIR}/loaders" ]; then
+            PIXBUF_REL="${PIXBUF_VER_DIR#${RUNTIME}/}"
+            GDK_PIXBUF_MODULEDIR="${PIXBUF_VER_DIR}/loaders" \
+              gdk-pixbuf-query-loaders "${PIXBUF_VER_DIR}/loaders/"*.dll \
+              > "${PIXBUF_VER_DIR}/loaders.cache"
+            python3 - "${PIXBUF_VER_DIR}/loaders.cache" "${PIXBUF_REL}/loaders" <<'PYEOF'
+          import pathlib, re, sys
+          cache_path = pathlib.Path(sys.argv[1])
+          rel_loaders = sys.argv[2].replace("\\", "/")
+          text = cache_path.read_text(encoding="utf-8")
+          text = re.sub(
+              r'"[^"]*[/\\]+loaders[/\\]+([^"\\/]+\.dll)"',
+              lambda m: f'"{rel_loaders}/{m.group(1)}"',
+              text,
+          )
+          cache_path.write_text(text, encoding="utf-8", newline="\n")
+          PYEOF
+          fi
+
+          # GLib schemas (compiled inside staged tree)
+          cp -a "${PREFIX}/share/glib-2.0/schemas/." "${RUNTIME}/share/glib-2.0/schemas/"
+          glib-compile-schemas "${RUNTIME}/share/glib-2.0/schemas"
+
+          # Icon themes (Adwaita + hicolor) and fontconfig configuration
+          for icon_theme in Adwaita hicolor; do
+            if [ -d "${PREFIX}/share/icons/${icon_theme}" ]; then
+              cp -a "${PREFIX}/share/icons/${icon_theme}" "${RUNTIME}/share/icons/"
+            fi
+          done
+          if [ -d "${PREFIX}/etc/fonts" ]; then
+            cp -a "${PREFIX}/etc/fonts" "${RUNTIME}/etc/"
+          fi
+          if [ -d "${PREFIX}/share/fontconfig" ]; then
+            cp -a "${PREFIX}/share/fontconfig" "${RUNTIME}/share/"
+          fi
+
+          # Keep English & Turkish locale data (avoids bundling 100+ unused locales)
+          for loc in "${PREFIX}/share/locale/"en* "${PREFIX}/share/locale/"tr*; do
+            if [ -d "${loc}" ]; then
+              cp -a "${loc}" "${RUNTIME}/share/locale/"
+            fi
+          done
+          if [ -f "${PREFIX}/share/locale/locale.alias" ]; then
+            cp -f "${PREFIX}/share/locale/locale.alias" "${RUNTIME}/share/locale/"
+          fi
+
+          du -sh "${RUNTIME}"
+
+      - name: Verify isolated bundled GTK4/Libadwaita runtime
+        shell: pwsh
+        run: |
+          $rt = (Resolve-Path "build\windows\runtime").Path
+          $pixbufCache = Get-ChildItem -Path "$rt\lib\gdk-pixbuf-2.0" -Filter "loaders.cache" -Recurse | Select-Object -First 1
+          $env:PATH = "$rt\bin;C:\Windows\System32;C:\Windows"
+          $env:PYTHONHOME = $rt
+          $env:PYTHONNOUSERSITE = "1"
+          $env:GI_TYPELIB_PATH = "$rt\lib\girepository-1.0"
+          $env:GSETTINGS_SCHEMA_DIR = "$rt\share\glib-2.0\schemas"
+          if ($pixbufCache) {
+            $env:GDK_PIXBUF_MODULE_FILE = $pixbufCache.FullName
+          }
+          $env:XDG_DATA_DIRS = "$rt\share"
+          $out = & "$rt\bin\python.exe" -c "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw','1'); from gi.repository import Gtk, Adw; print('BUNDLE_OK')"
+          Write-Output $out
+          if ($LASTEXITCODE -ne 0 -or ($out -notcontains "BUNDLE_OK")) {
+            throw "Isolated bundled GTK4/Libadwaita runtime verification failed (exit=$LASTEXITCODE)"
           }
 
       - name: Compile gettext catalogs to .mo
