@@ -88,6 +88,28 @@ shift
 goto :collect_cli_args
 
 :exec_cli
+if exist "%RUNTIME_DIR%\bin" set "PATH=%RUNTIME_DIR%\bin;%PATH%"
+if "%LIBREVM_QEMU_BIN%"=="" (
+    if exist "%APP_DIR%\qemu\qemu-system-x86_64.exe" (
+        set "LIBREVM_QEMU_BIN=%APP_DIR%\qemu\qemu-system-x86_64.exe"
+    ) else if exist "%RUNTIME_DIR%\bin\qemu-system-x86_64.exe" (
+        set "LIBREVM_QEMU_BIN=%RUNTIME_DIR%\bin\qemu-system-x86_64.exe"
+    )
+)
+if "%LIBREVM_QEMU_IMG_BIN%"=="" (
+    if exist "%APP_DIR%\qemu\qemu-img.exe" (
+        set "LIBREVM_QEMU_IMG_BIN=%APP_DIR%\qemu\qemu-img.exe"
+    ) else if exist "%RUNTIME_DIR%\bin\qemu-img.exe" (
+        set "LIBREVM_QEMU_IMG_BIN=%RUNTIME_DIR%\bin\qemu-img.exe"
+    )
+)
+if "%LIBREVM_OVMF_DIR%"=="" (
+    if exist "%APP_DIR%\share\OVMF" (
+        set "LIBREVM_OVMF_DIR=%APP_DIR%\share\OVMF"
+    ) else if exist "%RUNTIME_DIR%\share\qemu" (
+        set "LIBREVM_OVMF_DIR=%RUNTIME_DIR%\share\qemu"
+    )
+)
 "%CORE_BIN%"%CLI_ARGS%
 exit /b %ERRORLEVEL%
 

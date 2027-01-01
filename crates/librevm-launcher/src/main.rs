@@ -418,6 +418,47 @@ mod win {
             ));
         }
 
+        // Pin bundled QEMU & UEFI firmware paths ahead of any host/Multipass binaries
+        // unless the user explicitly provided an environment override.
+        if env::var_os("LIBREVM_QEMU_BIN").is_none() {
+            let qemu_candidates = [
+                layout.app_dir.join("qemu").join("qemu-system-x86_64.exe"),
+                prefix.join("bin").join("qemu-system-x86_64.exe"),
+            ];
+            if let Some(qemu_bin) = qemu_candidates.into_iter().find(|p| p.is_file()) {
+                envs.push((
+                    "LIBREVM_QEMU_BIN".to_string(),
+                    qemu_bin.to_string_lossy().to_string(),
+                ));
+            }
+        }
+        if env::var_os("LIBREVM_QEMU_IMG_BIN").is_none() {
+            let qemu_img_candidates = [
+                layout.app_dir.join("qemu").join("qemu-img.exe"),
+                prefix.join("bin").join("qemu-img.exe"),
+            ];
+            if let Some(qemu_img) = qemu_img_candidates.into_iter().find(|p| p.is_file()) {
+                envs.push((
+                    "LIBREVM_QEMU_IMG_BIN".to_string(),
+                    qemu_img.to_string_lossy().to_string(),
+                ));
+            }
+        }
+        if env::var_os("LIBREVM_OVMF_DIR").is_none() {
+            let ovmf_candidates = [
+                layout.app_dir.join("share").join("OVMF"),
+                layout.app_dir.join("share").join("qemu"),
+                prefix.join("share").join("qemu"),
+                prefix.join("share").join("OVMF"),
+            ];
+            if let Some(ovmf_dir) = ovmf_candidates.into_iter().find(|p| p.is_dir()) {
+                envs.push((
+                    "LIBREVM_OVMF_DIR".to_string(),
+                    ovmf_dir.to_string_lossy().to_string(),
+                ));
+            }
+        }
+
         let mut remove_envs = Vec::new();
         if isolated {
             envs.push((

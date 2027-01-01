@@ -62,7 +62,7 @@ Source: "..\..\usr\share\librevm\librevm.svg"; DestDir: "{app}\share\librevm"; F
 Source: "..\..\build\windows\locale\en\LC_MESSAGES\librevm.mo"; DestDir: "{app}\share\locale\en\LC_MESSAGES"; Flags: ignoreversion
 Source: "..\..\build\windows\locale\tr\LC_MESSAGES\librevm.mo"; DestDir: "{app}\share\locale\tr\LC_MESSAGES"; Flags: ignoreversion
 
-; Self-contained MSYS2 UCRT64 Python + GTK4/Libadwaita runtime
+; Self-contained MSYS2 UCRT64 Python + GTK4/Libadwaita + QEMU x86_64/UEFI runtime
 Source: "..\..\build\windows\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; Documentation and license

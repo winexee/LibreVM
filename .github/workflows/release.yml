@@ -128,7 +128,7 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Setup MSYS2 UCRT64 with GTK4 and Libadwaita
+      - name: Setup MSYS2 UCRT64 with GTK4, Libadwaita, and QEMU (x86_64)
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -140,6 +140,8 @@ jobs:
             mingw-w64-ucrt-x86_64-libadwaita
             mingw-w64-ucrt-x86_64-librsvg
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-qemu
+            mingw-w64-ucrt-x86_64-qemu-image-util
 
       - name: Build Rust release binaries
         shell: pwsh
@@ -173,15 +175,51 @@ jobs:
             "${RUNTIME}/share/glib-2.0/schemas" \
             "${RUNTIME}/share/icons" \
             "${RUNTIME}/share/locale" \
+            "${RUNTIME}/share/qemu" \
             "${RUNTIME}/etc"
 
-          # Python executables, helpers, and runtime DLLs
-          for exe in python.exe pythonw.exe gspawn-win64-helper.exe gspawn-win64-helper-console.exe gdbus.exe; do
+          # Python executables, helpers, x86_64 QEMU binaries (only x86_64 + qemu-img, excluding other arches), and shared UCRT64 DLLs
+          for exe in python.exe pythonw.exe gspawn-win64-helper.exe gspawn-win64-helper-console.exe gdbus.exe qemu-system-x86_64.exe qemu-img.exe xorriso.exe; do
             if [ -f "${PREFIX}/bin/${exe}" ]; then
               cp -f "${PREFIX}/bin/${exe}" "${RUNTIME}/bin/"
             fi
           done
           cp -f "${PREFIX}/bin/"*.dll "${RUNTIME}/bin/"
+
+          # x86_64 QEMU BIOS/ROMs, EDK2 UEFI firmware, and keymaps (exclude arm/aarch64/mips/riscv/ppc/s390/sparc firmware)
+          if [ -d "${PREFIX}/share/qemu" ]; then
+            for fw_glob in \
+              "edk2-x86_64-*.fd" \
+              "edk2-i386-vars.fd" \
+              "edk2-licenses.txt" \
+              "bios*.bin" \
+              "vgabios*.bin" \
+              "efi-*.rom" \
+              "pxe-*.rom" \
+              "kvmvapic.bin" \
+              "linuxboot*.bin" \
+              "multiboot*.bin" \
+              "pvh.bin" \
+              "qboot.rom" \
+              "sgabios.bin"; do
+              for f in "${PREFIX}/share/qemu/"${fw_glob}; do
+                if [ -f "${f}" ]; then
+                  cp -f "${f}" "${RUNTIME}/share/qemu/"
+                fi
+              done
+            done
+            if [ -d "${PREFIX}/share/qemu/keymaps" ]; then
+              cp -a "${PREFIX}/share/qemu/keymaps" "${RUNTIME}/share/qemu/"
+            fi
+            if [ -d "${PREFIX}/share/qemu/firmware" ]; then
+              mkdir -p "${RUNTIME}/share/qemu/firmware"
+              for desc in "${PREFIX}/share/qemu/firmware/"*x86_64*.json; do
+                if [ -f "${desc}" ]; then
+                  cp -f "${desc}" "${RUNTIME}/share/qemu/firmware/"
+                fi
+              done
+            fi
+          fi
 
           # Python stdlib + site-packages (trimmed of tests, caches, headers, static libs)
           PY_VER="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
@@ -277,6 +315,26 @@ jobs:
           Write-Output $out
           if ($LASTEXITCODE -ne 0 -or ($out -notcontains "BUNDLE_OK")) {
             throw "Isolated bundled GTK4/Libadwaita runtime verification failed (exit=$LASTEXITCODE)"
+          }
+
+          # Verify bundled x86_64 QEMU, qemu-img, and EDK2 UEFI firmware under isolated PATH
+          $qemuVer = & "$rt\bin\qemu-system-x86_64.exe" --version
+          Write-Output $qemuVer
+          if ($LASTEXITCODE -ne 0) {
+            throw "Bundled qemu-system-x86_64.exe verification failed (exit=$LASTEXITCODE)"
+          }
+          $qemuImgVer = & "$rt\bin\qemu-img.exe" --version
+          Write-Output $qemuImgVer
+          if ($LASTEXITCODE -ne 0) {
+            throw "Bundled qemu-img.exe verification failed (exit=$LASTEXITCODE)"
+          }
+          foreach ($fw in @(
+            "$rt\share\qemu\edk2-x86_64-code.fd",
+            "$rt\share\qemu\edk2-i386-vars.fd"
+          )) {
+            if (-not (Test-Path $fw)) {
+              throw "Required UEFI firmware missing from bundled runtime: $fw"
+            }
           }
 
       - name: Compile gettext catalogs to .mo
