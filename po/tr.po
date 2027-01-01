@@ -1328,3 +1328,156 @@ msgstr "macOS"
 
 msgid "macOS guest profile (UEFI, 4 vCPU, 4 GB RAM, 64 GB disk)"
 msgstr "macOS misafir profili (UEFI, 4 vCPU, 4 GB RAM, 64 GB disk)"
+
+msgid "0 snapshots"
+msgstr "0 anlık görüntü"
+
+msgid "About VM"
+msgstr "VM Hakkında"
+
+msgid "Acceleration"
+msgstr "Hızlandırma"
+
+msgid "Active / Latest"
+msgstr "Aktif / Son"
+
+msgid "Adapter / NIC"
+msgstr "Bağdaştırıcı / NIC"
+
+msgid "All VMs"
+msgstr "Tüm VM'ler"
+
+msgid "Base Memory"
+msgstr "Temel Bellek"
+
+msgid "Blue: CPU %  ·  Teal: RAM %"
+msgstr "Mavi: CPU %  ·  Turkuaz: RAM %"
+
+msgid "CPU (Host %)"
+msgstr "CPU (Ana Makine %)"
+
+msgid "Capturing live screen..."
+msgstr "Canlı ekran yakalanıyor..."
+
+msgid "Collapse Sidebar"
+msgstr "Kenar Çubuğunu Daralt"
+
+msgid "Console"
+msgstr "Konsol"
+
+msgid "Create a new virtual machine or pick one from the list on the left to inspect and manage it."
+msgstr "İncelemek ve yönetmek için yeni bir sanal makine oluşturun veya soldaki listeden birini seçin."
+
+msgid "Display / Console"
+msgstr "Ekran / Konsol"
+
+msgid "Empty"
+msgstr "Boş"
+
+msgid "Expand Sidebar"
+msgstr "Kenar Çubuğunu Genişlet"
+
+msgid "Filter virtual machines..."
+msgstr "Sanal makineleri filtrele..."
+
+msgid "General"
+msgstr "Genel"
+
+msgid "Graphics Controller"
+msgstr "Grafik Denetleyicisi"
+
+msgid "Host CPU"
+msgstr "Ana Makine CPU"
+
+msgid "Host Memory"
+msgstr "Ana Makine Belleği"
+
+msgid "Host Resource Summary"
+msgstr "Ana Bilgisayar Kaynak Özeti"
+
+msgid "Host Storage"
+msgstr "Ana Makine Depolama"
+
+msgid "Link State"
+msgstr "Bağlantı Durumu"
+
+msgid "Linked (base {})"
+msgstr "Bağlı (temel {})"
+
+msgid "Loading..."
+msgstr "Yükleniyor..."
+
+msgid "Manage Snapshots"
+msgstr "Anlık Görüntüleri Yönet"
+
+msgid "New"
+msgstr "Yeni"
+
+msgid "No matching virtual machines."
+msgstr "Eşleşen sanal makine yok."
+
+msgid "No running virtual machines right now."
+msgstr "Şu anda çalışan sanal makine yok."
+
+msgid "No virtual machines to monitor yet."
+msgstr "Henüz izlenecek sanal makine yok."
+
+msgid "No virtual machines yet."
+msgstr "Henüz sanal makine yok."
+
+msgid "OS Type / Version"
+msgstr "İS Türü / Sürümü"
+
+msgid "Open"
+msgstr "Aç"
+
+msgid "Optical Drive (ISO)"
+msgstr "Optik Sürücü (ISO)"
+
+msgid "Port Forwarding"
+msgstr "Port Yönlendirme"
+
+msgid "Processors"
+msgstr "İşlemciler"
+
+msgid "Recent Host Activity"
+msgstr "Son Ana Makine Etkinliği"
+
+msgid "Running Only"
+msgstr "Yalnızca Çalışanlar"
+
+msgid "Running VMs"
+msgstr "Çalışan VM'ler"
+
+msgid "Running virtual machines"
+msgstr "Çalışan sanal makineler"
+
+msgid "Saved Snapshots"
+msgstr "Kayıtlı Anlık Görüntüler"
+
+msgid "Select a virtual machine"
+msgstr "Bir sanal makine seçin"
+
+msgid "Tasks"
+msgstr "Görevler"
+
+msgid "VM ID"
+msgstr "VM Kimliği"
+
+msgid "Virtual Disk"
+msgstr "Sanal Disk"
+
+msgid "Virtual Machine Live Previews & Resources"
+msgstr "Sanal Makine Canlı Önizlemeleri ve Kaynakları"
+
+msgid "Window Title"
+msgstr "Pencere Başlığı"
+
+msgid "{} host cores · {} active vCPUs"
+msgstr "{} ana makine çekirdeği · {} etkin vCPU"
+
+msgid "{} snapshot(s)"
+msgstr "{} anlık görüntü"
+
+msgid "Recommended disk size ({} GB) exceeds available host storage ({:.1f} GB)."
+msgstr "Önerilen disk boyutu ({} GB), kullanılabilir ana makine depolama alanını ({:.1f} GB) aşıyor."

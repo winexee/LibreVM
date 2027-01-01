@@ -310,6 +310,7 @@ def normalize_theme(raw: Optional[str]) -> str:
         cleaned = raw.strip().lower()
         if cleaned in SUPPORTED_THEMES:
             return cleaned
+
     return "system"
 
 
@@ -528,9 +529,14 @@ class LibreVMState:
         self.vm_displays: Dict[str, Dict[str, Any]] = {}
         self.vm_disk_info: Dict[str, Dict[str, Any]] = {}
         self.vm_started_at: Dict[str, float] = {}
+        self.vm_pids: Dict[str, int] = {}
+        self.vm_metrics: Dict[str, Dict[str, Any]] = {}
+        self.host_sampler = HostResourceSampler()
+        self.proc_sampler = ProcessResourceSampler()
         self.recent_tasks: List[TaskRecord] = []
         self._task_seq: int = 0
         self._telemetry_poll_in_flight: bool = False
+        self._screendump_in_flight: set = set()
 
     @property
     def host_info(self) -> Optional[HostInfo]:
@@ -740,13 +746,19 @@ class LibreVMState:
                     for vm_id in list(self.vm_disk_info.keys()):
                         if vm_id not in valid_ids:
                             self.vm_disk_info.pop(vm_id, None)
+                    for vm_id in list(self.vm_pids.keys()):
+                        if vm_id not in valid_ids:
+                            self.vm_pids.pop(vm_id, None)
+                            self.vm_metrics.pop(vm_id, None)
                     for vm_id, vm in new_vms.items():
-                        if vm.status == VmStatus.RUNNING:
-                            if vm_id not in self.vm_started_at:
+                        if vm.status in (VmStatus.RUNNING, VmStatus.PAUSED):
+                            if vm.status == VmStatus.RUNNING and vm_id not in self.vm_started_at:
                                 self.vm_started_at[vm_id] = now
                         else:
                             self.vm_started_at.pop(vm_id, None)
                             self.vm_displays.pop(vm_id, None)
+                            self.vm_pids.pop(vm_id, None)
+                            self.vm_metrics.pop(vm_id, None)
             except RuntimeError as e:
                 print(f"Failed to refresh VMs: {e}")
             finally:
@@ -785,6 +797,7 @@ class LibreVMState:
 
                         display = telemetry.get("display")
                         disk = telemetry.get("disk")
+                        pid_val = telemetry.get("pid")
                         now = time.monotonic()
 
                         with self._lock:
@@ -806,11 +819,15 @@ class LibreVMState:
                                     self.vm_displays[vm_id] = display
                                 else:
                                     self.vm_displays.pop(vm_id, None)
+                                if isinstance(pid_val, int) and pid_val > 0:
+                                    self.vm_pids[vm_id] = pid_val
                                 if effective_status == VmStatus.RUNNING and vm_id not in self.vm_started_at:
                                     self.vm_started_at[vm_id] = now
                             else:
                                 self.vm_displays.pop(vm_id, None)
                                 self.vm_started_at.pop(vm_id, None)
+                                self.vm_pids.pop(vm_id, None)
+                                self.vm_metrics.pop(vm_id, None)
                     except RuntimeError:
                         continue
             finally:
@@ -906,11 +923,17 @@ class LibreVMState:
             success = False
             error: Optional[str] = None
             try:
-                self._run_core_command(["start", "--id", vm_id], timeout=30)
+                data = self._run_core_command(["start", "--id", vm_id], timeout=30)
+                pid_val = data.get("pid") if isinstance(data, dict) else None
+                display_val = data.get("display") if isinstance(data, dict) else None
                 with self._lock:
                     if vm_id in self.vms:
                         self.vms[vm_id].status = VmStatus.RUNNING
                     self.vm_started_at[vm_id] = time.monotonic()
+                    if isinstance(pid_val, int) and pid_val > 0:
+                        self.vm_pids[vm_id] = pid_val
+                    if isinstance(display_val, dict):
+                        self.vm_displays[vm_id] = display_val
                 success = True
             except RuntimeError as e:
                 error = str(e)
@@ -1506,6 +1529,72 @@ class LibreVMState:
             print(f"Failed to get disk info: {e}")
             return {}
 
+    def sample_live_metrics(self) -> Dict[str, Any]:
+        """Sample live host CPU/RAM and per-VM QEMU process CPU/RAM metrics without external deps."""
+        host_sample = self.host_sampler.sample()
+        host_cores = (
+            self.host_info.cpu_cores
+            if (self.host_info and self.host_info.cpu_cores > 0)
+            else (os.cpu_count() or 1)
+        )
+        with self._lock:
+            active_items = [
+                (vm_id, self.vm_pids.get(vm_id), vm.vcpus, vm.memory_mb)
+                for vm_id, vm in self.vms.items()
+                if vm.status in (VmStatus.RUNNING, VmStatus.PAUSED)
+            ]
+        active_pids = set()
+        for vm_id, pid, vcpus, alloc_mb in active_items:
+            if not pid:
+                continue
+            active_pids.add(pid)
+            sample = self.proc_sampler.sample_pid(pid, host_cores=host_cores, vm_vcpus=vcpus, alloc_mb=alloc_mb)
+            with self._lock:
+                if sample is not None:
+                    self.vm_metrics[vm_id] = sample
+        self.proc_sampler.prune(active_pids)
+        return host_sample
+
+    def capture_vm_screendump(
+        self,
+        vm_id: str,
+        callback: Callable[[str, Optional[bytes]], None],
+    ) -> None:
+        """Capture a running VM's framebuffer via QMP screendump in a background thread and clean up temp file."""
+        with self._lock:
+            if vm_id in self._screendump_in_flight:
+                return
+            self._screendump_in_flight.add(vm_id)
+
+        def worker():
+            import tempfile as _tf
+
+            ppm_bytes: Optional[bytes] = None
+            tmp_path: Optional[Path] = None
+            try:
+                fd, raw_path = _tf.mkstemp(prefix="librevm-preview-", suffix=".ppm")
+                os.close(fd)
+                tmp_path = Path(raw_path)
+                self._run_core_command(
+                    ["screendump", "--id", vm_id, "--output", str(tmp_path)],
+                    timeout=8,
+                )
+                if tmp_path.is_file() and tmp_path.stat().st_size > 16:
+                    ppm_bytes = tmp_path.read_bytes()
+            except Exception:
+                ppm_bytes = None
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                with self._lock:
+                    self._screendump_in_flight.discard(vm_id)
+                GLib.idle_add(callback, vm_id, ppm_bytes)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def open_console(self, vm_id: str) -> bool:
         """Open the VM console using an available viewer matching the display protocol."""
         task = self._start_task("Open Console", self._vm_target_label(vm_id))
@@ -1744,3 +1833,274 @@ def redact_vm_dict(vm_dict: Dict[str, Any]) -> Dict[str, Any]:
             "passwordless_sudo": bool(ident.get("passwordless_sudo", False)),
         }
     return cleaned
+
+
+# ------------------------------------------------------------------
+# Zero-Dependency Real-Time Host & Per-VM Process Resource Samplers
+# ------------------------------------------------------------------
+
+def _read_windows_system_times() -> Optional[tuple]:
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+
+        class FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+        def _ft_to_int(ft: FILETIME) -> int:
+            return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+
+        idle, kernel, user = FILETIME(), FILETIME(), FILETIME()
+        ok = ctypes.windll.kernel32.GetSystemTimes(
+            ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)
+        )
+        if not ok:
+            return None
+        return _ft_to_int(idle), _ft_to_int(kernel), _ft_to_int(user)
+    except Exception:
+        return None
+
+
+def _read_windows_memory_status() -> Optional[tuple]:
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        mem = MEMORYSTATUSEX()
+        mem.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+            return None
+        total_mb = int(mem.ullTotalPhys // (1024 * 1024))
+        avail_mb = int(mem.ullAvailPhys // (1024 * 1024))
+        used_mb = max(0, total_mb - avail_mb)
+        return used_mb, total_mb
+    except Exception:
+        return None
+
+
+def _read_linux_proc_stat_cpu() -> Optional[tuple]:
+    try:
+        first_line = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
+        parts = [int(x) for x in first_line.split()[1:]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        total = sum(parts)
+        return idle, total
+    except Exception:
+        return None
+
+
+def _read_linux_proc_meminfo() -> Optional[tuple]:
+    try:
+        vals: Dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if ":" not in line:
+                continue
+            k, rest = line.split(":", 1)
+            if k in ("MemTotal", "MemAvailable", "MemFree"):
+                vals[k] = int(rest.strip().split()[0])
+        if "MemTotal" not in vals:
+            return None
+        total_mb = vals["MemTotal"] // 1024
+        avail_mb = vals.get("MemAvailable", vals.get("MemFree", 0)) // 1024
+        return max(0, total_mb - avail_mb), total_mb
+    except Exception:
+        return None
+
+
+class HostResourceSampler:
+    """Samples real-time host CPU% and RAM usage with bounded sparkline history."""
+
+    def __init__(self, max_history: int = 30):
+        self._max_history = max_history
+        self._prev_cpu: Optional[tuple] = None
+        self.cpu_history: List[float] = []
+        self.ram_history: List[float] = []
+        self.last_sample: Dict[str, Any] = {
+            "cpu_pct": 0.0,
+            "ram_used_mb": 0,
+            "ram_total_mb": 0,
+            "ram_pct": 0.0,
+        }
+
+    def sample(self) -> Dict[str, Any]:
+        cpu_pct = self.last_sample["cpu_pct"]
+        if sys.platform == "win32":
+            cur = _read_windows_system_times()
+            if cur is not None:
+                if self._prev_cpu is not None:
+                    d_idle = cur[0] - self._prev_cpu[0]
+                    d_total = (cur[1] - self._prev_cpu[1]) + (cur[2] - self._prev_cpu[2])
+                    if d_total > 0:
+                        cpu_pct = max(0.0, min(100.0, 100.0 * (1.0 - d_idle / d_total)))
+                self._prev_cpu = cur
+            mem = _read_windows_memory_status()
+        else:
+            cur = _read_linux_proc_stat_cpu()
+            if cur is not None:
+                if self._prev_cpu is not None:
+                    d_idle = cur[0] - self._prev_cpu[0]
+                    d_total = cur[1] - self._prev_cpu[1]
+                    if d_total > 0:
+                        cpu_pct = max(0.0, min(100.0, 100.0 * (1.0 - d_idle / d_total)))
+                self._prev_cpu = cur
+            mem = _read_linux_proc_meminfo()
+
+        used_mb, total_mb = mem if mem is not None else (0, 0)
+        ram_pct = (100.0 * used_mb / total_mb) if total_mb > 0 else 0.0
+
+        self.cpu_history.append(round(cpu_pct, 1))
+        self.ram_history.append(round(ram_pct, 1))
+        if len(self.cpu_history) > self._max_history:
+            del self.cpu_history[:-self._max_history]
+        if len(self.ram_history) > self._max_history:
+            del self.ram_history[:-self._max_history]
+
+        self.last_sample = {
+            "cpu_pct": round(cpu_pct, 1),
+            "ram_used_mb": used_mb,
+            "ram_total_mb": total_mb,
+            "ram_pct": round(ram_pct, 1),
+        }
+        return dict(self.last_sample)
+
+
+def _read_process_cpu_and_rss(pid: int) -> Optional[tuple]:
+    """Return (cpu_seconds, rss_bytes) for `pid` on Windows or Linux without external libraries."""
+    if pid <= 0:
+        return None
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            PROCESS_VM_READ = 0x0010
+
+            class FILETIME(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_uint32),
+                    ("PageFaultCount", ctypes.c_uint32),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, int(pid))
+            if not handle:
+                handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return None
+            try:
+                c_ft, e_ft, k_ft, u_ft = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+                if not k32.GetProcessTimes(
+                    ctypes.c_void_p(handle),
+                    ctypes.byref(c_ft),
+                    ctypes.byref(e_ft),
+                    ctypes.byref(k_ft),
+                    ctypes.byref(u_ft),
+                ):
+                    return None
+                kt = (k_ft.dwHighDateTime << 32) | k_ft.dwLowDateTime
+                ut = (u_ft.dwHighDateTime << 32) | u_ft.dwLowDateTime
+                cpu_seconds = (kt + ut) / 10_000_000.0
+
+                rss_bytes = 0
+                pmc = PROCESS_MEMORY_COUNTERS()
+                pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+                psapi = getattr(ctypes.windll, "psapi", None)
+                if psapi is not None:
+                    if psapi.GetProcessMemoryInfo(
+                        ctypes.c_void_p(handle), ctypes.byref(pmc), pmc.cb
+                    ):
+                        rss_bytes = int(pmc.WorkingSetSize)
+                return cpu_seconds, rss_bytes
+            finally:
+                k32.CloseHandle(ctypes.c_void_p(handle))
+        except Exception:
+            return None
+    else:
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            rparen = stat_text.rfind(")")
+            if rparen < 0:
+                return None
+            fields = stat_text[rparen + 2 :].split()
+            utime = int(fields[11])
+            stime = int(fields[12])
+            clk_tck = float(os.sysconf("SC_CLK_TCK"))
+            cpu_seconds = (utime + stime) / clk_tck
+
+            statm_parts = Path(f"/proc/{pid}/statm").read_text(encoding="utf-8").split()
+            rss_pages = int(statm_parts[1]) if len(statm_parts) > 1 else 0
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            return cpu_seconds, rss_pages * page_size
+        except Exception:
+            return None
+
+
+class ProcessResourceSampler:
+    """Computes per-PID CPU% and RSS memory from consecutive OS samples."""
+
+    def __init__(self) -> None:
+        self._prev: Dict[int, tuple] = {}
+
+    def sample_pid(
+        self, pid: int, host_cores: int, vm_vcpus: int, alloc_mb: int
+    ) -> Optional[Dict[str, Any]]:
+        reading = _read_process_cpu_and_rss(pid)
+        if reading is None:
+            return None
+        cpu_secs, rss_bytes = reading
+        now = time.monotonic()
+        cpu_host_pct = 0.0
+        cpu_vcpu_pct = 0.0
+
+        prev = self._prev.get(pid)
+        if prev is not None:
+            prev_cpu, prev_ts = prev
+            dt = now - prev_ts
+            if dt > 0.05 and cpu_secs >= prev_cpu:
+                raw_cores_used = (cpu_secs - prev_cpu) / dt
+                cpu_host_pct = max(0.0, min(100.0, 100.0 * raw_cores_used / max(1, host_cores)))
+                cpu_vcpu_pct = max(0.0, min(100.0, 100.0 * raw_cores_used / max(1, vm_vcpus)))
+        self._prev[pid] = (cpu_secs, now)
+
+        rss_mb = rss_bytes / (1024.0 * 1024.0)
+        ram_pct = max(0.0, min(100.0, 100.0 * rss_mb / max(1, alloc_mb)))
+        return {
+            "pid": pid,
+            "cpu_host_pct": round(cpu_host_pct, 1),
+            "cpu_vcpu_pct": round(cpu_vcpu_pct, 1),
+            "rss_mb": round(rss_mb, 1),
+            "ram_pct": round(ram_pct, 1),
+        }
+
+    def prune(self, active_pids: set) -> None:
+        for pid in list(self._prev.keys()):
+            if pid not in active_pids:
+                self._prev.pop(pid, None)

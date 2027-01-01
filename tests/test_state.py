@@ -1277,6 +1277,50 @@ class TestLibreVMStateSubprocess(unittest.TestCase):
         self.assertIn("Create Snapshot", task_names)
         self.assertIn("Edit Snapshot Note", task_names)
 
+    def test_live_resource_samplers_and_screendump_cleanup(self):
+        # 1. HostResourceSampler records bounded history
+        host_sample = self.state.host_sampler.sample()
+        self.assertIn("cpu_pct", host_sample)
+        self.assertIn("ram_pct", host_sample)
+        self.assertGreaterEqual(len(self.state.host_sampler.cpu_history), 1)
+
+        # 2. ProcessResourceSampler computes CPU% & RSS on consecutive samples
+        with patch(
+            "librevm_state._read_process_cpu_and_rss",
+            side_effect=[(10.0, 512 * 1024 * 1024), (11.0, 1024 * 1024 * 1024)],
+        ), patch("librevm_state.time.monotonic", side_effect=[100.0, 102.0]):
+            s1 = self.state.proc_sampler.sample_pid(4242, host_cores=8, vm_vcpus=2, alloc_mb=2048)
+            s2 = self.state.proc_sampler.sample_pid(4242, host_cores=8, vm_vcpus=2, alloc_mb=2048)
+        self.assertIsNotNone(s1)
+        self.assertIsNotNone(s2)
+        self.assertAlmostEqual(s2["rss_mb"], 1024.0, places=1)
+        self.assertAlmostEqual(s2["ram_pct"], 50.0, places=1)
+        self.assertAlmostEqual(s2["cpu_vcpu_pct"], 25.0, places=1)
+        self.assertAlmostEqual(s2["cpu_host_pct"], 6.2, places=1)
+
+        # 3. capture_vm_screendump reads PPM bytes and deletes temp file
+        captured = {}
+        done = threading.Event()
+        created_paths = []
+
+        def fake_run(cmd, **_kwargs):
+            out_path = Path(cmd[cmd.index("--output") + 1])
+            created_paths.append(out_path)
+            out_path.write_bytes(b"P6\n2 2\n255\n" + b"\x00\x80\xff" * 4)
+            return _make_completed_process(stdout=json.dumps({"success": True}))
+
+        with patch("librevm_state.subprocess.run", side_effect=fake_run):
+            self.state.capture_vm_screendump(
+                "vm-1",
+                callback=lambda vid, data: (captured.update({"id": vid, "data": data}), done.set()),
+            )
+            self.assertTrue(done.wait(timeout=3.0))
+
+        self.assertEqual(captured["id"], "vm-1")
+        self.assertTrue(captured["data"].startswith(b"P6\n"))
+        self.assertEqual(len(created_paths), 1)
+        self.assertFalse(created_paths[0].exists(), "Temp screendump PPM must be cleaned up")
+
 
 @unittest.skipUnless(STATE_AVAILABLE, "librevm_state not available")
 class TestSettingsAndStartupLocale(unittest.TestCase):

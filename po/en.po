@@ -1328,3 +1328,156 @@ msgstr "macOS"
 
 msgid "macOS guest profile (UEFI, 4 vCPU, 4 GB RAM, 64 GB disk)"
 msgstr "macOS guest profile (UEFI, 4 vCPU, 4 GB RAM, 64 GB disk)"
+
+msgid "0 snapshots"
+msgstr "0 snapshots"
+
+msgid "About VM"
+msgstr "About VM"
+
+msgid "Acceleration"
+msgstr "Acceleration"
+
+msgid "Active / Latest"
+msgstr "Active / Latest"
+
+msgid "Adapter / NIC"
+msgstr "Adapter / NIC"
+
+msgid "All VMs"
+msgstr "All VMs"
+
+msgid "Base Memory"
+msgstr "Base Memory"
+
+msgid "Blue: CPU %  ·  Teal: RAM %"
+msgstr "Blue: CPU %  ·  Teal: RAM %"
+
+msgid "CPU (Host %)"
+msgstr "CPU (Host %)"
+
+msgid "Capturing live screen..."
+msgstr "Capturing live screen..."
+
+msgid "Collapse Sidebar"
+msgstr "Collapse Sidebar"
+
+msgid "Console"
+msgstr "Console"
+
+msgid "Create a new virtual machine or pick one from the list on the left to inspect and manage it."
+msgstr "Create a new virtual machine or pick one from the list on the left to inspect and manage it."
+
+msgid "Display / Console"
+msgstr "Display / Console"
+
+msgid "Empty"
+msgstr "Empty"
+
+msgid "Expand Sidebar"
+msgstr "Expand Sidebar"
+
+msgid "Filter virtual machines..."
+msgstr "Filter virtual machines..."
+
+msgid "General"
+msgstr "General"
+
+msgid "Graphics Controller"
+msgstr "Graphics Controller"
+
+msgid "Host CPU"
+msgstr "Host CPU"
+
+msgid "Host Memory"
+msgstr "Host Memory"
+
+msgid "Host Resource Summary"
+msgstr "Host Resource Summary"
+
+msgid "Host Storage"
+msgstr "Host Storage"
+
+msgid "Link State"
+msgstr "Link State"
+
+msgid "Linked (base {})"
+msgstr "Linked (base {})"
+
+msgid "Loading..."
+msgstr "Loading..."
+
+msgid "Manage Snapshots"
+msgstr "Manage Snapshots"
+
+msgid "New"
+msgstr "New"
+
+msgid "No matching virtual machines."
+msgstr "No matching virtual machines."
+
+msgid "No running virtual machines right now."
+msgstr "No running virtual machines right now."
+
+msgid "No virtual machines to monitor yet."
+msgstr "No virtual machines to monitor yet."
+
+msgid "No virtual machines yet."
+msgstr "No virtual machines yet."
+
+msgid "OS Type / Version"
+msgstr "OS Type / Version"
+
+msgid "Open"
+msgstr "Open"
+
+msgid "Optical Drive (ISO)"
+msgstr "Optical Drive (ISO)"
+
+msgid "Port Forwarding"
+msgstr "Port Forwarding"
+
+msgid "Processors"
+msgstr "Processors"
+
+msgid "Recent Host Activity"
+msgstr "Recent Host Activity"
+
+msgid "Running Only"
+msgstr "Running Only"
+
+msgid "Running VMs"
+msgstr "Running VMs"
+
+msgid "Running virtual machines"
+msgstr "Running virtual machines"
+
+msgid "Saved Snapshots"
+msgstr "Saved Snapshots"
+
+msgid "Select a virtual machine"
+msgstr "Select a virtual machine"
+
+msgid "Tasks"
+msgstr "Tasks"
+
+msgid "VM ID"
+msgstr "VM ID"
+
+msgid "Virtual Disk"
+msgstr "Virtual Disk"
+
+msgid "Virtual Machine Live Previews & Resources"
+msgstr "Virtual Machine Live Previews & Resources"
+
+msgid "Window Title"
+msgstr "Window Title"
+
+msgid "{} host cores · {} active vCPUs"
+msgstr "{} host cores · {} active vCPUs"
+
+msgid "{} snapshot(s)"
+msgstr "{} snapshot(s)"
+
+msgid "Recommended disk size ({} GB) exceeds available host storage ({:.1f} GB)."
+msgstr "Recommended disk size ({} GB) exceeds available host storage ({:.1f} GB)."

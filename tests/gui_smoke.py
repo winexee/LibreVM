@@ -70,6 +70,21 @@ def _collect_buttons(root):
     return buttons
 
 
+def _collect_widgets_of_type(root, widget_type):
+    """Recursively collect all widgets matching widget_type inside a widget tree."""
+    found = []
+    if isinstance(root, widget_type):
+        found.append(root)
+
+    get_first_child = getattr(root, "get_first_child", None)
+    if get_first_child is not None:
+        child = get_first_child()
+        while child is not None:
+            found.extend(_collect_widgets_of_type(child, widget_type))
+            child = child.get_next_sibling()
+    return found
+
+
 def _direct_children(container):
     """Return direct child widgets of a GTK4 container."""
     children = []
@@ -174,20 +189,33 @@ class TestGuiSmoke(unittest.TestCase):
         window = self._create_window()
         self.assertIsNotNone(window.content_stack)
         for page_name in (
+            "manage",
+            "monitor",
             "overview",
-            "host_manage",
-            "host_monitor",
-            "vms",
             "storage",
             "networking",
             "settings",
             "about",
-            "detail",
         ):
             self.assertIsNotNone(
                 window.content_stack.get_child_by_name(page_name),
                 f"Expected stack page '{page_name}' to exist",
             )
+        # Separate detail page with duplicate Adw.HeaderBar must NOT exist
+        self.assertIsNone(window.content_stack.get_child_by_name("detail"))
+        self.assertEqual(window.content_stack.get_visible_child_name(), "manage")
+
+    def test_no_duplicate_header_bar_in_window_tree(self):
+        window = self._create_window()
+        vm = VmConfig(id="vm-hdr", name="Header Check VM", status=VmStatus.STOPPED)
+        window.state.vms = {vm.id: vm}
+        window._update_ui()
+        window._show_vm_detail(vm.id)
+        # Zero Adw.HeaderBar instances inside the window (single unified top bar only)
+        header_bars = _collect_widgets_of_type(window, Adw.HeaderBar)
+        self.assertEqual(len(header_bars), 0)
+        window_controls = _collect_widgets_of_type(window, Gtk.WindowControls)
+        self.assertEqual(len(window_controls), 1)
 
     def test_update_overview(self):
         window = self._create_window()
@@ -214,7 +242,10 @@ class TestGuiSmoke(unittest.TestCase):
         children = _direct_children(window.topbar_box)
         self.assertLess(children.index(window.brand_icon), children.index(window.brand_title))
         self.assertLess(children.index(window.brand_title), children.index(window.nav_toggle_btn))
+        self.assertLess(children.index(window.nav_toggle_btn), children.index(window.tasks_menu_btn))
         self.assertEqual(children[-1], window.window_controls)
+        self.assertIsInstance(window.tasks_menu_btn, Gtk.MenuButton)
+        self.assertIsInstance(window.tasks_popover, Gtk.Popover)
 
         # Removed top-bar widgets must not exist
         self.assertFalse(hasattr(window, "search_entry"))
@@ -230,51 +261,32 @@ class TestGuiSmoke(unittest.TestCase):
 
         window = self._create_window()
 
-        # Verify Virtual Machines section sits ABOVE Host in the Navigator
-        nav_scroll_box = window.vms_nav_list.get_parent()
-        nav_children = _direct_children(nav_scroll_box)
-        self.assertLess(
-            nav_children.index(window.vms_nav_list),
-            nav_children.index(window.navigator_list),
-        )
-        self.assertLess(
-            nav_children.index(window.nav_vm_list_box),
-            nav_children.index(window.navigator_list),
-        )
+        # No floating sidebar VM list or redundant Navigator header
+        self.assertFalse(hasattr(window, "nav_vm_list_box"))
+        self.assertFalse(hasattr(window, "nav_header_box"))
+        self.assertFalse(hasattr(window, "vm_count_badge"))
 
-        # Verify Host expand/collapse arrow (▸ / ▾) toggles Manage & Monitor
-        self.assertEqual(window.host_expand_btn.get_label(), "▸")
-        self.assertFalse(window._nav_rows["host_manage"].get_visible())
-        self.assertFalse(window._nav_rows["host_monitor"].get_visible())
-
-        window.host_expand_btn.emit("clicked")
-        self.assertEqual(window.host_expand_btn.get_label(), "▾")
-        self.assertTrue(window._nav_rows["host_manage"].get_visible())
-        self.assertTrue(window._nav_rows["host_monitor"].get_visible())
-
-        window.host_expand_btn.emit("clicked")
-        self.assertEqual(window.host_expand_btn.get_label(), "▸")
-        self.assertFalse(window._nav_rows["host_manage"].get_visible())
-        self.assertFalse(window._nav_rows["host_monitor"].get_visible())
-
-        # Monitor icon uses a visible symbolic icon class
-        self.assertTrue(window._nav_icons["host_monitor"].has_css_class("esxi-nav-icon"))
-        self.assertTrue(bool(window._nav_icons["host_monitor"].get_icon_name()))
-
-        # Verify Settings and About sit under Networking
+        # Clean sidebar hierarchy: Virtual Machines section -> Manage, Monitor; then Host, Storage, Networking, Settings, About
         list_rows = _direct_children(window.navigator_list)
         nav_order = [getattr(r, "nav_id", None) for r in list_rows]
         self.assertEqual(
             nav_order,
-            ["host", "host_manage", "host_monitor", "storage", "networking", "settings", "about"],
+            ["manage", "monitor", "host", "storage", "networking", "settings", "about"],
+        )
+
+        # Distinct symbolic icons across navigation sections (no duplicate gear icon on Manage)
+        self.assertTrue(window._nav_icons["monitor"].has_css_class("esxi-nav-icon"))
+        self.assertTrue(bool(window._nav_icons["monitor"].get_icon_name()))
+        self.assertNotEqual(
+            window._nav_icons["manage"].get_icon_name(),
+            window._nav_icons["settings"].get_icon_name(),
         )
 
         # Selecting each nav item displays its corresponding stack page
         expected_pages = [
-            ("vms", "vms"),
+            ("manage", "manage"),
+            ("monitor", "monitor"),
             ("host", "overview"),
-            ("host_manage", "host_manage"),
-            ("host_monitor", "host_monitor"),
             ("storage", "storage"),
             ("networking", "networking"),
             ("settings", "settings"),
@@ -284,7 +296,7 @@ class TestGuiSmoke(unittest.TestCase):
             window._select_nav_item(nav_id)
             self.assertEqual(window.content_stack.get_visible_child_name(), expected_page)
 
-        # Populate VMs and verify sidebar shows status dot, vCPU/RAM/Disk, and quick actions
+        # Active running VM count updates subtly in the Virtual Machines section header
         vm1 = VmConfig(
             id="vm-1",
             name="Ubuntu Lab",
@@ -303,19 +315,7 @@ class TestGuiSmoke(unittest.TestCase):
         )
         window.state.vms = {vm1.id: vm1, vm2.id: vm2}
         window._update_ui()
-        self.assertEqual(window.vm_count_badge.get_text(), "1/2")
-
-        sidebar_vm_texts = _collect_label_texts(window.nav_vm_list_box)
-        self.assertIn("Ubuntu Lab", sidebar_vm_texts)
-        self.assertIn("4 vCPU · 4 GB · 40 GB", sidebar_vm_texts)
-        self.assertIn("Debian Dev", sidebar_vm_texts)
-        self.assertIn("2 vCPU · 2 GB · 25 GB", sidebar_vm_texts)
-        # Each sidebar VM card has name button and hover '...' action menu button
-        sidebar_cards = _direct_children(window.nav_vm_list_box)
-        self.assertEqual(len(sidebar_cards), 2)
-        for card in sidebar_cards:
-            self.assertTrue(hasattr(card, "more_menu_btn"))
-            self.assertIn("about_vm", card.more_menu_btn.vm_menu_items)
+        self.assertEqual(window.vm_active_count_label.get_text(), "1")
 
         # Collapse to icon-only rail (~54px): sidebar stays VISIBLE, labels hide, tooltips remain
         self.assertTrue(window.navigator_box.get_visible())
@@ -323,7 +323,7 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertTrue(window.navigator_box.get_visible())
         self.assertTrue(window.navigator_box.has_css_class("esxi-navigator-collapsed"))
         self.assertEqual(window.navigator_box.get_size_request()[0], librevm_gui.NAV_RAIL_WIDTH)
-        self.assertFalse(window.nav_header_box.get_visible())
+        self.assertFalse(window.nav_vms_section_box.get_visible())
         for nav_id, lbl in window._nav_labels.items():
             self.assertFalse(lbl.get_visible(), f"Label for '{nav_id}' should be hidden in rail mode")
             self.assertTrue(bool(window._nav_rows[nav_id].get_tooltip_text()))
@@ -333,7 +333,7 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertTrue(window.navigator_box.get_visible())
         self.assertFalse(window.navigator_box.has_css_class("esxi-navigator-collapsed"))
         self.assertEqual(window.navigator_box.get_size_request()[0], librevm_gui.NAV_EXPANDED_WIDTH)
-        self.assertTrue(window.nav_header_box.get_visible())
+        self.assertTrue(window.nav_vms_section_box.get_visible())
         for lbl in window._nav_labels.values():
             self.assertTrue(lbl.get_visible())
 
@@ -371,10 +371,12 @@ class TestGuiSmoke(unittest.TestCase):
         # Switch Language -> Turkish (applied immediately & persisted)
         window.lang_buttons["tr"].set_active(True)
         self.assertEqual(load_settings(self._settings_path)["language"], "tr")
+        self.assertEqual(window._nav_labels["manage"].get_text(), "Yönet")
+        self.assertEqual(window._nav_labels["monitor"].get_text(), "İzle")
         self.assertEqual(window._nav_labels["host"].get_text(), "Ana Bilgisayar")
-        self.assertEqual(window._nav_labels["vms"].get_text(), "Sanal Makineler")
         self.assertEqual(window._nav_labels["settings"].get_text(), "Ayarlar")
         self.assertEqual(window._nav_labels["about"].get_text(), "Hakkında")
+        self.assertEqual(window.tasks_btn_label.get_text(), "Görevler")
         self.assertEqual(window.toolbar_create_label.get_text(), "Sanal Makine Oluştur")
 
         # Switch back to English
@@ -406,10 +408,12 @@ class TestGuiSmoke(unittest.TestCase):
 
         window = self._create_window()
         # Window must open immediately in Turkish without any manual switch
+        self.assertEqual(window._nav_labels["manage"].get_text(), "Yönet")
+        self.assertEqual(window._nav_labels["monitor"].get_text(), "İzle")
         self.assertEqual(window._nav_labels["host"].get_text(), "Ana Bilgisayar")
-        self.assertEqual(window._nav_labels["vms"].get_text(), "Sanal Makineler")
         self.assertEqual(window._nav_labels["settings"].get_text(), "Ayarlar")
         self.assertEqual(window._nav_labels["about"].get_text(), "Hakkında")
+        self.assertEqual(window.tasks_btn_label.get_text(), "Görevler")
         self.assertEqual(window.toolbar_create_label.get_text(), "Sanal Makine Oluştur")
         self.assertTrue(window.lang_buttons["tr"].get_active())
 
@@ -613,7 +617,7 @@ class TestGuiSmoke(unittest.TestCase):
         }
         window._update_ui()
 
-        rows = {r.vm_id: r for r in list(window.host_vm_table.list_box)}
+        rows = {r.vm_id: r for r in list(window.vm_list_box)}
 
         # Running VM row '...' menu: Pause enabled, Start/Clone/Delete disabled
         run_items = rows["vm-p-run"].more_menu_btn.vm_menu_items
@@ -774,7 +778,12 @@ class TestGuiSmoke(unittest.TestCase):
 
     def test_modal_edit_vm_dialog_stopped_and_running(self):
         window = self._create_window()
-        window.state.host_info = HostInfo(cpu_cores=12, total_memory_mb=32768, available_memory_mb=16384)
+        window.state.host_info = HostInfo(
+            cpu_cores=12,
+            total_memory_mb=32768,
+            available_memory_mb=16384,
+            storage_free_gb=500.0,
+        )
 
         stopped_vm = VmConfig(
             id="vm-edit-1",
@@ -852,13 +861,50 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertFalse(hasattr(window, "toolbar_actions_btn"))
         self.assertFalse(hasattr(window, "toolbar_refresh_btn"))
 
-    def test_esxi_multi_vm_status_tables_and_multi_selection(self):
+    def test_real_host_vcpu_disk_limits_and_ram_512mb_snapping(self):
+        import librevm_gui
+
+        # Clean 512 MB slider snapping (no messy 4321 MB values)
+        self.assertEqual(librevm_gui.snap_ram_slider_value(4321, 512, 16384), 4096.0)
+        self.assertEqual(librevm_gui.snap_ram_slider_value(4500, 512, 16384), 4608.0)
+        self.assertEqual(librevm_gui.snap_ram_slider_value(2048, 512, 16384), 2048.0)
+
+        window = self._create_window()
+        window.state.host_info = HostInfo(
+            cpu_cores=12,
+            total_memory_mb=32768,
+            available_memory_mb=24576,
+            storage_free_gb=180.0,
+            kvm_available=True,
+            kvm_accessible=True,
+        )
+
+        # NewVmDialog locks vCPU upper to real host_cores (12) and disk upper to real free space (180 GB)
+        window.toolbar_create_btn.emit("clicked")
+        dlg = window._active_create_dialog
+        self.assertIsNotNone(dlg)
+        self.assertEqual(int(dlg.vcpu_adj.get_upper()), 12)
+        self.assertEqual(int(dlg.disk_adj.get_upper()), 180)
+        self.assertEqual(int(dlg.ram_adj.get_value()) % 512, 0)
+        dlg.close()
+        dlg.destroy()
+
+        # EditVmDialog also respects real host_cores and real free storage
+        vm = VmConfig(id="vm-lim", name="Limit VM", vcpus=4, memory_mb=4096, disk_size_gb=40)
+        ed = window._open_edit_vm_dialog(vm)
+        self.assertEqual(int(ed.vcpu_adj.get_upper()), 12)
+        self.assertEqual(int(ed.disk_adj.get_upper()), 180)
+        ed.close()
+        ed.destroy()
+
+    def test_manage_master_detail_cards_and_search_filter(self):
         window = self._create_window()
         now = time.monotonic()
 
         vm1 = VmConfig(
             id="vm-r1",
             name="Alpha Linux",
+            os_profile="ubuntu",
             vcpus=4,
             memory_mb=4096,
             disk_size_gb=40,
@@ -868,6 +914,7 @@ class TestGuiSmoke(unittest.TestCase):
             id="vm-r2",
             name="Beta Windows",
             os_type=OsType.WINDOWS,
+            os_profile="windows-11",
             vcpus=2,
             memory_mb=2048,
             disk_size_gb=60,
@@ -893,100 +940,115 @@ class TestGuiSmoke(unittest.TestCase):
         }
         window._update_ui()
 
-        expected_columns = [
-            "Status",
-            "Name",
-            "vCPU",
-            "RAM",
-            "Disk",
-            "Console / Port",
-            "Uptime",
-        ]
+        # Left master pane has all 3 compact rows with hover '...' menu
+        rows = list(window.vm_list_box)
+        self.assertEqual(len(rows), 3)
+        rows_by_id = {row.vm_id: row for row in rows}
+        self.assertIn("4 vCPU · 4 GB · 40 GB", _collect_label_texts(rows_by_id["vm-r1"]))
+        self.assertTrue(hasattr(rows_by_id["vm-r1"], "more_menu_btn"))
+        self.assertIn("about_vm", rows_by_id["vm-r1"].more_menu_btn.vm_menu_items)
 
-        for table_name, table_card in (
-            ("host_vm_table", window.host_vm_table),
-            ("vms_table", window.vms_table),
-        ):
-            with self.subTest(table=table_name):
-                header_texts = _collect_label_texts(table_card)
-                for col in expected_columns:
-                    self.assertIn(col, header_texts, f"Missing column '{col}' in {table_name}")
+        # Selecting Alpha Linux renders VirtualBox 7.x collapsible info cards in scrollable detail pane
+        window.vm_list_box.select_row(rows_by_id["vm-r1"])
+        detail_texts = _collect_label_texts(window.manage_detail_box)
+        for section_title in ("General", "System", "Display / Console", "Storage", "Network", "Snapshots"):
+            self.assertIn(section_title, detail_texts)
+        self.assertIn("spice:5911", detail_texts)
+        self.assertIn("Alpha Linux - LibreVM", detail_texts)
 
-                lb = table_card.list_box
-                self.assertEqual(lb.get_selection_mode(), Gtk.SelectionMode.MULTIPLE)
+        # Search filter narrows master list cleanly
+        window.manage_search_entry.set_text("beta")
+        filtered_rows = list(window.vm_list_box)
+        self.assertEqual(len(filtered_rows), 1)
+        self.assertEqual(filtered_rows[0].vm_id, "vm-r2")
 
-                rows = list(lb)
-                self.assertEqual(len(rows), 3)
-                rows_by_id = {row.vm_id: row for row in rows}
+    def test_multi_vm_monitor_page_sparkline_cards_and_filter(self):
+        window = self._create_window()
+        vm_run = VmConfig(
+            id="vm-m1",
+            name="Live Ubuntu",
+            os_profile="ubuntu",
+            vcpus=4,
+            memory_mb=4096,
+            disk_size_gb=40,
+            status=VmStatus.RUNNING,
+        )
+        vm_stop = VmConfig(
+            id="vm-m2",
+            name="Cold Debian",
+            os_profile="debian",
+            vcpus=2,
+            memory_mb=2048,
+            disk_size_gb=25,
+            status=VmStatus.STOPPED,
+        )
+        window.state.vms = {vm_run.id: vm_run, vm_stop.id: vm_stop}
+        window.state.vm_metrics = {
+            "vm-m1": {"cpu_host_pct": 18.5, "cpu_vm_pct": 55.5, "ram_rss_mb": 1536.0, "ram_pct": 37.5}
+        }
+        window.state.host_sampler.cpu_history = [12.0, 22.5, 19.0]
+        window.state.host_sampler.mem_history = [40.0, 42.0, 41.5]
 
-                r1_texts = _collect_label_texts(rows_by_id["vm-r1"])
-                self.assertIn("Running", r1_texts)
-                self.assertIn("Alpha Linux", r1_texts)
-                self.assertIn("4", r1_texts)
-                self.assertIn("4 GB", r1_texts)
-                self.assertIn("40 GB", r1_texts)
-                self.assertIn("spice:5911", r1_texts)
-                self.assertTrue(any(t.startswith("00:05:") for t in r1_texts))
-                self.assertTrue(hasattr(rows_by_id["vm-r1"], "more_menu_btn"))
-                self.assertIn("about_vm", rows_by_id["vm-r1"].more_menu_btn.vm_menu_items)
+        window._select_nav_item("monitor")
+        self.assertEqual(window.content_stack.get_visible_child_name(), "monitor")
+        self.assertIsInstance(window.monitor_sparkline_area, Gtk.DrawingArea)
 
-                r2_texts = _collect_label_texts(rows_by_id["vm-r2"])
-                self.assertIn("Running", r2_texts)
-                self.assertIn("Beta Windows", r2_texts)
-                self.assertIn("vnc:5905", r2_texts)
-                self.assertTrue(any(t.startswith("01:02:") for t in r2_texts))
+        # All VMs shown by default
+        monitor_texts = _collect_label_texts(window.monitor_vm_grid)
+        self.assertIn("Live Ubuntu", monitor_texts)
+        self.assertIn("Cold Debian", monitor_texts)
+        self.assertTrue(any("18.5%" in t for t in monitor_texts))
+        self.assertTrue(any("1536 / 4096 MB" in t for t in monitor_texts))
 
-                r3_texts = _collect_label_texts(rows_by_id["vm-s1"])
-                self.assertIn("Stopped", r3_texts)
-                self.assertIn("Gamma Stopped", r3_texts)
-                self.assertGreaterEqual(r3_texts.count("—"), 2)
+        # Running Only filter hides stopped VMs
+        window.monitor_filter_running_btn.set_active(True)
+        running_only_texts = _collect_label_texts(window.monitor_vm_grid)
+        self.assertIn("Live Ubuntu", running_only_texts)
+        self.assertNotIn("Cold Debian", running_only_texts)
 
-                # Multi-row selection works simultaneously
-                lb.select_row(rows_by_id["vm-r1"])
-                lb.select_row(rows_by_id["vm-r2"])
-                selected_ids = {r.vm_id for r in lb.get_selected_rows()}
-                self.assertEqual(selected_ids, {"vm-r1", "vm-r2"})
-
-    def test_esxi_recent_tasks_panel_columns_and_live_rendering(self):
+    def test_tasks_popover_untruncated_errors_and_badge(self):
         window = self._create_window()
 
-        self.assertIsNotNone(window.recent_tasks_box)
+        self.assertFalse(hasattr(window, "recent_tasks_box"))
+        self.assertIsNotNone(window.tasks_popover)
         self.assertIsNotNone(window.recent_tasks_list)
-
-        # Verify all 6 column headers
-        col_texts = [lbl.get_text() for lbl in window._task_col_labels]
-        self.assertEqual(
-            col_texts,
-            ["Task", "Target", "Initiator", "Queued / Started", "Result", "Completed"],
-        )
+        self.assertFalse(window.tasks_dot_label.get_visible())
 
         t1 = window.state._start_task("Power On VM", "Alpha Linux")
         window.state._finish_task(t1, True, "Completed")
 
+        long_error = (
+            "Failed to execute core command: QEMU failed because Windows Hypervisor Platform "
+            "returned ACCESS_DENIED while initializing vCPU 0 (full diagnostic error line must not be truncated)"
+        )
         t2 = window.state._start_task("Update VM", "Beta Windows")
-        window.state._finish_task(t2, False, "VM must be stopped")
+        window.state._finish_task(t2, False, long_error)
 
         window._update_recent_tasks()
         self.assertEqual(window.tasks_count_label.get_text(), "2")
+        self.assertTrue(window.tasks_dot_label.get_visible())
+        self.assertTrue(window.tasks_dot_label.has_css_class("tasks-dot-error"))
 
         rows = list(window.recent_tasks_list)
         self.assertEqual(len(rows), 2)
 
+        # Full error text is preserved, wrapped, and selectable (no Initiator clutter)
+        self.assertEqual(rows[0].result_label.get_text(), long_error)
+        self.assertTrue(rows[0].result_label.get_wrap())
+        self.assertTrue(rows[0].result_label.get_selectable())
         row0_texts = _collect_label_texts(rows[0])
         self.assertIn("Update VM", row0_texts)
         self.assertIn("Beta Windows", row0_texts)
-        self.assertIn("VM must be stopped", row0_texts)
-        self.assertIn(t2.initiator, row0_texts)
 
         row1_texts = _collect_label_texts(rows[1])
         self.assertIn("Power On VM", row1_texts)
         self.assertIn("Alpha Linux", row1_texts)
         self.assertIn("Completed", row1_texts)
-        self.assertIn(t1.initiator, row1_texts)
 
     def test_destroy_cleans_up_periodic_refresh_timer(self):
         window = self._create_window()
         self.assertIsNotNone(window._poll_source_id)
+        self.assertIsNotNone(window._monitor_source_id)
         self.assertFalse(window._destroyed)
 
         window.destroy()
@@ -994,7 +1056,9 @@ class TestGuiSmoke(unittest.TestCase):
 
         self.assertTrue(window._destroyed)
         self.assertIsNone(window._poll_source_id)
+        self.assertIsNone(window._monitor_source_id)
         self.assertFalse(window._on_periodic_refresh())
+        self.assertFalse(window._on_monitor_tick())
 
     def test_detail_page_rebuild_does_not_duplicate_children(self):
         window = self._create_window()
@@ -1007,14 +1071,14 @@ class TestGuiSmoke(unittest.TestCase):
         window.state.vms = {vm.id: vm}
 
         window._show_vm_detail(vm.id)
-        initial_count = len(list(window.detail_content))
+        initial_count = len(list(window.manage_detail_box))
         self.assertGreater(initial_count, 0)
 
         window._refresh_vm_detail(vm.id)
-        self.assertEqual(len(list(window.detail_content)), initial_count)
+        self.assertEqual(len(list(window.manage_detail_box)), initial_count)
 
         window._refresh_vm_detail(vm.id)
-        self.assertEqual(len(list(window.detail_content)), initial_count)
+        self.assertEqual(len(list(window.manage_detail_box)), initial_count)
 
     def test_snapshot_dialog_stopped_vs_running_and_no_handler_duplication(self):
         window = self._create_window()
