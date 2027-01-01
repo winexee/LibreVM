@@ -51,6 +51,7 @@ impl FirmwareType {
 #[derive(Debug, Clone, Default)]
 pub struct VmUpdateSpec {
     pub name: Option<String>,
+    pub os_profile: Option<String>,
     pub vcpus: Option<u32>,
     pub memory_mb: Option<u64>,
     pub disk_size_gb: Option<u64>,
@@ -96,6 +97,8 @@ pub struct VmConfig {
     pub id: String,
     pub name: String,
     pub os_type: OsType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_profile: Option<String>,
     pub vcpus: u32,
     pub memory_mb: u64,
     pub disk_size_gb: u64,
@@ -125,6 +128,7 @@ impl Default for VmConfig {
             id: Uuid::new_v4().to_string(),
             name: "New VM".to_string(),
             os_type: OsType::Linux,
+            os_profile: None,
             vcpus: 2,
             memory_mb: 2048,
             disk_size_gb: 20,
@@ -146,6 +150,7 @@ impl VmConfig {
             id: Uuid::new_v4().to_string(),
             name,
             os_type: OsType::Linux,
+            os_profile: None,
             vcpus: 2,
             memory_mb: 2048,
             disk_size_gb: 20,
@@ -204,6 +209,14 @@ impl VmConfig {
         if let Some(name) = &spec.name {
             updated.name = name.clone();
         }
+        if let Some(profile) = &spec.os_profile {
+            let trimmed = profile.trim();
+            updated.os_profile = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
         if let Some(vcpus) = spec.vcpus {
             updated.vcpus = vcpus;
         }
@@ -260,6 +273,45 @@ impl VmConfig {
         let mut config: Self = toml::from_str(&content).context("Failed to parse VM config")?;
         config.id = vm_id.to_string();
         Ok(config)
+    }
+
+    /// Resolve a CLI `--id` selector to a concrete VM ID:
+    /// 1. Reject empty values or path traversal characters (`..`, `/`, `\`).
+    /// 2. Prefer an exact existing VM ID match (`<vms_dir>/<id>/vm.toml`).
+    /// 3. Otherwise search for a unique exact VM name match; reject ambiguous duplicates.
+    pub fn resolve_vm_id(storage: &StoragePaths, id_or_name: &str) -> Result<String> {
+        let trimmed = id_or_name.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("VM ID or name cannot be empty");
+        }
+        if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+            anyhow::bail!("VM ID contains invalid path traversal characters");
+        }
+
+        if StoragePaths::validate_vm_id(trimmed).is_ok() {
+            let direct_cfg = storage.vms_dir.join(trimmed).join("vm.toml");
+            if direct_cfg.is_file() {
+                return Ok(trimmed.to_string());
+            }
+        }
+
+        let vms = Self::list_all(storage)?;
+        let matches: Vec<&VmConfig> = vms.iter().filter(|vm| vm.name == trimmed).collect();
+        match matches.len() {
+            1 => Ok(matches[0].id.clone()),
+            n if n > 1 => {
+                let ids: Vec<&str> = matches.iter().map(|vm| vm.id.as_str()).collect();
+                anyhow::bail!(
+                    "Ambiguous VM name '{}': matches {} VMs ({}). Specify the VM ID instead.",
+                    trimmed,
+                    n,
+                    ids.join(", ")
+                );
+            }
+            _ => {
+                anyhow::bail!("VM not found by ID or name: {}", trimmed);
+            }
+        }
     }
 
     pub fn list_all(storage: &StoragePaths) -> Result<Vec<Self>> {

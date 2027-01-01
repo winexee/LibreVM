@@ -35,6 +35,7 @@ fn make_test_vm(id: &str) -> VmConfig {
         id: id.to_string(),
         name: "Test VM".to_string(),
         os_type: librevm_core::model::OsType::Linux,
+        os_profile: None,
         vcpus: 2,
         memory_mb: 2048,
         disk_size_gb: 20,
@@ -58,6 +59,8 @@ fn make_host_info(
         cpu_cores: 4,
         total_memory_mb: 16384,
         available_memory_mb: 8192,
+        storage_free_bytes: Some(200 * 1024 * 1024 * 1024),
+        storage_free_gb: Some(200.0),
         kvm_available,
         kvm_accessible,
         qemu_binary: Some(PathBuf::from("/usr/bin/qemu-system-x86_64")),
@@ -844,6 +847,7 @@ fn test_cloud_init_generation() {
         id: Uuid::new_v4().to_string(),
         name: "test".to_string(),
         os_type: librevm_core::model::OsType::Linux,
+        os_profile: None,
         vcpus: 2,
         memory_mb: 2048,
         disk_size_gb: 20,
@@ -1671,4 +1675,144 @@ fn test_start_preflight_validation_missing_qemu_ovmf_and_disk() {
         stderr.contains("qemu-system-x86_64") || stderr.contains("QEMU emulator"),
         "unexpected CLI start pre-flight stderr: {stderr}"
     );
+}
+
+#[test]
+fn test_resolve_vm_by_unique_name_and_reject_ambiguous_duplicates() {
+    let temp = TempDir::new().unwrap();
+    let storage = cli_storage(&temp);
+
+    let mut vm1 = make_test_vm("vm-uuid-1");
+    vm1.name = "Ubuntu Lab".to_string();
+    vm1.save(&storage).unwrap();
+
+    let mut vm2 = make_test_vm("vm-uuid-2");
+    vm2.name = "Duplicate Box".to_string();
+    vm2.save(&storage).unwrap();
+
+    let mut vm3 = make_test_vm("vm-uuid-3");
+    vm3.name = "Duplicate Box".to_string();
+    vm3.save(&storage).unwrap();
+
+    // Exact ID resolves directly
+    assert_eq!(
+        VmConfig::resolve_vm_id(&storage, "vm-uuid-1").unwrap(),
+        "vm-uuid-1"
+    );
+
+    // Unique exact VM name resolves to its UUID
+    assert_eq!(
+        VmConfig::resolve_vm_id(&storage, "Ubuntu Lab").unwrap(),
+        "vm-uuid-1"
+    );
+
+    // Duplicate VM name MUST fail with an ambiguity error instead of guessing
+    let amb_err = VmConfig::resolve_vm_id(&storage, "Duplicate Box")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        amb_err.contains("Ambiguous VM name")
+            && amb_err.contains("vm-uuid-2")
+            && amb_err.contains("vm-uuid-3"),
+        "expected ambiguity error with IDs, got: {amb_err}"
+    );
+
+    // CLI telemetry and update work when targeting a VM by unique name
+    let tel_out = cli_command(&temp)
+        .args(["--json", "telemetry", "--id", "Ubuntu Lab"])
+        .output()
+        .unwrap();
+    assert!(
+        tel_out.status.success(),
+        "telemetry by unique name failed: {}",
+        String::from_utf8_lossy(&tel_out.stderr)
+    );
+    let tel: serde_json::Value = serde_json::from_slice(&tel_out.stdout).unwrap();
+    assert_eq!(tel["id"], "vm-uuid-1");
+
+    let upd_out = cli_command(&temp)
+        .args([
+            "--json",
+            "update",
+            "--id",
+            "Ubuntu Lab",
+            "--vcpus",
+            "4",
+            "--os-profile",
+            "ubuntu",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        upd_out.status.success(),
+        "update by unique name failed: {}",
+        String::from_utf8_lossy(&upd_out.stderr)
+    );
+    let upd: serde_json::Value = serde_json::from_slice(&upd_out.stdout).unwrap();
+    assert_eq!(upd["vm"]["vcpus"], 4);
+    assert_eq!(upd["vm"]["os_profile"], "ubuntu");
+
+    // CLI rejects ambiguous duplicate name
+    let dup_out = cli_command(&temp)
+        .args(["--json", "telemetry", "--id", "Duplicate Box"])
+        .output()
+        .unwrap();
+    assert!(!dup_out.status.success());
+    let dup_stderr = String::from_utf8_lossy(&dup_out.stderr);
+    assert!(
+        dup_stderr.contains("Ambiguous"),
+        "expected ambiguous error from CLI, got: {dup_stderr}"
+    );
+}
+
+#[test]
+fn test_os_profile_legacy_vm_toml_backwards_compat_and_storage_free_gb() {
+    let temp = TempDir::new().unwrap();
+    let storage = cli_storage(&temp);
+
+    // Legacy vm.toml without `os_profile` field must deserialize cleanly as None
+    let legacy_dir = storage.vm_dir("legacy-vm").unwrap();
+    let legacy_toml = r#"
+id = "legacy-vm"
+name = "Legacy VM"
+os_type = "linux"
+vcpus = 2
+memory_mb = 2048
+disk_size_gb = 20
+network_mode = "user-nat"
+firmware = "uefi"
+created_at = "2026-01-01T00:00:00Z"
+updated_at = "2026-01-01T00:00:00Z"
+last_state = "stopped"
+
+[identity]
+username = "user"
+password_hash = ""
+hostname = "librevm"
+authorized_keys = []
+"#;
+    fs::write(legacy_dir.join("vm.toml"), legacy_toml).unwrap();
+
+    let loaded = VmConfig::load(&storage, "legacy-vm").unwrap();
+    assert_eq!(loaded.os_profile, None);
+
+    // `host-info` reports real positive storage_free_gb / storage_free_bytes
+    let hi_out = cli_command(&temp)
+        .args(["--json", "host-info"])
+        .output()
+        .unwrap();
+    assert!(
+        hi_out.status.success(),
+        "host-info failed: {}",
+        String::from_utf8_lossy(&hi_out.stderr)
+    );
+    let hi: serde_json::Value = serde_json::from_slice(&hi_out.stdout).unwrap();
+    let free_bytes = hi["storage_free_bytes"]
+        .as_u64()
+        .expect("storage_free_bytes should be populated for temp storage path");
+    let free_gb = hi["storage_free_gb"]
+        .as_f64()
+        .expect("storage_free_gb should be populated for temp storage path");
+    assert!(free_bytes > 0);
+    assert!(free_gb > 0.0);
 }

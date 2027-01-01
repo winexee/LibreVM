@@ -1,4 +1,5 @@
 use crate::model::FirmwareType;
+use crate::storage::StoragePaths;
 use anyhow::{Context, Result};
 #[cfg(target_family = "unix")]
 use nix::unistd::access;
@@ -89,12 +90,87 @@ pub struct HostInfo {
     pub cpu_cores: usize,
     pub total_memory_mb: u64,
     pub available_memory_mb: u64,
+    #[serde(default)]
+    pub storage_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub storage_free_gb: Option<f64>,
     pub kvm_available: bool,
     pub kvm_accessible: bool,
     pub qemu_binary: Option<PathBuf>,
     pub qemu_img_binary: Option<PathBuf>,
     pub ovmf_code_paths: Vec<PathBuf>,
     pub ovmf_vars_paths: Vec<PathBuf>,
+}
+
+/// Find the nearest existing ancestor directory of `path` and return available free bytes on its
+/// filesystem. Returns `None` if unavailable or on error (never fabricates a fallback number).
+pub fn detect_storage_free_bytes(path: &Path) -> Option<u64> {
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    let dir = if probe.is_dir() {
+        probe
+    } else {
+        probe.parent()?
+    };
+    detect_storage_free_bytes_os(dir)
+}
+
+#[cfg(unix)]
+fn detect_storage_free_bytes_os(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is NUL-terminated and `stat` is a valid writable `libc::statvfs`.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = u64::try_from(stat.f_frsize).ok().unwrap_or(0);
+    let bsize = u64::try_from(stat.f_bsize).ok().unwrap_or(0);
+    let bavail = u64::try_from(stat.f_bavail).ok()?;
+    let block_size = if frsize > 0 { frsize } else { bsize };
+    Some(bavail.saturating_mul(block_size))
+}
+
+#[cfg(windows)]
+fn detect_storage_free_bytes_os(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string and output pointers are valid.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut total_free) };
+    if ok != 0 {
+        Some(avail)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn detect_storage_free_bytes_os(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn bytes_to_gb_rounded(bytes: u64) -> f64 {
+    let gb = (bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    (gb * 10.0).round() / 10.0
 }
 
 fn is_excluded_ovmf_path(path: &Path) -> bool {
@@ -396,6 +472,11 @@ pub fn find_xorriso_binary() -> Option<PathBuf> {
 
 impl HostInfo {
     pub fn detect() -> Result<Self> {
+        let storage_path = StoragePaths::new().ok().map(|s| s.vms_dir);
+        Self::detect_for_storage(storage_path.as_deref())
+    }
+
+    pub fn detect_for_storage(storage_path: Option<&Path>) -> Result<Self> {
         let mut sys = System::new_with_specifics(
             RefreshKind::new()
                 .with_cpu(CpuRefreshKind::everything())
@@ -407,6 +488,8 @@ impl HostInfo {
         let cpu_cores = sys.cpus().len();
         let total_memory_mb = sys.total_memory() / (1024 * 1024);
         let available_memory_mb = sys.available_memory() / (1024 * 1024);
+        let storage_free_bytes = storage_path.and_then(detect_storage_free_bytes);
+        let storage_free_gb = storage_free_bytes.map(bytes_to_gb_rounded);
 
         let (kvm_available, kvm_accessible) = {
             #[cfg(target_family = "unix")]
@@ -439,6 +522,8 @@ impl HostInfo {
             cpu_cores,
             total_memory_mb,
             available_memory_mb,
+            storage_free_bytes,
+            storage_free_gb,
             kvm_available,
             kvm_accessible,
             qemu_binary,

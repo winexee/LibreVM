@@ -42,6 +42,8 @@ enum Commands {
         name: String,
         #[arg(long, default_value = "linux")]
         os_type: String,
+        #[arg(long)]
+        os_profile: Option<String>,
         #[arg(long, default_value = "2")]
         vcpus: u32,
         #[arg(long, default_value = "2048")]
@@ -93,6 +95,8 @@ enum Commands {
         id: String,
         #[arg(long)]
         name: Option<String>,
+        #[arg(long)]
+        os_profile: Option<String>,
         #[arg(long)]
         vcpus: Option<u32>,
         #[arg(long)]
@@ -209,6 +213,7 @@ fn vm_to_json(vm: &VmConfig, status: VmState) -> serde_json::Value {
         "id": vm.id,
         "name": vm.name,
         "os_type": vm.os_type,
+        "os_profile": vm.os_profile,
         "vcpus": vm.vcpus,
         "memory_mb": vm.memory_mb,
         "disk_size_gb": vm.disk_size_gb,
@@ -241,7 +246,7 @@ async fn main() -> Result<()> {
     let storage = StoragePaths::new()?;
     storage.ensure_dirs()?;
 
-    let host_info = HostInfo::detect()?;
+    let host_info = HostInfo::detect_for_storage(Some(&storage.vms_dir))?;
     let qemu_binary = host_info.qemu_binary.clone();
     let qemu_img_binary = host_info.qemu_img_binary.clone();
     let qemu_version = qemu_binary
@@ -264,6 +269,8 @@ async fn main() -> Result<()> {
                 "cpu_cores": host_info.cpu_cores,
                 "total_memory_mb": host_info.total_memory_mb,
                 "available_memory_mb": host_info.available_memory_mb,
+                "storage_free_bytes": host_info.storage_free_bytes,
+                "storage_free_gb": host_info.storage_free_gb,
                 "kvm_available": host_info.kvm_available,
                 "kvm_accessible": host_info.kvm_accessible,
                 "accelerator": host_info.preferred_accelerator(),
@@ -290,6 +297,7 @@ async fn main() -> Result<()> {
         Commands::Create {
             name,
             os_type,
+            os_profile,
             vcpus,
             memory_mb,
             disk_size_gb,
@@ -337,6 +345,9 @@ async fn main() -> Result<()> {
 
             let mut vm = VmConfig::new(name);
             vm.os_type = os_type;
+            vm.os_profile = os_profile
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty());
             vm.vcpus = vcpus;
             vm.memory_mb = memory_mb;
             vm.disk_size_gb = disk_size_gb;
@@ -393,10 +404,11 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&json!({ "id": vm.id }))?);
         }
         Commands::Start { id } => {
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
             // Acquire VM lock to prevent concurrent operations
-            let _lock = VmLock::acquire(&storage, &id)?;
+            let _lock = VmLock::acquire(&storage, &resolved_id)?;
 
-            let mut vm = VmConfig::load(&storage, &id)?;
+            let mut vm = VmConfig::load(&storage, &resolved_id)?;
             let qemu_binary =
                 validate_start_prerequisites(&vm, &storage, &host_info, qemu_binary.as_deref())?;
             let qemu_version = qemu_version.context(
@@ -406,7 +418,7 @@ async fn main() -> Result<()> {
                 build_qemu_args(&vm, &qemu_binary, &storage, &qemu_version, &host_info)?;
             let qmp_socket = vm.qmp_socket_path(&storage);
             let pid_path = vm.pid_path(&storage);
-            let process = QemuProcess::new(qmp_socket, pid_path, id.clone());
+            let process = QemuProcess::new(qmp_socket, pid_path, resolved_id);
             let pid = process
                 .start(
                     &qemu_binary,
@@ -429,13 +441,14 @@ async fn main() -> Result<()> {
             );
         }
         Commands::Stop { id, force } => {
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
             // Acquire VM lock to prevent concurrent operations
-            let _lock = VmLock::acquire(&storage, &id)?;
+            let _lock = VmLock::acquire(&storage, &resolved_id)?;
 
-            let mut vm = VmConfig::load(&storage, &id)?;
+            let mut vm = VmConfig::load(&storage, &resolved_id)?;
             let qmp_socket = vm.qmp_socket_path(&storage);
             let pid_path = vm.pid_path(&storage);
-            let process = QemuProcess::new(qmp_socket, pid_path, id.clone());
+            let process = QemuProcess::new(qmp_socket, pid_path, resolved_id);
             if force {
                 process.force_kill().await?;
             } else {
@@ -447,25 +460,27 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
         Commands::Reboot { id } => {
-            let _lock = VmLock::acquire(&storage, &id)?;
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
+            let _lock = VmLock::acquire(&storage, &resolved_id)?;
 
-            let mut vm = VmConfig::load(&storage, &id)?;
+            let mut vm = VmConfig::load(&storage, &resolved_id)?;
             let qmp_socket = vm.qmp_socket_path(&storage);
             let pid_path = vm.pid_path(&storage);
-            let process = QemuProcess::new(qmp_socket, pid_path, id.clone());
+            let process = QemuProcess::new(qmp_socket, pid_path, resolved_id);
             process.reboot().await?;
             vm.updated_at = Utc::now();
             vm.save(&storage)?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
         Commands::Delete { id } => {
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
             // Acquire VM lock to prevent concurrent operations
-            let _lock = VmLock::acquire(&storage, &id)?;
+            let _lock = VmLock::acquire(&storage, &resolved_id)?;
 
-            let vm = VmConfig::load(&storage, &id)?;
+            let vm = VmConfig::load(&storage, &resolved_id)?;
             let qmp_socket = vm.qmp_socket_path(&storage);
             let pid_path = vm.pid_path(&storage);
-            let process = QemuProcess::new(qmp_socket, pid_path, id.clone());
+            let process = QemuProcess::new(qmp_socket, pid_path, resolved_id.clone());
 
             // Check if process is still alive before attempting delete
             let status = process.query_status().await?;
@@ -476,7 +491,7 @@ async fn main() -> Result<()> {
             // Double-check with process verification to ensure no running PID
             if let Some(pid) = process.get_pid().await {
                 if QemuProcess::is_process_alive(pid)
-                    && QemuProcess::verify_qemu_process_with_vm_id(pid, &[], &id)
+                    && QemuProcess::verify_qemu_process_with_vm_id(pid, &[], &resolved_id)
                 {
                     anyhow::bail!(
                         "VM process is still running with PID {}; stop it first before deleting",
@@ -486,12 +501,13 @@ async fn main() -> Result<()> {
             }
 
             let _ = process.force_kill().await;
-            VmConfig::delete(&storage, &id)?;
+            VmConfig::delete(&storage, &resolved_id)?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
         Commands::Update {
             id,
             name,
+            os_profile,
             vcpus,
             memory_mb,
             disk_size_gb,
@@ -500,10 +516,11 @@ async fn main() -> Result<()> {
             iso,
             eject_iso,
         } => {
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
             // Acquire VM lock to prevent concurrent operations
-            let _lock = VmLock::acquire(&storage, &id)?;
+            let _lock = VmLock::acquire(&storage, &resolved_id)?;
 
-            let vm = VmConfig::load(&storage, &id)?;
+            let vm = VmConfig::load(&storage, &resolved_id)?;
             let status = get_vm_status(&vm, &storage).await?;
             match status {
                 VmState::Running | VmState::Paused => {
@@ -529,6 +546,7 @@ async fn main() -> Result<()> {
 
             let spec = VmUpdateSpec {
                 name,
+                os_profile,
                 vcpus,
                 memory_mb,
                 disk_size_gb,
@@ -562,19 +580,22 @@ async fn main() -> Result<()> {
         }
         Commands::Snapshot { id, action } => {
             let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
             // Acquire VM lock to prevent concurrent operations
-            let _lock = VmLock::acquire(&storage, &id)?;
+            let _lock = VmLock::acquire(&storage, &resolved_id)?;
 
-            let vm: VmConfig = VmConfig::load(&storage, &id)?;
+            let vm: VmConfig = VmConfig::load(&storage, &resolved_id)?;
             handle_snapshot(&vm, &storage, &qemu_img_binary, action).await?;
         }
         Commands::Telemetry { id } => {
-            let vm: VmConfig = VmConfig::load(&storage, &id)?;
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
+            let vm: VmConfig = VmConfig::load(&storage, &resolved_id)?;
             handle_telemetry(&vm, &storage, qemu_img_binary.as_deref()).await?;
         }
         Commands::DiskInfo { id } => {
             let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;
-            let vm: VmConfig = VmConfig::load(&storage, &id)?;
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
+            let vm: VmConfig = VmConfig::load(&storage, &resolved_id)?;
             handle_disk_info(&vm, &storage, &qemu_img_binary)?;
         }
     }

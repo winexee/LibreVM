@@ -20,10 +20,10 @@ Options:
     --help          Show this help message
     --version       Show version information
 
-Commands (CLI mode):
-    host-info       Show host system information
+Commands (CLI mode; --id accepts a VM UUID or unique exact VM name):
+    host-info       Show host system information (CPU, RAM, storage free space, hypervisor)
     list            List all virtual machines
-    create          Create a new virtual machine
+    create          Create a new virtual machine (--os-profile supported)
     start           Start a virtual machine
     stop            Stop a virtual machine
     reboot          Reboot a running virtual machine
@@ -34,10 +34,11 @@ Commands (CLI mode):
     disk-info       Show disk information
 
 Examples:
-    librevm                          # Start GUI
-    librevm --cli host-info          # Show host info via CLI
-    librevm --cli list               # List VMs via CLI
-    librevm --cli create --name "My VM"  # Create VM via CLI
+    librevm                                                # Start GUI
+    librevm --cli host-info                                # Show host info via CLI
+    librevm --cli list                                     # List VMs via CLI
+    librevm --cli create --name "Ubuntu" --os-profile ubuntu
+    librevm --cli telemetry --id "Ubuntu"                  # Target VM by unique name or ID
 EOF
 }
 
