@@ -8,8 +8,8 @@ use librevm_core::{
         get_disk_info, import_disk, list_snapshot_tree, resize_disk_grow_only,
     },
     hypervisor::{
-        build_qemu_args, get_vm_status, read_display_info, validate_start_prerequisites,
-        QemuProcess,
+        apply_windows_icon_to_pid, build_qemu_args, get_vm_status, read_display_info,
+        validate_start_prerequisites, QemuProcess,
     },
     identity::{generate_password_hash, generate_seed_iso},
     model::{
@@ -197,6 +197,13 @@ enum Commands {
         #[arg(long)]
         id: String,
     },
+    #[command(name = "screendump")]
+    Screendump {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        output: PathBuf,
+    },
     #[command(name = "disk-info")]
     DiskInfo {
         #[arg(long)]
@@ -316,12 +323,24 @@ async fn handle_telemetry(
         VmState::Running | VmState::Paused => read_display_info(&vm.display_path(storage)),
         _ => None,
     };
+    let pid = match status {
+        VmState::Running | VmState::Paused => {
+            let process = QemuProcess::new(
+                vm.qmp_socket_path(storage),
+                vm.pid_path(storage),
+                vm.id.clone(),
+            );
+            process.resolve_running_pid().await
+        }
+        _ => None,
+    };
     println!(
         "{}",
         serde_json::to_string(&json!({
             "id": vm.id,
             "name": vm.name,
             "status": status,
+            "pid": pid,
             "disk": disk_info,
             "display": display,
         }))?
@@ -586,6 +605,7 @@ async fn main() -> Result<()> {
             if vm.network_mode == NetworkMode::UserNat && !vm.link_up {
                 let _ = process.set_link("nic0", false).await;
             }
+            let _ = apply_windows_icon_to_pid(pid);
             vm.last_state = Some(VmState::Running);
             vm.updated_at = Utc::now();
             vm.save(&storage)?;
@@ -1019,6 +1039,23 @@ async fn main() -> Result<()> {
             let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
             let vm: VmConfig = VmConfig::load(&storage, &resolved_id)?;
             handle_telemetry(&vm, &storage, qemu_img_binary.as_deref()).await?;
+        }
+        Commands::Screendump { id, output } => {
+            let resolved_id = VmConfig::resolve_vm_id(&storage, &id)?;
+            let vm: VmConfig = VmConfig::load(&storage, &resolved_id)?;
+            let process = QemuProcess::new(
+                vm.qmp_socket_path(&storage),
+                vm.pid_path(&storage),
+                resolved_id,
+            );
+            process.screendump(&output).await?;
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "success": true,
+                    "path": output.to_string_lossy(),
+                }))?
+            );
         }
         Commands::DiskInfo { id } => {
             let qemu_img_binary = qemu_img_binary.context("qemu-img not found in PATH")?;

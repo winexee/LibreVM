@@ -250,6 +250,24 @@ impl QmpClient {
         Ok(())
     }
 
+    pub async fn screendump(&mut self, filename: &Path) -> Result<()> {
+        let path_str = filename
+            .to_str()
+            .context("Screendump output path must be valid UTF-8")?;
+        if path_str.is_empty() || path_str.chars().any(|c| c.is_control()) {
+            anyhow::bail!("Screendump output path contains invalid control characters");
+        }
+        let _ = self
+            .execute_with_args(
+                "screendump",
+                Some(serde_json::json!({
+                    "filename": path_str,
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn quit(&mut self) -> Result<()> {
         let _ = self.execute("quit").await?;
         Ok(())

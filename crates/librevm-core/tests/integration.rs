@@ -387,7 +387,7 @@ fn test_build_qemu_args_bios_devices_spice_and_cpu() {
     let devices = find_all_flag_values(&no_kvm_args.args, "-device");
     assert!(devices.contains(&"qemu-xhci"));
     assert!(devices.contains(&"usb-tablet"));
-    assert!(devices.contains(&"virtio-vga"));
+    assert!(devices.contains(&"virtio-vga,xres=1280,yres=800"));
     let xhci_pos = devices.iter().position(|d| *d == "qemu-xhci").unwrap();
     let tablet_pos = devices.iter().position(|d| *d == "usb-tablet").unwrap();
     assert!(
@@ -1383,7 +1383,14 @@ fn test_windows_accelerator_whpx_tcg_fallback_and_display_args() {
     )
     .unwrap();
     assert_eq!(gtk_args.accelerator, "whpx");
-    assert_eq!(find_flag_value(&gtk_args.args, "-display"), Some("gtk"));
+    assert_eq!(
+        find_flag_value(&gtk_args.args, "-display"),
+        Some("gtk,zoom-to-fit=on")
+    );
+    assert_eq!(
+        find_flag_value(&gtk_args.args, "-name"),
+        Some("Test VM - LibreVM")
+    );
     assert!(find_flag_value(&gtk_args.args, "-spice").is_none());
     assert!(find_flag_value(&gtk_args.args, "-qmp")
         .unwrap()
@@ -2617,4 +2624,58 @@ fn test_annotated_branching_snapshot_tree_reparent_and_orphan_cleanup() {
     assert!(!snaps2.iter().any(|s| s["name"] == "s1"));
     assert!(snaps2.iter().find(|s| s["name"] == "s2").unwrap()["parent"].is_null());
     assert!(snaps2.iter().find(|s| s["name"] == "s3").unwrap()["parent"].is_null());
+}
+
+#[tokio::test]
+async fn test_qemu_branded_title_sanitization_and_qmp_screendump() {
+    use librevm_core::hypervisor::sanitize_qemu_window_title;
+    use librevm_core::qmp::{QmpClient, QmpEndpoint};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Sanitization strips commas, quotes, backslashes, equals, and control chars
+    assert_eq!(
+        sanitize_qemu_window_title("Ubuntu 24.04"),
+        "Ubuntu 24.04 - LibreVM"
+    );
+    assert_eq!(
+        sanitize_qemu_window_title("Evil,debug-threads=on\"\\\nTest"),
+        "Evildebug-threadsonTest - LibreVM"
+    );
+    assert_eq!(sanitize_qemu_window_title("   ,,,\"\"  "), "VM - LibreVM");
+
+    // Mock QMP TCP server verifies screendump command & filename argument
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        w.write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"micro\":0,\"minor\":1,\"major\":10}}}}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap(); // qmp_capabilities
+        w.write_all(b"{\"return\":{}}\n").await.unwrap();
+
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(req["execute"], "screendump");
+        assert!(req["arguments"]["filename"]
+            .as_str()
+            .unwrap()
+            .ends_with("preview.ppm"));
+        w.write_all(format!("{{\"return\":{{}},\"id\":{}}}\n", req["id"]).as_bytes())
+            .await
+            .unwrap();
+    });
+
+    let endpoint = QmpEndpoint::Tcp(addr);
+    let mut client = QmpClient::connect(&endpoint).await.unwrap();
+    client
+        .screendump(std::path::Path::new("/tmp/preview.ppm"))
+        .await
+        .unwrap();
+    server.await.unwrap();
 }

@@ -612,6 +612,15 @@ impl QemuProcess {
         self.pid().await
     }
 
+    /// Capture the VM framebuffer to a PPM file via QMP `screendump`.
+    pub async fn screendump(&self, output_path: &Path) -> Result<()> {
+        let endpoint = self
+            .active_qmp_endpoint()
+            .context("QMP endpoint not available; VM does not appear to be running")?;
+        let mut qmp = QmpClient::connect(&endpoint).await?;
+        qmp.screendump(output_path).await
+    }
+
     /// Query VM status using verified PID and QMP (Unix socket on Linux, localhost TCP on Windows).
     pub async fn query_status(&self) -> Result<VmState> {
         if self.resolve_running_pid().await.is_some() {
@@ -809,6 +818,134 @@ fn terminate_windows_process(pid: u32) {
     }
 }
 
+/// Sanitize a VM name for QEMU's `-name` option so commas/quotes/control chars cannot inject options.
+pub fn sanitize_qemu_window_title(vm_name: &str) -> String {
+    let cleaned: String = vm_name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ',' | '"' | '\\' | '='))
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base = if collapsed.is_empty() {
+        "VM".to_string()
+    } else {
+        collapsed.chars().take(80).collect()
+    };
+    format!("{base} - LibreVM")
+}
+
+/// Best-effort attach `librevm.ico` to top-level QEMU windows belonging to `pid` on Windows.
+#[cfg(windows)]
+pub fn apply_windows_icon_to_pid(pid: u32) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    const IMAGE_ICON: u32 = 1;
+    const LR_LOADFROMFILE: u32 = 0x0010;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadImageW(
+            hinst: *mut core::ffi::c_void,
+            name: *const u16,
+            img_type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> *mut core::ffi::c_void;
+        fn EnumWindows(
+            cb: extern "system" fn(*mut core::ffi::c_void, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut core::ffi::c_void, pid: *mut u32) -> u32;
+        fn SendMessageW(
+            hwnd: *mut core::ffi::c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+    }
+
+    struct EnumCtx {
+        target_pid: u32,
+        icon_small: *mut core::ffi::c_void,
+        icon_big: *mut core::ffi::c_void,
+        applied: bool,
+    }
+
+    extern "system" fn enum_proc(hwnd: *mut core::ffi::c_void, lparam: isize) -> i32 {
+        // SAFETY: `lparam` points to `EnumCtx` alive for the entire duration of `EnumWindows`.
+        let ctx = unsafe { &mut *(lparam as *mut EnumCtx) };
+        let mut win_pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+        }
+        if win_pid == ctx.target_pid {
+            unsafe {
+                if !ctx.icon_small.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, ctx.icon_small as isize);
+                }
+                if !ctx.icon_big.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG, ctx.icon_big as isize);
+                }
+            }
+            ctx.applied = true;
+        }
+        1
+    }
+
+    let ico_path = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.join("librevm.ico")))
+        .filter(|p| p.is_file());
+    let Some(ico_path) = ico_path else {
+        return false;
+    };
+
+    let wide: Vec<u16> = ico_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated; handles are intentionally left for the target window's lifetime.
+    let icon_small = unsafe {
+        LoadImageW(
+            std::ptr::null_mut(),
+            wide.as_ptr(),
+            IMAGE_ICON,
+            16,
+            16,
+            LR_LOADFROMFILE,
+        )
+    };
+    let icon_big = unsafe {
+        LoadImageW(
+            std::ptr::null_mut(),
+            wide.as_ptr(),
+            IMAGE_ICON,
+            32,
+            32,
+            LR_LOADFROMFILE,
+        )
+    };
+    if icon_small.is_null() && icon_big.is_null() {
+        return false;
+    }
+
+    let mut ctx = EnumCtx {
+        target_pid: pid,
+        icon_small,
+        icon_big,
+        applied: false,
+    };
+    unsafe {
+        EnumWindows(enum_proc, (&mut ctx as *mut EnumCtx) as isize);
+    }
+    ctx.applied
+}
+
+#[cfg(not(windows))]
+pub fn apply_windows_icon_to_pid(_pid: u32) -> bool {
+    false
+}
+
 pub fn build_qemu_args(
     config: &VmConfig,
     qemu_binary: &Path,
@@ -881,6 +1018,10 @@ pub fn build_qemu_args_with_version_and_options(
     }
 
     let mut args = Vec::new();
+
+    // Window / process title branded with LibreVM (injection-safe)
+    args.push("-name".to_string());
+    args.push(sanitize_qemu_window_title(&config.name));
 
     // Machine & CPU
     args.push("-machine".to_string());
@@ -1020,9 +1161,9 @@ pub fn build_qemu_args_with_version_and_options(
         }
     }
 
-    // Graphics device
+    // Graphics device with crisp default guest resolution (1280x800) for modern Linux/Windows ISOs
     args.push("-device".to_string());
-    args.push("virtio-vga".to_string());
+    args.push("virtio-vga,xres=1280,yres=800".to_string());
 
     // Platform-specific display & QMP
     let (display, qmp_tcp_port) = if is_windows {
@@ -1034,7 +1175,7 @@ pub fn build_qemu_args_with_version_and_options(
         let disp = match backend {
             WindowsDisplayBackend::Gtk => {
                 args.push("-display".to_string());
-                args.push("gtk".to_string());
+                args.push("gtk,zoom-to-fit=on".to_string());
                 DisplayInfo {
                     protocol: "gtk".to_string(),
                     host: "127.0.0.1".to_string(),
