@@ -60,6 +60,7 @@ class VmConfig:
     id: str
     name: str
     os_type: OsType = OsType.LINUX
+    os_profile: Optional[str] = None
     vcpus: int = 2
     memory_mb: int = 2048
     disk_size_gb: int = 20
@@ -76,6 +77,7 @@ class VmConfig:
             "id": self.id,
             "name": self.name,
             "os_type": self.os_type.value,
+            "os_profile": self.os_profile,
             "vcpus": self.vcpus,
             "memory_mb": self.memory_mb,
             "disk_size_gb": self.disk_size_gb,
@@ -97,10 +99,13 @@ class VmConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "VmConfig":
         identity_data = data.get("identity") or {}
+        raw_profile = data.get("os_profile")
+        os_profile = str(raw_profile).strip() if isinstance(raw_profile, str) and raw_profile.strip() else None
         return cls(
             id=data["id"],
             name=data["name"],
             os_type=OsType(data.get("os_type", "linux")),
+            os_profile=os_profile,
             vcpus=data.get("vcpus", 2),
             memory_mb=data.get("memory_mb", 2048),
             disk_size_gb=data.get("disk_size_gb", 20),
@@ -125,6 +130,8 @@ class HostInfo:
     cpu_cores: int = 0
     total_memory_mb: int = 0
     available_memory_mb: int = 0
+    storage_free_bytes: Optional[int] = None
+    storage_free_gb: Optional[float] = None
     kvm_available: bool = False
     kvm_accessible: bool = False
     qemu_binary: Optional[str] = None
@@ -558,10 +565,16 @@ class LibreVMState:
                     qemu_version = raw_qemu_version
                 else:
                     qemu_version = ""
+                raw_free_bytes = data.get("storage_free_bytes")
+                raw_free_gb = data.get("storage_free_gb")
+                storage_free_bytes = int(raw_free_bytes) if isinstance(raw_free_bytes, (int, float)) else None
+                storage_free_gb = float(raw_free_gb) if isinstance(raw_free_gb, (int, float)) else None
                 self.host_info = HostInfo(
                     cpu_cores=data.get("cpu_cores", 0),
                     total_memory_mb=data.get("total_memory_mb", 0),
                     available_memory_mb=data.get("available_memory_mb", 0),
+                    storage_free_bytes=storage_free_bytes,
+                    storage_free_gb=storage_free_gb,
                     kvm_available=data.get("kvm_available", False),
                     kvm_accessible=data.get("kvm_accessible", False),
                     qemu_binary=data.get("qemu_binary"),
@@ -690,6 +703,7 @@ class LibreVMState:
         password: str = "",
         hostname: str = "librevm",
         passwordless_sudo: bool = False,
+        os_profile: Optional[str] = None,
         callback: Optional[Callable[[Optional[str]], None]] = None,
     ) -> Optional[str]:
         """Create a VM. If callback is provided, runs asynchronously and calls callback with VM ID or None on error."""
@@ -705,6 +719,8 @@ class LibreVMState:
             "--username", username,
             "--hostname", hostname,
         ]
+        if os_profile and str(os_profile).strip():
+            args.extend(["--os-profile", str(os_profile).strip()])
         if iso_path:
             args.extend(["--iso-path", iso_path])
         if passwordless_sudo:
@@ -848,10 +864,13 @@ class LibreVMState:
         firmware: Optional[FirmwareType] = None,
         iso_path: Optional[str] = None,
         eject_iso: bool = False,
+        os_profile: Optional[str] = None,
         callback: Optional[Callable[[bool, Optional[str]], None]] = None,
     ) -> None:
         """Update hardware settings of a stopped VM via `librevm-core update`."""
         args = ["update", "--id", vm_id]
+        if os_profile is not None:
+            args.extend(["--os-profile", str(os_profile).strip()])
         if vcpus is not None:
             args.extend(["--vcpus", str(vcpus)])
         if memory_mb is not None:

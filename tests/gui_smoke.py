@@ -408,6 +408,7 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertTrue(window.lang_buttons["tr"].get_active())
 
     def test_modal_create_vm_dialog(self):
+        import librevm_gui
         window = self._create_window()
         window.state.host_info = HostInfo(
             cpu_cores=16,
@@ -435,7 +436,9 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertTrue(dialog.create_btn.get_sensitive())
 
         # Selecting Windows profile disables Linux cloud-init fields
-        dialog.os_profile_dropdown.set_selected(3)  # Windows
+        win10_idx = librevm_gui.get_os_profile_index("windows-10")
+        self.assertIsNotNone(win10_idx)
+        dialog.os_profile_dropdown.set_selected(win10_idx)
         self.assertFalse(dialog.identity_fields_grid.get_sensitive())
 
         # Selecting Ubuntu re-enables Linux cloud-init fields
@@ -448,6 +451,129 @@ class TestGuiSmoke(unittest.TestCase):
 
         dialog.close()
         dialog.destroy()
+
+    def test_smart_os_profiles_iso_detection_preserves_manual_edits(self):
+        import librevm_gui
+        window = self._create_window()
+        window.state.host_info = HostInfo(
+            cpu_cores=16,
+            total_memory_mb=32768,
+            available_memory_mb=24576,
+            storage_free_gb=500.0,
+            kvm_available=True,
+            kvm_accessible=True,
+            ovmf_code_paths=["/usr/share/OVMF/OVMF_CODE.fd"],
+            ovmf_vars_paths=["/usr/share/OVMF/OVMF_VARS.fd"],
+        )
+
+        expected_ids = [
+            "ubuntu",
+            "debian",
+            "fedora",
+            "arch",
+            "windows-10",
+            "windows-11",
+            "freebsd",
+            "other-linux",
+        ]
+        self.assertEqual([p.profile_id for p in librevm_gui.OS_PROFILES], expected_ids)
+
+        window.toolbar_create_btn.emit("clicked")
+        dialog = window._active_create_dialog
+        self.assertIsNotNone(dialog)
+
+        # Auto-detect Fedora from ISO filename when fields are untouched
+        dialog.iso_entry.set_text("/isos/Fedora-Workstation-Live-x86_64-41.iso")
+        self.assertEqual(dialog._selected_profile().profile_id, "fedora")
+        self.assertEqual(int(dialog.ram_adj.get_value()), 4096)
+        self.assertEqual(int(dialog.disk_adj.get_value()), 30)
+        self.assertTrue(dialog.iso_detect_label.get_visible())
+
+        # User manually changes RAM and Disk -> subsequent ISO detection MUST NOT overwrite them
+        dialog.ram_adj.set_value(8192)
+        dialog.disk_adj.set_value(80)
+        dialog.iso_entry.set_text("/isos/Win11_24H2_English_x64.iso")
+        self.assertEqual(dialog._selected_profile().profile_id, "windows-11")
+        self.assertEqual(int(dialog.ram_adj.get_value()), 8192)
+        self.assertEqual(int(dialog.disk_adj.get_value()), 80)
+        self.assertIn("preserved", dialog.iso_detect_label.get_text())
+
+        # User manually picks Debian profile -> ISO change MUST NOT override manual profile choice
+        debian_idx = librevm_gui.get_os_profile_index("debian")
+        dialog.os_profile_dropdown.set_selected(debian_idx)
+        dialog.iso_entry.set_text("/isos/ubuntu-24.04-desktop-amd64.iso")
+        self.assertEqual(dialog._selected_profile().profile_id, "debian")
+
+        dialog.close()
+        dialog.destroy()
+
+    def test_live_multi_issue_validation_banner_and_windows11_warning(self):
+        import librevm_gui
+        window = self._create_window()
+        window.state.host_info = HostInfo(
+            cpu_cores=4,
+            total_memory_mb=8192,
+            available_memory_mb=4096,
+            storage_free_gb=25.0,
+            kvm_available=False,
+            kvm_accessible=False,
+            ovmf_code_paths=[],
+            ovmf_vars_paths=[],
+        )
+
+        window.toolbar_create_btn.emit("clicked")
+        dialog = window._active_create_dialog
+        self.assertIsNotNone(dialog)
+
+        # Empty name => red blocking error, Create disabled
+        self.assertTrue(dialog.validation_banner.has_css_class("validation-error"))
+        self.assertFalse(dialog.create_btn.get_sensitive())
+        self.assertGreaterEqual(len(dialog.validation_banner.errors), 1)
+
+        # Valid name + Windows 11 profile => Create enabled, multi-warning yellow banner
+        dialog.name_entry.set_text("Win11 Test")
+        win11_idx = librevm_gui.get_os_profile_index("windows-11")
+        dialog.os_profile_dropdown.set_selected(win11_idx)
+        self.assertTrue(dialog.create_btn.get_sensitive())
+        self.assertTrue(dialog.validation_banner.has_css_class("validation-warning"))
+
+        joined_warnings = "\n".join(dialog.validation_banner.warnings)
+        self.assertIn("TPM 2.0", joined_warnings)
+        self.assertIn("OVMF/EDK2", joined_warnings)
+        self.assertIn("available host storage", joined_warnings)
+        self.assertIn("TCG", joined_warnings)
+
+        # Invalid non-existent ISO path => blocking error disables Create
+        dialog.iso_entry.set_text("/nonexistent/path/missing.iso")
+        self.assertTrue(dialog.validation_banner.has_css_class("validation-error"))
+        self.assertFalse(dialog.create_btn.get_sensitive())
+
+        dialog.close()
+        dialog.destroy()
+
+        # EditVmDialog also shows Windows 11 + OVMF warnings and blocks invalid new ISO
+        win11_vm = VmConfig(
+            id="vm-w11",
+            name="Win11 Box",
+            os_type=OsType.WINDOWS,
+            os_profile="windows-11",
+            vcpus=4,
+            memory_mb=4096,
+            disk_size_gb=64,
+            firmware=FirmwareType.UEFI,
+            status=VmStatus.STOPPED,
+        )
+        edit_dlg = window._open_edit_vm_dialog(win11_vm)
+        self.assertTrue(edit_dlg.validation_banner.has_css_class("validation-warning"))
+        self.assertTrue(any("TPM 2.0" in w for w in edit_dlg.validation_banner.warnings))
+        self.assertTrue(edit_dlg.save_btn.get_sensitive())
+
+        edit_dlg.iso_entry.set_text("/nonexistent/new.iso")
+        self.assertTrue(edit_dlg.validation_banner.has_css_class("validation-error"))
+        self.assertFalse(edit_dlg.save_btn.get_sensitive())
+
+        edit_dlg.close()
+        edit_dlg.destroy()
 
     def test_modal_edit_vm_dialog_stopped_and_running(self):
         window = self._create_window()

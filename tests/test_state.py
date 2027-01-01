@@ -786,10 +786,45 @@ class TestLibreVMStateSubprocess(unittest.TestCase):
             self.state.create_vm(name="Default Sudo")
             default_cmd = mock_run.call_args.args[0]
             self.assertNotIn("--passwordless-sudo", default_cmd)
+            self.assertNotIn("--os-profile", default_cmd)
 
-            self.state.create_vm(name="Opt-In Sudo", passwordless_sudo=True)
+            self.state.create_vm(name="Opt-In Sudo", passwordless_sudo=True, os_profile="windows-11")
             optin_cmd = mock_run.call_args.args[0]
             self.assertIn("--passwordless-sudo", optin_cmd)
+            self.assertIn("--os-profile", optin_cmd)
+            self.assertEqual(optin_cmd[optin_cmd.index("--os-profile") + 1], "windows-11")
+
+    def test_host_info_parses_storage_free_space_and_vm_os_profile_roundtrip(self):
+        host_json = json.dumps(
+            {
+                "cpu_cores": 8,
+                "total_memory_mb": 16384,
+                "available_memory_mb": 12000,
+                "storage_free_bytes": 107374182400,
+                "storage_free_gb": 100.0,
+                "kvm_available": True,
+                "kvm_accessible": True,
+                "qemu_version": "10.1.0",
+                "ovmf_code_paths": [],
+                "ovmf_vars_paths": [],
+            }
+        )
+        with patch("librevm_state.subprocess.run") as mock_run:
+            mock_run.return_value = _make_completed_process(stdout=host_json)
+            done = threading.Event()
+            self.state.add_callback(done.set)
+            self.state.refresh_host_info()
+            self.assertTrue(done.wait(timeout=3.0))
+
+        self.assertIsNotNone(self.state.host_info)
+        self.assertEqual(self.state.host_info.storage_free_bytes, 107374182400)
+        self.assertAlmostEqual(self.state.host_info.storage_free_gb, 100.0)
+
+        vm = VmConfig.from_dict({"id": "vm-p1", "name": "Win11", "os_type": "windows", "os_profile": "windows-11"})
+        self.assertEqual(vm.os_profile, "windows-11")
+        self.assertEqual(vm.to_dict()["os_profile"], "windows-11")
+        legacy = VmConfig.from_dict({"id": "vm-p2", "name": "Legacy"})
+        self.assertIsNone(legacy.os_profile)
 
     def test_update_vm_success_eject_and_failure_with_recent_tasks(self):
         self.state.vms = {

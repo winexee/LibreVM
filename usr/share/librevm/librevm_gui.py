@@ -5,11 +5,13 @@ import gettext
 import io
 import os
 import re
+import shutil
 import struct
 import sys
 import threading
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import gi
 gi.require_version('Gtk', '4.0')
@@ -996,21 +998,302 @@ popover > arrow,
 .librevm-dark .dot-stopped {
     color: #96a4b2;
 }
+.librevm-validation-banner {
+    padding: 8px 12px;
+    border-top: 1px solid #d2dbe4;
+    border-radius: 0px;
+    background-color: #f4f7fa;
+}
+.librevm-validation-banner.validation-ok {
+    background-color: #edf7f0;
+    border-top-color: #b7dfc2;
+    color: #1e6b34;
+}
+.librevm-validation-banner.validation-warning {
+    background-color: #fff6e5;
+    border-top-color: #e6c37a;
+    color: #7c4d00;
+}
+.librevm-validation-banner.validation-error {
+    background-color: #fdeeee;
+    border-top-color: #e3a7a7;
+    color: #9d1c1c;
+}
+.librevm-dark .librevm-validation-banner {
+    background-color: #1f2832;
+    border-top-color: #34414f;
+    color: #d6e1ec;
+}
+.librevm-dark .librevm-validation-banner.validation-ok {
+    background-color: #193022;
+    border-top-color: #2c5b3d;
+    color: #9ee2b0;
+}
+.librevm-dark .librevm-validation-banner.validation-warning {
+    background-color: #3b2c15;
+    border-top-color: #72521e;
+    color: #ffd799;
+}
+.librevm-dark .librevm-validation-banner.validation-error {
+    background-color: #3c1c1e;
+    border-top-color: #753035;
+    color: #ffb8bc;
+}
+.librevm-validation-summary {
+    font-weight: 600;
+    font-size: 12px;
+}
+.librevm-validation-item {
+    font-size: 11.5px;
+}
 """
 
 
 # ------------------------------------------------------------------
-# Modal Window: Create New Virtual Machine (VirtualBox-style)
+# Smart OS Profiles, ISO Filename Detection & Live Validation Banner
 # ------------------------------------------------------------------
 
-OS_PROFILES: List[Tuple[str, OsType, int, int, int, FirmwareType]] = [
-    # (label, os_type, default_vcpus, default_ram_mb, default_disk_gb, default_firmware)
-    ("Ubuntu", OsType.LINUX, 2, 2048, 25, FirmwareType.UEFI),
-    ("Debian", OsType.LINUX, 2, 2048, 20, FirmwareType.UEFI),
-    ("Fedora", OsType.LINUX, 2, 4096, 30, FirmwareType.UEFI),
-    ("Windows", OsType.WINDOWS, 4, 4096, 50, FirmwareType.UEFI),
-    ("Other Linux", OsType.LINUX, 2, 2048, 20, FirmwareType.UEFI),
+@dataclass(frozen=True)
+class OsProfileSpec:
+    profile_id: str
+    label: str
+    os_type: OsType
+    default_vcpus: int
+    default_ram_mb: int
+    default_disk_gb: int
+    default_firmware: FirmwareType
+    default_network: NetworkMode
+    description: str
+
+
+OS_PROFILES: List[OsProfileSpec] = [
+    OsProfileSpec(
+        profile_id="ubuntu",
+        label="Ubuntu",
+        os_type=OsType.LINUX,
+        default_vcpus=2,
+        default_ram_mb=2048,
+        default_disk_gb=25,
+        default_firmware=FirmwareType.UEFI,
+        default_network=NetworkMode.USER_NAT,
+        description="Ubuntu Desktop / Server (UEFI, User NAT, cloud-init supported)",
+    ),
+    OsProfileSpec(
+        profile_id="debian",
+        label="Debian",
+        os_type=OsType.LINUX,
+        default_vcpus=2,
+        default_ram_mb=2048,
+        default_disk_gb=20,
+        default_firmware=FirmwareType.UEFI,
+        default_network=NetworkMode.USER_NAT,
+        description="Debian Linux (lightweight defaults, UEFI, cloud-init supported)",
+    ),
+    OsProfileSpec(
+        profile_id="fedora",
+        label="Fedora",
+        os_type=OsType.LINUX,
+        default_vcpus=2,
+        default_ram_mb=4096,
+        default_disk_gb=30,
+        default_firmware=FirmwareType.UEFI,
+        default_network=NetworkMode.USER_NAT,
+        description="Fedora Workstation / Server (UEFI, 4 GB RAM recommended, cloud-init supported)",
+    ),
+    OsProfileSpec(
+        profile_id="arch",
+        label="Arch Linux",
+        os_type=OsType.LINUX,
+        default_vcpus=2,
+        default_ram_mb=2048,
+        default_disk_gb=20,
+        default_firmware=FirmwareType.UEFI,
+        default_network=NetworkMode.USER_NAT,
+        description="Arch Linux rolling release (UEFI recommended)",
+    ),
+    OsProfileSpec(
+        profile_id="windows-10",
+        label="Windows 10",
+        os_type=OsType.WINDOWS,
+        default_vcpus=4,
+        default_ram_mb=4096,
+        default_disk_gb=50,
+        default_firmware=FirmwareType.UEFI,
+        default_network=NetworkMode.USER_NAT,
+        description="Windows 10 x64 (4 vCPU, 4 GB RAM, 50 GB disk, UEFI recommended)",
+    ),
+    OsProfileSpec(
+        profile_id="windows-11",
+        label="Windows 11",
+        os_type=OsType.WINDOWS,
+        default_vcpus=4,
+        default_ram_mb=4096,
+        default_disk_gb=64,
+        default_firmware=FirmwareType.UEFI,
+        default_network=NetworkMode.USER_NAT,
+        description="Windows 11 x64 (4 vCPU, 4 GB RAM, 64 GB disk, UEFI; TPM 2.0 / Secure Boot not auto-attached yet)",
+    ),
+    OsProfileSpec(
+        profile_id="freebsd",
+        label="FreeBSD",
+        os_type=OsType.BSD,
+        default_vcpus=2,
+        default_ram_mb=2048,
+        default_disk_gb=20,
+        default_firmware=FirmwareType.UEFI,
+        default_network=NetworkMode.USER_NAT,
+        description="FreeBSD x64 (UEFI or BIOS, User NAT)",
+    ),
+    OsProfileSpec(
+        profile_id="other-linux",
+        label="Other Linux",
+        os_type=OsType.LINUX,
+        default_vcpus=2,
+        default_ram_mb=2048,
+        default_disk_gb=20,
+        default_firmware=FirmwareType.UEFI,
+        default_network=NetworkMode.USER_NAT,
+        description="Generic 64-bit Linux distribution (UEFI, cloud-init supported)",
+    ),
 ]
+
+_ISO_PROFILE_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
+    ("windows-11", ("win11", "win_11", "win-11", "windows11", "windows_11", "windows-11")),
+    ("windows-10", ("win10", "win_10", "win-10", "windows10", "windows_10", "windows-10")),
+    ("ubuntu", ("ubuntu", "kubuntu", "xubuntu", "lubuntu", "edubuntu", "linuxmint", "pop-os")),
+    ("debian", ("debian",)),
+    ("fedora", ("fedora",)),
+    ("arch", ("archlinux", "arch-", "arch_", "endeavouros", "manjaro", "cachyos")),
+    ("freebsd", ("freebsd",)),
+]
+
+
+def get_os_profile_index(profile_id: str) -> Optional[int]:
+    for idx, spec in enumerate(OS_PROFILES):
+        if spec.profile_id == profile_id:
+            return idx
+    return None
+
+
+def detect_os_profile_from_iso(iso_path: str) -> Optional[OsProfileSpec]:
+    """Heuristically infer an OS profile solely from the ISO filename."""
+    cleaned = (iso_path or "").strip()
+    if not cleaned:
+        return None
+    filename = Path(cleaned).name.lower()
+    if not filename:
+        return None
+    for profile_id, keywords in _ISO_PROFILE_PATTERNS:
+        if any(kw in filename for kw in keywords):
+            idx = get_os_profile_index(profile_id)
+            if idx is not None:
+                return OS_PROFILES[idx]
+    return None
+
+
+def _has_cloud_init_iso_tool() -> bool:
+    if shutil.which("xorriso") or shutil.which("genisoimage"):
+        return True
+    if sys.platform == "win32":
+        exe_dir = Path(sys.executable).resolve().parent
+        for cand in (exe_dir / "xorriso.exe", exe_dir.parent / "bin" / "xorriso.exe"):
+            if cand.is_file():
+                return True
+    return False
+
+
+class ValidationBanner(Gtk.Box):
+    """VirtualBox-inspired live multi-issue validation strip (blocking errors + warnings)."""
+
+    def __init__(self) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.add_css_class("librevm-validation-banner")
+        self.errors: List[str] = []
+        self.warnings: List[str] = []
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.icon = Gtk.Image.new_from_icon_name("emblem-ok-symbolic")
+        self.icon.set_pixel_size(16)
+        top_row.append(self.icon)
+
+        self.summary_label = Gtk.Label(label="")
+        self.summary_label.add_css_class("librevm-validation-summary")
+        self.summary_label.set_halign(Gtk.Align.START)
+        self.summary_label.set_hexpand(True)
+        self.summary_label.set_wrap(True)
+        top_row.append(self.summary_label)
+
+        self.append(top_row)
+
+        self.details_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.details_box.set_margin_start(24)
+        self.append(self.details_box)
+
+    def set_issues(
+        self,
+        errors: List[str],
+        warnings: List[str],
+        ok_text: str,
+    ) -> None:
+        self.errors = list(errors)
+        self.warnings = list(warnings)
+
+        for cls in ("validation-ok", "validation-warning", "validation-error"):
+            self.remove_css_class(cls)
+        for cls in ("error", "warning", "success"):
+            self.summary_label.remove_css_class(cls)
+
+        for child in list(self.details_box):
+            self.details_box.remove(child)
+
+        if self.errors:
+            self.add_css_class("validation-error")
+            self.summary_label.add_css_class("error")
+            self.icon.set_from_icon_name("dialog-error-symbolic")
+            if len(self.errors) == 1 and not self.warnings:
+                self.summary_label.set_text(self.errors[0])
+                self.details_box.set_visible(False)
+            else:
+                parts = [_("{} error(s)").format(len(self.errors))]
+                if self.warnings:
+                    parts.append(_("{} warning(s)").format(len(self.warnings)))
+                self.summary_label.set_text(" · ".join(parts))
+                for err in self.errors:
+                    self._append_item(f"✕ {err}")
+                for warn in self.warnings:
+                    self._append_item(f"▲ {warn}")
+                self.details_box.set_visible(True)
+        elif self.warnings:
+            self.add_css_class("validation-warning")
+            self.summary_label.add_css_class("warning")
+            self.icon.set_from_icon_name("dialog-warning-symbolic")
+            if len(self.warnings) == 1:
+                self.summary_label.set_text(self.warnings[0])
+                self.details_box.set_visible(False)
+            else:
+                self.summary_label.set_text(
+                    _("{} warning(s) detected").format(len(self.warnings))
+                )
+                for warn in self.warnings:
+                    self._append_item(f"▲ {warn}")
+                self.details_box.set_visible(True)
+        else:
+            self.add_css_class("validation-ok")
+            self.summary_label.add_css_class("success")
+            self.icon.set_from_icon_name("emblem-ok-symbolic")
+            self.summary_label.set_text(ok_text)
+            self.details_box.set_visible(False)
+
+        all_lines = [f"Error: {e}" for e in self.errors] + [f"Warning: {w}" for w in self.warnings]
+        self.set_tooltip_text("\n".join(all_lines) if all_lines else ok_text)
+
+    def _append_item(self, text: str) -> None:
+        lbl = Gtk.Label(label=text)
+        lbl.add_css_class("librevm-validation-item")
+        lbl.set_halign(Gtk.Align.START)
+        lbl.set_xalign(0.0)
+        lbl.set_wrap(True)
+        self.details_box.append(lbl)
 
 
 class NewVmDialog(Gtk.Window):
@@ -1032,7 +1315,14 @@ class NewVmDialog(Gtk.Window):
             if (host_info and host_info.total_memory_mb > 0)
             else 16384
         )
+        self._host_free_gb = (
+            host_info.storage_free_gb
+            if (host_info and host_info.storage_free_gb is not None)
+            else None
+        )
         self._syncing = False
+        self._programmatic_update = False
+        self._user_modified: Set[str] = set()
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.set_child(root)
@@ -1092,15 +1382,18 @@ class NewVmDialog(Gtk.Window):
         self.section_stack.set_visible_child_name("general")
         root.append(self.section_stack)
 
-        # Footer Bar: Live Validation + Cancel + Create
+        # Live Multi-Issue Validation Strip (VirtualBox-style)
+        self.validation_banner = ValidationBanner()
+        self.validation_label = self.validation_banner.summary_label
+        root.append(self.validation_banner)
+
+        # Footer Bar: Cancel + Create
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         footer.add_css_class("librevm-modal-footer")
 
-        self.validation_label = Gtk.Label(label="")
-        self.validation_label.set_halign(Gtk.Align.START)
-        self.validation_label.set_hexpand(True)
-        self.validation_label.set_wrap(True)
-        footer.append(self.validation_label)
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        footer.append(spacer)
 
         self.cancel_btn = Gtk.Button(label=_("Cancel"))
         self.cancel_btn.add_css_class("esxi-toolbar-btn")
@@ -1114,6 +1407,7 @@ class NewVmDialog(Gtk.Window):
         root.append(footer)
 
         self._update_location_preview()
+        self._update_profile_note()
         self._update_ram_visuals()
         self._update_identity_sensitivity()
         self._validate()
@@ -1163,13 +1457,21 @@ class NewVmDialog(Gtk.Window):
         # OS Profile
         os_lbl = Gtk.Label(label=_("OS Type / Profile"))
         os_lbl.set_halign(Gtk.Align.START)
-        profile_names = [_(p[0]) for p in OS_PROFILES]
+        profile_names = [_(p.label) for p in OS_PROFILES]
         self.os_profile_dropdown = Gtk.DropDown.new_from_strings(profile_names)
         self.os_profile_dropdown.set_selected(0)
         self.os_profile_dropdown.set_hexpand(True)
         self.os_profile_dropdown.connect("notify::selected", self._on_profile_changed)
         grid.attach(os_lbl, 0, 2, 1, 1)
         grid.attach(self.os_profile_dropdown, 1, 2, 1, 1)
+
+        # Profile description hint
+        self.profile_note_label = Gtk.Label(label="")
+        self.profile_note_label.add_css_class("dim-label")
+        self.profile_note_label.set_halign(Gtk.Align.START)
+        self.profile_note_label.set_xalign(0.0)
+        self.profile_note_label.set_wrap(True)
+        grid.attach(self.profile_note_label, 1, 3, 1, 1)
 
         # Network Mode
         net_lbl = Gtk.Label(label=_("Network Mode"))
@@ -1179,8 +1481,9 @@ class NewVmDialog(Gtk.Window):
         )
         self.network_dropdown.set_selected(0)
         self.network_dropdown.set_hexpand(True)
-        grid.attach(net_lbl, 0, 3, 1, 1)
-        grid.attach(self.network_dropdown, 1, 3, 1, 1)
+        self.network_dropdown.connect("notify::selected", self._on_network_changed)
+        grid.attach(net_lbl, 0, 4, 1, 1)
+        grid.attach(self.network_dropdown, 1, 4, 1, 1)
 
         # ISO Image Selector
         iso_lbl = Gtk.Label(label=_("ISO Image (Optional)"))
@@ -1190,7 +1493,7 @@ class NewVmDialog(Gtk.Window):
         self.iso_entry = Gtk.Entry()
         self.iso_entry.set_hexpand(True)
         self.iso_entry.set_placeholder_text(_("Path to installer ISO file"))
-        self.iso_entry.connect("changed", lambda _: self._validate())
+        self.iso_entry.connect("changed", self._on_iso_changed)
         iso_box.append(self.iso_entry)
 
         iso_browse_btn = Gtk.Button(label=_("Browse"))
@@ -1204,8 +1507,17 @@ class NewVmDialog(Gtk.Window):
         iso_clear_btn.connect("clicked", lambda _: self.iso_entry.set_text(""))
         iso_box.append(iso_clear_btn)
 
-        grid.attach(iso_lbl, 0, 4, 1, 1)
-        grid.attach(iso_box, 1, 4, 1, 1)
+        grid.attach(iso_lbl, 0, 5, 1, 1)
+        grid.attach(iso_box, 1, 5, 1, 1)
+
+        # ISO Auto-Detection Info Banner (hidden until filename matches a profile)
+        self.iso_detect_label = Gtk.Label(label="")
+        self.iso_detect_label.add_css_class("librevm-info-banner")
+        self.iso_detect_label.set_halign(Gtk.Align.FILL)
+        self.iso_detect_label.set_xalign(0.0)
+        self.iso_detect_label.set_wrap(True)
+        self.iso_detect_label.set_visible(False)
+        grid.attach(self.iso_detect_label, 1, 6, 1, 1)
 
         box.append(grid)
         return self._wrap_tab_page(box)
@@ -1286,8 +1598,8 @@ class NewVmDialog(Gtk.Window):
         ram_box.append(self.ram_safety_label)
         box.append(ram_box)
 
-        self.ram_adj.connect("value-changed", lambda _: (self._update_ram_visuals(), self._validate()))
-        self.vcpu_adj.connect("value-changed", lambda _: self._validate())
+        self.ram_adj.connect("value-changed", self._on_ram_changed)
+        self.vcpu_adj.connect("value-changed", self._on_vcpu_changed)
 
         # Firmware Section
         fw_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -1300,6 +1612,7 @@ class NewVmDialog(Gtk.Window):
         self.firmware_dropdown = Gtk.DropDown.new_from_strings([_("UEFI"), _("BIOS")])
         self.firmware_dropdown.set_selected(0)
         self.firmware_dropdown.set_hexpand(True)
+        self.firmware_dropdown.connect("notify::selected", self._on_firmware_changed)
         fw_box.append(self.firmware_dropdown)
         box.append(fw_box)
 
@@ -1340,7 +1653,11 @@ class NewVmDialog(Gtk.Window):
 
         self.disk_adj.connect("value-changed", self._on_disk_changed)
 
-        storage_info = get_storage_usage()
+        free_gb_display = (
+            self._host_free_gb
+            if self._host_free_gb is not None
+            else get_storage_usage()["free_gb"]
+        )
         qcow_banner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         qcow_banner.add_css_class("librevm-info-banner")
         qcow_title = Gtk.Label(label=_("Format: QCOW2 (Thin-provisioned copy-on-write disk)"))
@@ -1350,7 +1667,7 @@ class NewVmDialog(Gtk.Window):
             label=_(
                 "Disk space grows on demand up to the configured limit. "
                 "Host free space: {} GB. You can expand this disk later when the VM is stopped."
-            ).format(storage_info["free_gb"])
+            ).format(free_gb_display)
         )
         qcow_desc.set_halign(Gtk.Align.START)
         qcow_desc.set_wrap(True)
@@ -1401,6 +1718,7 @@ class NewVmDialog(Gtk.Window):
         self.password_entry = Gtk.PasswordEntry()
         self.password_entry.set_hexpand(True)
         self.password_entry.props.placeholder_text = _("Leave empty for no password")
+        self.password_entry.connect("changed", lambda _: self._validate())
         self.identity_fields_grid.attach(pw_lbl, 0, 2, 1, 1)
         self.identity_fields_grid.attach(self.password_entry, 1, 2, 1, 1)
 
@@ -1413,14 +1731,41 @@ class NewVmDialog(Gtk.Window):
         box.append(self.identity_fields_grid)
         return self._wrap_tab_page(box)
 
-    def _selected_profile(self) -> Tuple[str, OsType, int, int, int, FirmwareType]:
+    def _selected_profile(self) -> OsProfileSpec:
         idx = int(self.os_profile_dropdown.get_selected())
         if 0 <= idx < len(OS_PROFILES):
             return OS_PROFILES[idx]
         return OS_PROFILES[0]
 
+    def _update_profile_note(self) -> None:
+        profile = self._selected_profile()
+        self.profile_note_label.set_text(_(profile.description))
+
     def _on_name_changed(self, _entry: Gtk.Entry) -> None:
+        if not self._programmatic_update:
+            self._user_modified.add("name")
         self._update_location_preview()
+        self._validate()
+
+    def _on_vcpu_changed(self, _adj: Gtk.Adjustment) -> None:
+        if not self._programmatic_update:
+            self._user_modified.add("vcpus")
+        self._validate()
+
+    def _on_ram_changed(self, _adj: Gtk.Adjustment) -> None:
+        if not self._programmatic_update:
+            self._user_modified.add("ram")
+        self._update_ram_visuals()
+        self._validate()
+
+    def _on_firmware_changed(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
+        if not self._programmatic_update:
+            self._user_modified.add("firmware")
+        self._validate()
+
+    def _on_network_changed(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
+        if not self._programmatic_update:
+            self._user_modified.add("network")
         self._validate()
 
     def _update_location_preview(self) -> None:
@@ -1428,19 +1773,85 @@ class NewVmDialog(Gtk.Window):
         preview_path = get_default_vms_dir() / slug
         self.location_preview_label.set_text(str(preview_path))
 
+    def _apply_profile_defaults(self, profile: OsProfileSpec, respect_user_overrides: bool) -> None:
+        self._programmatic_update = True
+        try:
+            if not respect_user_overrides or "vcpus" not in self._user_modified:
+                self.vcpu_adj.set_value(min(profile.default_vcpus, int(self.vcpu_adj.get_upper())))
+            if not respect_user_overrides or "ram" not in self._user_modified:
+                self.ram_adj.set_value(min(profile.default_ram_mb, int(self.ram_adj.get_upper())))
+            if not respect_user_overrides or "disk" not in self._user_modified:
+                self.disk_adj.set_value(profile.default_disk_gb)
+                self.disk_summary_label.set_text(f"{profile.default_disk_gb} GB (qcow2)")
+            if not respect_user_overrides or "firmware" not in self._user_modified:
+                self.firmware_dropdown.set_selected(
+                    0 if profile.default_firmware == FirmwareType.UEFI else 1
+                )
+            if not respect_user_overrides or "network" not in self._user_modified:
+                self.network_dropdown.set_selected(
+                    0 if profile.default_network == NetworkMode.USER_NAT else 1
+                )
+        finally:
+            self._programmatic_update = False
+
     def _on_profile_changed(self, _dropdown: Gtk.DropDown, _pspec: Any) -> None:
-        _name, _os_type, def_vcpus, def_ram, def_disk, def_fw = self._selected_profile()
-        self.vcpu_adj.set_value(min(def_vcpus, int(self.vcpu_adj.get_upper())))
-        self.ram_adj.set_value(min(def_ram, int(self.ram_adj.get_upper())))
-        self.disk_adj.set_value(def_disk)
-        self.firmware_dropdown.set_selected(0 if def_fw == FirmwareType.UEFI else 1)
+        if not self._programmatic_update:
+            self._user_modified.add("os_profile")
+        profile = self._selected_profile()
+        self._apply_profile_defaults(profile, respect_user_overrides=self._programmatic_update)
+        self._update_profile_note()
         self._update_identity_sensitivity()
         self._update_ram_visuals()
         self._validate()
 
+    def _on_iso_changed(self, _entry: Gtk.Entry) -> None:
+        iso_path = self.iso_entry.get_text().strip()
+        self._apply_iso_auto_detection(iso_path)
+        self._validate()
+
+    def _apply_iso_auto_detection(self, iso_path: str) -> None:
+        detected = detect_os_profile_from_iso(iso_path)
+        if detected is None:
+            self.iso_detect_label.set_visible(False)
+            self.iso_detect_label.set_text("")
+            return
+
+        idx = get_os_profile_index(detected.profile_id)
+        if idx is None:
+            return
+
+        preserved_custom = bool(
+            self._user_modified.intersection({"os_profile", "vcpus", "ram", "disk", "firmware", "network"})
+        )
+
+        if "os_profile" not in self._user_modified:
+            self._programmatic_update = True
+            try:
+                self.os_profile_dropdown.set_selected(idx)
+            finally:
+                self._programmatic_update = False
+            self._apply_profile_defaults(detected, respect_user_overrides=True)
+            self._update_profile_note()
+            self._update_identity_sensitivity()
+            self._update_ram_visuals()
+
+        if preserved_custom:
+            self.iso_detect_label.set_text(
+                _("Detected '{}' from ISO filename (your custom selections were preserved).").format(
+                    _(detected.label)
+                )
+            )
+        else:
+            self.iso_detect_label.set_text(
+                _("Detected '{}' from ISO filename and applied recommended defaults.").format(
+                    _(detected.label)
+                )
+            )
+        self.iso_detect_label.set_visible(True)
+
     def _update_identity_sensitivity(self) -> None:
-        _name, os_type, _vcpus, _ram, _disk, _fw = self._selected_profile()
-        is_linux = os_type == OsType.LINUX
+        profile = self._selected_profile()
+        is_linux = profile.os_type == OsType.LINUX
         self.identity_fields_grid.set_sensitive(is_linux)
         if is_linux:
             self.identity_note_label.set_text(
@@ -1462,6 +1873,8 @@ class NewVmDialog(Gtk.Window):
         self.ram_safety_label.set_text(msg)
 
     def _on_disk_changed(self, _adj: Gtk.Adjustment) -> None:
+        if not self._programmatic_update:
+            self._user_modified.add("disk")
         disk_gb = int(self.disk_adj.get_value())
         self.disk_summary_label.set_text(f"{disk_gb} GB (qcow2)")
         self._validate()
@@ -1488,48 +1901,89 @@ class NewVmDialog(Gtk.Window):
         except GLib.Error:
             pass
 
-    def _validate(self) -> bool:
-        for cls in ("error", "warning", "success"):
-            self.validation_label.remove_css_class(cls)
+    def _collect_validation_issues(self) -> Tuple[List[str], List[str]]:
+        errors: List[str] = []
+        warnings: List[str] = []
 
         name = self.name_entry.get_text().strip()
         if not name:
-            self.validation_label.set_text(_("Please enter a name for the VM"))
-            self.validation_label.add_css_class("error")
-            self.create_btn.set_sensitive(False)
-            return False
+            errors.append(_("Please enter a name for the VM"))
 
         iso_path = self.iso_entry.get_text().strip()
         if iso_path and not Path(iso_path).is_file():
-            self.validation_label.set_text(_("ISO file does not exist: {}").format(iso_path))
-            self.validation_label.add_css_class("error")
-            self.create_btn.set_sensitive(False)
-            return False
+            errors.append(_("ISO file does not exist: {}").format(iso_path))
 
+        profile = self._selected_profile()
+        firmware = FirmwareType.UEFI if self.firmware_dropdown.get_selected() == 0 else FirmwareType.BIOS
         ram_mb = int(self.ram_adj.get_value())
         vcpus = int(self.vcpu_adj.get_value())
-        if vcpus > self._host_cores:
-            self.validation_label.set_text(
-                _("Warning: vCPU count ({}) exceeds host logical cores ({})").format(vcpus, self._host_cores)
-            )
-            self.validation_label.add_css_class("warning")
-        elif self._host_ram_mb > 0 and ram_mb > int(self._host_ram_mb * 0.75):
-            self.validation_label.set_text(
-                _("Warning: RAM allocation exceeds 75% of host memory")
-            )
-            self.validation_label.add_css_class("warning")
-        else:
-            self.validation_label.set_text(_("Ready to create virtual machine"))
-            self.validation_label.add_css_class("success")
+        disk_gb = int(self.disk_adj.get_value())
+        host_info = self.parent_window.state.host_info
 
-        self.create_btn.set_sensitive(True)
-        return True
+        if vcpus > self._host_cores:
+            warnings.append(
+                _("vCPU count ({}) exceeds host logical cores ({}).").format(vcpus, self._host_cores)
+            )
+        if self._host_ram_mb > 0 and ram_mb > int(self._host_ram_mb * 0.75):
+            warnings.append(_("Warning: RAM allocation exceeds 75% of host memory"))
+
+        if host_info is not None:
+            if firmware == FirmwareType.UEFI and (
+                not host_info.ovmf_code_paths or not host_info.ovmf_vars_paths
+            ):
+                warnings.append(
+                    _("UEFI is selected, but OVMF/EDK2 firmware was not detected on this host.")
+                )
+            if (
+                host_info.storage_free_gb is not None
+                and disk_gb > host_info.storage_free_gb
+            ):
+                warnings.append(
+                    _("Requested disk size ({} GB) exceeds available host storage ({:.1f} GB).").format(
+                        disk_gb, host_info.storage_free_gb
+                    )
+                )
+            if not (host_info.kvm_available and host_info.kvm_accessible):
+                if sys.platform == "win32":
+                    warnings.append(
+                        _("WHPX hardware acceleration is unavailable; VM will run with slower TCG software emulation.")
+                    )
+                else:
+                    warnings.append(
+                        _("KVM hardware acceleration is unavailable; VM will run with slower TCG software emulation.")
+                    )
+
+        if profile.profile_id == "windows-11":
+            warnings.append(
+                _("Windows 11: TPM 2.0 and Secure Boot are not yet attached automatically by LibreVM.")
+            )
+
+        if profile.os_type != OsType.LINUX and self.password_entry.get_text():
+            warnings.append(_("Cloud-init identity automation is only used for Linux VMs."))
+        elif profile.os_type == OsType.LINUX and self.password_entry.get_text() and not _has_cloud_init_iso_tool():
+            warnings.append(
+                _("Cloud-init password was set, but 'xorriso' or 'genisoimage' was not found on this host.")
+            )
+
+        return errors, warnings
+
+    def _validate(self) -> bool:
+        errors, warnings = self._collect_validation_issues()
+        self.validation_banner.set_issues(
+            errors=errors,
+            warnings=warnings,
+            ok_text=_("Ready to create virtual machine"),
+        )
+        valid = len(errors) == 0
+        self.create_btn.set_sensitive(valid)
+        return valid
 
     def _on_create_clicked(self, _button: Gtk.Button) -> None:
         if not self._validate():
             return
 
-        _name, os_type, _vcpus, _ram, _disk, _fw = self._selected_profile()
+        profile = self._selected_profile()
+        os_type = profile.os_type
         firmware = FirmwareType.UEFI if self.firmware_dropdown.get_selected() == 0 else FirmwareType.BIOS
         network_mode = NetworkMode.USER_NAT if self.network_dropdown.get_selected() == 0 else NetworkMode.ISOLATED
 
@@ -1544,12 +1998,12 @@ class NewVmDialog(Gtk.Window):
                 self.create_btn.set_label(_("Create"))
                 error = self.parent_window.state.get_last_error()
                 msg = _("Failed to create VM: {}").format(error) if error else _("Failed to create VM")
-                self.validation_label.set_text(msg)
-                self.validation_label.add_css_class("error")
+                self.validation_banner.set_issues([msg], [], "")
 
         self.parent_window.state.create_vm(
             name=self.name_entry.get_text().strip(),
             os_type=os_type,
+            os_profile=profile.profile_id,
             vcpus=int(self.vcpu_adj.get_value()),
             memory_mb=int(self.ram_adj.get_value()),
             disk_size_gb=int(self.disk_adj.get_value()),
@@ -1661,6 +2115,7 @@ class EditVmDialog(Gtk.Window):
         vcpu_row.append(self.vcpu_scale)
         vcpu_row.append(self.vcpu_spin)
         self.form_box.append(vcpu_row)
+        self.vcpu_adj.connect("value-changed", lambda _: self._validate())
 
         # Memory
         ram_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -1697,7 +2152,7 @@ class EditVmDialog(Gtk.Window):
         self.ram_safety_label = Gtk.Label(label="")
         self.ram_safety_label.set_halign(Gtk.Align.START)
         self.form_box.append(self.ram_safety_label)
-        self.ram_adj.connect("value-changed", lambda _: self._update_ram_visuals())
+        self.ram_adj.connect("value-changed", lambda _: (self._update_ram_visuals(), self._validate()))
 
         # Disk Size (Grow-Only)
         disk_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -1731,6 +2186,7 @@ class EditVmDialog(Gtk.Window):
         disk_row.append(self.disk_scale)
         disk_row.append(self.disk_spin)
         self.form_box.append(disk_row)
+        self.disk_adj.connect("value-changed", lambda _: self._validate())
 
         # Firmware
         fw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -1741,6 +2197,7 @@ class EditVmDialog(Gtk.Window):
         self.firmware_dropdown = Gtk.DropDown.new_from_strings([_("UEFI"), _("BIOS")])
         self.firmware_dropdown.set_selected(0 if vm.firmware == FirmwareType.UEFI else 1)
         self.firmware_dropdown.set_hexpand(True)
+        self.firmware_dropdown.connect("notify::selected", lambda *_: self._validate())
         fw_row.append(fw_lbl)
         fw_row.append(self.firmware_dropdown)
         self.form_box.append(fw_row)
@@ -1779,15 +2236,18 @@ class EditVmDialog(Gtk.Window):
         scrolled.set_child(body)
         root.append(scrolled)
 
+        # Live Multi-Issue Validation Strip
+        self.validation_banner = ValidationBanner()
+        self.status_label = self.validation_banner.summary_label
+        root.append(self.validation_banner)
+
         # Footer
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         footer.add_css_class("librevm-modal-footer")
 
-        self.status_label = Gtk.Label(label="")
-        self.status_label.set_halign(Gtk.Align.START)
-        self.status_label.set_hexpand(True)
-        self.status_label.set_wrap(True)
-        footer.append(self.status_label)
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        footer.append(spacer)
 
         self.cancel_btn = Gtk.Button(label=_("Cancel"))
         self.cancel_btn.add_css_class("esxi-toolbar-btn")
@@ -1803,6 +2263,7 @@ class EditVmDialog(Gtk.Window):
 
         self._update_ram_visuals()
         self._update_eject_sensitivity()
+        self._validate()
 
     def _update_ram_visuals(self) -> None:
         ram_mb = int(self.ram_adj.get_value())
@@ -1822,11 +2283,95 @@ class EditVmDialog(Gtk.Window):
         if self.iso_entry.get_text().strip():
             self._iso_ejected = False
         self._update_eject_sensitivity()
+        self._validate()
 
     def _on_eject_iso(self, _button: Gtk.Button) -> None:
         self._iso_ejected = True
         self.iso_entry.set_text("")
         self._update_eject_sensitivity()
+        self._validate()
+
+    def _collect_validation_issues(self) -> Tuple[List[str], List[str]]:
+        errors: List[str] = []
+        warnings: List[str] = []
+
+        if not self._is_editable:
+            errors.append(
+                _("This virtual machine is currently running. Shut it down before changing hardware settings.")
+            )
+
+        new_vcpus = int(self.vcpu_adj.get_value())
+        new_ram = int(self.ram_adj.get_value())
+        new_disk = int(self.disk_adj.get_value())
+        new_fw = FirmwareType.UEFI if self.firmware_dropdown.get_selected() == 0 else FirmwareType.BIOS
+        new_iso = self.iso_entry.get_text().strip()
+        host_info = self.parent_window.state.host_info
+
+        if new_disk < self.vm.disk_size_gb:
+            errors.append(
+                _("Disk shrinking is not allowed ({} GB -> {} GB).").format(self.vm.disk_size_gb, new_disk)
+            )
+
+        if new_iso and not Path(new_iso).is_file():
+            if new_iso != self._initial_iso:
+                errors.append(_("ISO file does not exist: {}").format(new_iso))
+            else:
+                warnings.append(
+                    _("Attached ISO file no longer exists on disk; eject or replace it before starting.")
+                )
+
+        if new_vcpus > self._host_cores:
+            warnings.append(
+                _("vCPU count ({}) exceeds host logical cores ({}).").format(new_vcpus, self._host_cores)
+            )
+        if self._host_ram_mb > 0 and new_ram > int(self._host_ram_mb * 0.75):
+            warnings.append(_("Warning: RAM allocation exceeds 75% of host memory"))
+
+        if host_info is not None:
+            if new_fw == FirmwareType.UEFI and (
+                not host_info.ovmf_code_paths or not host_info.ovmf_vars_paths
+            ):
+                warnings.append(
+                    _("UEFI is selected, but OVMF/EDK2 firmware was not detected on this host.")
+                )
+            additional_gb = max(0, new_disk - self.vm.disk_size_gb)
+            if (
+                host_info.storage_free_gb is not None
+                and additional_gb > 0
+                and additional_gb > host_info.storage_free_gb
+            ):
+                warnings.append(
+                    _("Requested disk expansion (+{} GB) exceeds available host storage ({:.1f} GB).").format(
+                        additional_gb, host_info.storage_free_gb
+                    )
+                )
+            if not (host_info.kvm_available and host_info.kvm_accessible):
+                if sys.platform == "win32":
+                    warnings.append(
+                        _("WHPX hardware acceleration is unavailable; VM will run with slower TCG software emulation.")
+                    )
+                else:
+                    warnings.append(
+                        _("KVM hardware acceleration is unavailable; VM will run with slower TCG software emulation.")
+                    )
+
+        if self.vm.os_profile == "windows-11":
+            warnings.append(
+                _("Windows 11: TPM 2.0 and Secure Boot are not yet attached automatically by LibreVM.")
+            )
+
+        return errors, warnings
+
+    def _validate(self) -> bool:
+        errors, warnings = self._collect_validation_issues()
+        self.validation_banner.set_issues(
+            errors=errors,
+            warnings=warnings,
+            ok_text=_("Ready to save changes"),
+        )
+        valid = len(errors) == 0 and self._is_editable
+        self.save_btn.set_sensitive(valid)
+        return valid
 
     def _on_iso_browse(self, _button: Gtk.Button) -> None:
         dialog = Gtk.FileDialog.new()
@@ -1891,8 +2436,7 @@ class EditVmDialog(Gtk.Window):
                 self.save_btn.set_sensitive(True)
                 self.save_btn.set_label(_("Save Changes"))
                 msg = _("Failed to update VM: {}").format(error) if error else _("Failed to update VM")
-                self.status_label.set_text(msg)
-                self.status_label.add_css_class("error")
+                self.validation_banner.set_issues([msg], [], "")
 
         self.parent_window.state.update_vm(
             vm_id=self.vm.id,

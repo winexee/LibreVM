@@ -818,3 +818,87 @@ msgstr "{} running / {} total"
 
 msgid "{} running vCPUs / {} host cores"
 msgstr "{} running vCPUs / {} host cores"
+
+msgid "Arch Linux"
+msgstr "Arch Linux"
+
+msgid "Arch Linux rolling release (UEFI recommended)"
+msgstr "Arch Linux rolling release (UEFI recommended)"
+
+msgid "Attached ISO file no longer exists on disk; eject or replace it before starting."
+msgstr "Attached ISO file no longer exists on disk; eject or replace it before starting."
+
+msgid "Cloud-init password was set, but 'xorriso' or 'genisoimage' was not found on this host."
+msgstr "Cloud-init password was set, but 'xorriso' or 'genisoimage' was not found on this host."
+
+msgid "Debian Linux (lightweight defaults, UEFI, cloud-init supported)"
+msgstr "Debian Linux (lightweight defaults, UEFI, cloud-init supported)"
+
+msgid "Detected '{}' from ISO filename (your custom selections were preserved)."
+msgstr "Detected '{}' from ISO filename (your custom selections were preserved)."
+
+msgid "Detected '{}' from ISO filename and applied recommended defaults."
+msgstr "Detected '{}' from ISO filename and applied recommended defaults."
+
+msgid "Disk shrinking is not allowed ({} GB -> {} GB)."
+msgstr "Disk shrinking is not allowed ({} GB -> {} GB)."
+
+msgid "Fedora Workstation / Server (UEFI, 4 GB RAM recommended, cloud-init supported)"
+msgstr "Fedora Workstation / Server (UEFI, 4 GB RAM recommended, cloud-init supported)"
+
+msgid "FreeBSD"
+msgstr "FreeBSD"
+
+msgid "FreeBSD x64 (UEFI or BIOS, User NAT)"
+msgstr "FreeBSD x64 (UEFI or BIOS, User NAT)"
+
+msgid "Generic 64-bit Linux distribution (UEFI, cloud-init supported)"
+msgstr "Generic 64-bit Linux distribution (UEFI, cloud-init supported)"
+
+msgid "KVM hardware acceleration is unavailable; VM will run with slower TCG software emulation."
+msgstr "KVM hardware acceleration is unavailable; VM will run with slower TCG software emulation."
+
+msgid "Ready to save changes"
+msgstr "Ready to save changes"
+
+msgid "Requested disk expansion (+{} GB) exceeds available host storage ({:.1f} GB)."
+msgstr "Requested disk expansion (+{} GB) exceeds available host storage ({:.1f} GB)."
+
+msgid "Requested disk size ({} GB) exceeds available host storage ({:.1f} GB)."
+msgstr "Requested disk size ({} GB) exceeds available host storage ({:.1f} GB)."
+
+msgid "UEFI is selected, but OVMF/EDK2 firmware was not detected on this host."
+msgstr "UEFI is selected, but OVMF/EDK2 firmware was not detected on this host."
+
+msgid "Ubuntu Desktop / Server (UEFI, User NAT, cloud-init supported)"
+msgstr "Ubuntu Desktop / Server (UEFI, User NAT, cloud-init supported)"
+
+msgid "WHPX hardware acceleration is unavailable; VM will run with slower TCG software emulation."
+msgstr "WHPX hardware acceleration is unavailable; VM will run with slower TCG software emulation."
+
+msgid "Windows 10"
+msgstr "Windows 10"
+
+msgid "Windows 10 x64 (4 vCPU, 4 GB RAM, 50 GB disk, UEFI recommended)"
+msgstr "Windows 10 x64 (4 vCPU, 4 GB RAM, 50 GB disk, UEFI recommended)"
+
+msgid "Windows 11"
+msgstr "Windows 11"
+
+msgid "Windows 11 x64 (4 vCPU, 4 GB RAM, 64 GB disk, UEFI; TPM 2.0 / Secure Boot not auto-attached yet)"
+msgstr "Windows 11 x64 (4 vCPU, 4 GB RAM, 64 GB disk, UEFI; TPM 2.0 / Secure Boot not auto-attached yet)"
+
+msgid "Windows 11: TPM 2.0 and Secure Boot are not yet attached automatically by LibreVM."
+msgstr "Windows 11: TPM 2.0 and Secure Boot are not yet attached automatically by LibreVM."
+
+msgid "vCPU count ({}) exceeds host logical cores ({})."
+msgstr "vCPU count ({}) exceeds host logical cores ({})."
+
+msgid "{} error(s)"
+msgstr "{} error(s)"
+
+msgid "{} warning(s)"
+msgstr "{} warning(s)"
+
+msgid "{} warning(s) detected"
+msgstr "{} warning(s) detected"
