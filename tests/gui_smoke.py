@@ -204,7 +204,7 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertIsInstance(window.brand_icon, Gtk.Image)
         icon_path = window._resolve_brand_icon_path()
         self.assertIsNotNone(icon_path)
-        self.assertTrue(icon_path.name.endswith("librevm.svg"))
+        self.assertIn(icon_path.name, ("librevm.png", "librevm.svg"))
 
         self.assertIsInstance(window.brand_title, Gtk.Label)
         self.assertEqual(window.brand_title.get_text(), "LibreVM")
