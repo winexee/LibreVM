@@ -154,7 +154,9 @@ jobs:
           foreach ($req in @(
             "target\release\librevm-core.exe",
             "target\release\librevm.exe",
-            "packaging\windows\librevm.ico"
+            "packaging\windows\librevm.ico",
+            "packaging\windows\wizard_logo_box.bmp",
+            "packaging\windows\wizard_small_logo.bmp"
           )) {
             if (-not (Test-Path $req)) {
               throw "Required Windows release artifact missing: $req"

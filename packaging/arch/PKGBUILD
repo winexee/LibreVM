@@ -48,6 +48,7 @@ package() {
     install -Dm755 "usr/share/librevm/librevm_gui.py" "$pkgdir/usr/share/librevm/librevm_gui.py"
     install -Dm644 "usr/share/librevm/librevm_state.py" "$pkgdir/usr/share/librevm/librevm_state.py"
     install -Dm644 "usr/share/librevm/librevm.svg" "$pkgdir/usr/share/librevm/librevm.svg"
+    install -Dm644 "usr/share/librevm/librevm.png" "$pkgdir/usr/share/librevm/librevm.png"
 
     # Install launcher script
     install -Dm755 "usr/bin/librevm" "$pkgdir/usr/bin/librevm"
@@ -55,6 +56,10 @@ package() {
     # Install desktop entry and icon
     install -Dm644 "usr/share/applications/librevm.desktop" "$pkgdir/usr/share/applications/librevm.desktop"
     install -Dm644 "usr/share/icons/hicolor/scalable/apps/librevm.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/librevm.svg"
+    for icon_sz in 16 24 32 48 64 128 256; do
+        install -Dm644 "usr/share/icons/hicolor/${icon_sz}x${icon_sz}/apps/librevm.png" \
+            "$pkgdir/usr/share/icons/hicolor/${icon_sz}x${icon_sz}/apps/librevm.png"
+    done
 
     # Install compiled localization catalogs
     for lang in en tr; do

@@ -61,16 +61,22 @@ install -Dm644 "usr/share/librevm/__init__.py" "${PKG_DIR}/usr/share/librevm/__i
 install -Dm755 "usr/share/librevm/librevm_gui.py" "${PKG_DIR}/usr/share/librevm/librevm_gui.py"
 install -Dm644 "usr/share/librevm/librevm_state.py" "${PKG_DIR}/usr/share/librevm/librevm_state.py"
 install -Dm644 "usr/share/librevm/librevm.svg" "${PKG_DIR}/usr/share/librevm/librevm.svg"
+install -Dm644 "usr/share/librevm/librevm.png" "${PKG_DIR}/usr/share/librevm/librevm.png"
 
 install -Dm644 "usr/share/librevm/__init__.py" "${PKG_DIR}/opt/librevm/share/librevm/__init__.py"
 install -Dm755 "usr/share/librevm/librevm_gui.py" "${PKG_DIR}/opt/librevm/share/librevm/librevm_gui.py"
 install -Dm644 "usr/share/librevm/librevm_state.py" "${PKG_DIR}/opt/librevm/share/librevm/librevm_state.py"
 install -Dm644 "usr/share/librevm/librevm.svg" "${PKG_DIR}/opt/librevm/share/librevm/librevm.svg"
+install -Dm644 "usr/share/librevm/librevm.png" "${PKG_DIR}/opt/librevm/share/librevm/librevm.png"
 
 install -Dm644 "usr/share/applications/librevm.desktop" \
     "${PKG_DIR}/usr/share/applications/librevm.desktop"
 install -Dm644 "usr/share/icons/hicolor/scalable/apps/librevm.svg" \
     "${PKG_DIR}/usr/share/icons/hicolor/scalable/apps/librevm.svg"
+for icon_sz in 16 24 32 48 64 128 256; do
+    install -Dm644 "usr/share/icons/hicolor/${icon_sz}x${icon_sz}/apps/librevm.png" \
+        "${PKG_DIR}/usr/share/icons/hicolor/${icon_sz}x${icon_sz}/apps/librevm.png"
+done
 
 echo "==> Bundling runtime binaries into /opt/librevm/bin..."
 for req_bin in qemu-system-x86_64 qemu-img xorriso; do

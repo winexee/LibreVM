@@ -1,18 +1,32 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="LibreVM">
   <title>LibreVM</title>
-  <!-- Monochrome rounded background tile -->
-  <rect x="8" y="8" width="112" height="112" rx="24" ry="24" fill="#1e1e1e" stroke="#3c3c3c" stroke-width="2"/>
-  <!-- Outer hypervisor display frame -->
-  <rect x="24" y="26" width="80" height="56" rx="8" ry="8" fill="none" stroke="#f2f2f2" stroke-width="5"/>
-  <!-- Inner isolated guest VM layer -->
-  <rect x="34" y="36" width="60" height="36" rx="4" ry="4" fill="#2b2b2b" stroke="#9a9a9a" stroke-width="2.5"/>
-  <!-- Minimalist terminal prompt emblem inside guest -->
-  <polyline points="44,48 52,54 44,60" fill="none" stroke="#f2f2f2" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-  <line x1="58" y1="60" x2="72" y2="60" stroke="#f2f2f2" stroke-width="4" stroke-linecap="round"/>
-  <!-- Stand & hypervisor base layer -->
-  <line x1="64" y1="82" x2="64" y2="96" stroke="#f2f2f2" stroke-width="5" stroke-linecap="round"/>
-  <line x1="42" y1="96" x2="86" y2="96" stroke="#f2f2f2" stroke-width="5" stroke-linecap="round"/>
-  <!-- Subtle status indicator dot -->
-  <circle cx="84" cy="45" r="3" fill="#d0d0d0"/>
+  <defs>
+    <linearGradient id="topFace" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3586ec"/>
+      <stop offset="100%" stop-color="#2573d8"/>
+    </linearGradient>
+    <linearGradient id="topSide" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#246bc8"/>
+      <stop offset="50%" stop-color="#1d5fb5"/>
+      <stop offset="100%" stop-color="#1a58a8"/>
+    </linearGradient>
+    <linearGradient id="botFace" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#354054"/>
+      <stop offset="100%" stop-color="#273142"/>
+    </linearGradient>
+    <linearGradient id="botSide" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#232c3c"/>
+      <stop offset="50%" stop-color="#1a2230"/>
+      <stop offset="100%" stop-color="#171e2b"/>
+    </linearGradient>
+  </defs>
+  <!-- Bottom isometric dark-slate slab (extruded side + top face + cast shadow) -->
+  <path d="M16 74 L16 83 C16 86 18 88 21 90 L58 111 C62 113 66 113 70 111 L107 90 C110 88 112 86 112 83 L112 74 Z" fill="url(#botSide)"/>
+  <path d="M58 49 C62 47 66 47 70 49 L107 70 C112 73 112 78 107 81 L70 102 C66 104 62 104 58 102 L21 81 C16 78 16 73 21 70 Z" fill="url(#botFace)"/>
+  <!-- Subtle shadow cast by upper blue slab onto lower slate slab -->
+  <path d="M58 55 C62 53 66 53 70 55 L100 72 C104 74 104 77 100 79 L70 96 C66 98 62 98 58 96 L28 79 C24 77 24 74 28 72 Z" fill="#18202d" opacity="0.45"/>
+  <!-- Top isometric vivid-blue slab (extruded side + top face) -->
+  <path d="M16 49 L16 58 C16 61 18 63 21 65 L58 86 C62 88 66 88 70 86 L107 65 C110 63 112 61 112 58 L112 49 Z" fill="url(#topSide)"/>
+  <path d="M58 24 C62 22 66 22 70 24 L107 45 C112 48 112 53 107 56 L70 77 C66 79 62 79 58 77 L21 56 C16 53 16 48 21 45 Z" fill="url(#topFace)"/>
 </svg>

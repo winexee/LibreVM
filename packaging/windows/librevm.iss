@@ -27,9 +27,12 @@ OutputBaseFilename=LibreVM-{#MyAppVersion}-windows-x64-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+WizardImageFile=wizard_logo_box.bmp
+WizardSmallImageFile=wizard_small_logo.bmp
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=commandline
 SetupIconFile=librevm.ico
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
 UninstallDisplayIcon={app}\librevm.exe
@@ -57,6 +60,7 @@ Source: "..\..\usr\share\librevm\__init__.py"; DestDir: "{app}\share\librevm"; F
 Source: "..\..\usr\share\librevm\librevm_gui.py"; DestDir: "{app}\share\librevm"; Flags: ignoreversion
 Source: "..\..\usr\share\librevm\librevm_state.py"; DestDir: "{app}\share\librevm"; Flags: ignoreversion
 Source: "..\..\usr\share\librevm\librevm.svg"; DestDir: "{app}\share\librevm"; Flags: ignoreversion
+Source: "..\..\usr\share\librevm\librevm.png"; DestDir: "{app}\share\librevm"; Flags: ignoreversion
 
 ; Compiled gettext localization catalogs
 Source: "..\..\build\windows\locale\en\LC_MESSAGES\librevm.mo"; DestDir: "{app}\share\locale\en\LC_MESSAGES"; Flags: ignoreversion

@@ -8,7 +8,25 @@ fn main() {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let ico_path = manifest_dir
+        .join("..")
+        .join("..")
+        .join("packaging")
+        .join("windows")
+        .join("librevm.ico");
+
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed={}", ico_path.display());
+
+    if !ico_path.is_file() {
+        panic!("Windows icon file not found at {}", ico_path.display());
+    }
+
+    let ico_abs = fs::canonicalize(&ico_path).unwrap_or(ico_path);
+    let ico_str = ico_abs.to_string_lossy().to_string();
+    let ico_clean = ico_str.strip_prefix(r"\\?\").unwrap_or(&ico_str);
+    let ico_rc_escaped = ico_clean.replace('\\', "\\\\");
 
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.2.0".to_string());
     let mut parts = pkg_version
@@ -23,7 +41,9 @@ fn main() {
     let res_path = out_dir.join("librevm-core.res");
 
     let rc_content = format!(
-        r#"1 VERSIONINFO
+        r#"1 ICON "{ico}"
+
+1 VERSIONINFO
 FILEVERSION {major},{minor},{patch},0
 PRODUCTVERSION {major},{minor},{patch},0
 FILEFLAGSMASK 0x3fL
@@ -52,6 +72,7 @@ BEGIN
     END
 END
 "#,
+        ico = ico_rc_escaped,
         major = major,
         minor = minor,
         patch = patch,
