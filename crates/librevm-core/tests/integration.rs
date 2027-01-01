@@ -7,7 +7,7 @@ use librevm_core::{
     },
     identity::{generate_cloud_init_data, generate_password_hash},
     model::{FirmwareType, IdentityProfile, NetworkMode, VmConfig, VmState, VmUpdateSpec},
-    qmp::{write_qmp_tcp_info, QmpClient, QmpEndpoint},
+    qmp::{QmpClient, QmpEndpoint},
     storage::{atomic_write, check_path_safety, StoragePaths, VmLock},
     sys::{HostInfo, QemuVersion, WindowsDisplayBackend},
 };
@@ -1144,6 +1144,7 @@ fn test_cli_update_rejects_running_vm() {
 
     #[cfg(not(unix))]
     let _server_handle = {
+        use librevm_core::qmp::write_qmp_tcp_info;
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
