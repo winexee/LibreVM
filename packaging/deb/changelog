@@ -1,3 +1,14 @@
+librevm (1.3.0-1) unstable; urgency=medium
+
+  * Release 1.3.0
+  * Redesign desktop UI with VirtualBox 7.x-inspired Manage Master-Detail view, collapsible info cards, and harmonized light/dark top bar
+  * Add Multi-VM Live Monitor page with Host CPU/RAM/Storage sparkline, QMP screendump live screen previews, and real per-VM PID CPU/RAM metrics
+  * Reorganize sidebar navigation (Virtual Machines -> Manage / Monitor, Host, Storage, Networking, Settings, About), eliminate duplicate header bar, and move Recent Tasks into a top-bar popover with untruncated error text
+  * Enforce real host vCPU and free storage upper limits in New/Edit VM dialogs and snap RAM slider cleanly in 512 MB increments
+  * Brand QEMU console windows ("<VM Name> - LibreVM") with Win32 LibreVM icon attachment, virtio-vga 1280x800 resolution, and Windows setup box icon (librevm-setup.ico) with shortcut icon refresh
+
+ -- LibreVM Developers <dev@librevm.org>  Fri, 01 Jan 2027 21:00:00 +0300
+
 librevm (1.2.0-1) unstable; urgency=medium
 
   * Release 1.2.0

@@ -1,26 +1,26 @@
 # LibreVM
 
-> **Status:** Release (`v1.2.0`) — Rust virtualization core, VMware ESXi Host Client-style GTK4/Libadwaita UI, offline `.deb` bundles, Windows installer, and EN/TR localization.
+> **Status:** Release (`v1.3.0`) — Rust virtualization core, VMware ESXi Host Client-style GTK4/Libadwaita UI, offline `.deb` bundles, Windows installer, and EN/TR localization.
 
 **LibreVM** is a modern, offline-first virtual machine manager built with **Rust** and **GTK4 / Libadwaita**. Inspired by the **VMware ESXi Host Client**, it combines a sharp rectangular frame, simplified dark-slate header, collapsible icon-only rail Navigator, live Multi-VM Status Table, modal VM creation & hardware editing dialogs, and bottom Recent Tasks monitor with independent multi-VM management and strict local isolation—with zero cloud account requirements.
 
-[![Release: v1.2.0](https://img.shields.io/badge/Release-v1.2.0-1d70b8.svg)](https://github.com/winexee/LibreVM/releases/latest)
+[![Release: v1.3.0](https://img.shields.io/badge/Release-v1.3.0-1d70b8.svg)](https://github.com/winexee/LibreVM/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/Platform-Linux%20(KVM)-lightgrey.svg)](#system-requirements)
 [![UI: GTK4 / Libadwaita](https://img.shields.io/badge/UI-GTK4%20%2F%20Libadwaita-4a86cf.svg)](#architecture)
 
 ---
 
-## Downloads (`v1.2.0`)
+## Downloads (`v1.3.0`)
 
 Pre-built offline installers and checksums are published on [GitHub Releases](https://github.com/winexee/LibreVM/releases/latest):
 
 | Platform | Package | Direct Download |
 | :--- | :--- | :--- |
-| **Ubuntu 24.04 LTS (x86_64)** | Offline `.deb` bundle | [`librevm_1.2.0-1_amd64_ubuntu2404.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.2.0-1_amd64_ubuntu2404.deb) |
-| **Debian 12 Bookworm (x86_64)** | Offline `.deb` bundle | [`librevm_1.2.0-1_amd64_debian12.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.2.0-1_amd64_debian12.deb) |
-| **Debian 13 Trixie (x86_64)** | Offline `.deb` bundle | [`librevm_1.2.0-1_amd64_debian13.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.2.0-1_amd64_debian13.deb) |
-| **Windows 10/11 (x64)** | Self-contained Inno Setup installer (bundled GTK4/Libadwaita UI runtime) | [`LibreVM-1.2.0-windows-x64-setup.exe`](https://github.com/winexee/LibreVM/releases/latest/download/LibreVM-1.2.0-windows-x64-setup.exe) |
+| **Ubuntu 24.04 LTS (x86_64)** | Offline `.deb` bundle | [`librevm_1.3.0-1_amd64_ubuntu2404.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.3.0-1_amd64_ubuntu2404.deb) |
+| **Debian 12 Bookworm (x86_64)** | Offline `.deb` bundle | [`librevm_1.3.0-1_amd64_debian12.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.3.0-1_amd64_debian12.deb) |
+| **Debian 13 Trixie (x86_64)** | Offline `.deb` bundle | [`librevm_1.3.0-1_amd64_debian13.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.3.0-1_amd64_debian13.deb) |
+| **Windows 10/11 (x64)** | Self-contained Inno Setup installer (bundled GTK4/Libadwaita UI runtime) | [`LibreVM-1.3.0-windows-x64-setup.exe`](https://github.com/winexee/LibreVM/releases/latest/download/LibreVM-1.3.0-windows-x64-setup.exe) |
 | **Checksums** | SHA-256 manifest | [`SHA256SUMS.txt`](https://github.com/winexee/LibreVM/releases/latest/download/SHA256SUMS.txt) |
 
 ### Offline `.deb` Installation (Linux)
@@ -30,14 +30,14 @@ Pre-built offline installers and checksums are published on [GitHub Releases](ht
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
 # Install offline bundle (no external download of QEMU/OVMF/xorriso/Libadwaita required)
-sudo dpkg -i librevm_1.2.0-1_amd64_*.deb
+sudo dpkg -i librevm_1.3.0-1_amd64_*.deb
 ```
 
 ### Packaging & Platform Notes
 
 - **Offline `/opt/librevm` Runtime Bundle:** The `.deb` packages bundle `librevm-core`, `qemu-system-x86_64`, `qemu-img`, `xorriso`, SPICE console viewer, OVMF UEFI firmware, QEMU BIOS/ROM data, GTK4/Libadwaita/PyGObject libraries & typelibs, and compiled `.mo` translations under `/opt/librevm`.
 - **Host Components Intentionally Not Bundled:** For ABI and driver compatibility, `libc6`, Linux kernel `/dev/kvm`, host GPU/OpenGL/Vulkan/X11/Wayland drivers, `dbus`, and host `python3` are provided by the target host OS. Note that Debian 12 (Bookworm) ships Libadwaita 1.2 while some modern Libadwaita widgets target `>= 1.5` (Ubuntu 24.04 / Debian 13).
-- **Windows x64 Status:** `LibreVM-1.2.0-windows-x64-setup.exe` bundles the windowless `librevm.exe` launcher (with embedded multi-size `librevm.ico` and single-instance mutex), `librevm-core.exe`, a self-contained MSYS2 UCRT64 Python + GTK4/Libadwaita runtime, and bundled x86_64 QEMU (`qemu-system-x86_64.exe`, `qemu-img.exe`, and EDK2 UEFI firmware `edk2-x86_64-code.fd` / `edk2-i386-vars.fd`). On Windows, `librevm-core` runs QEMU with **WHPX** hardware acceleration when Windows Hypervisor Platform is enabled (via `optionalfeatures.exe` or `DISM /online /Enable-Feature /FeatureName:HypervisorPlatform /All`; optional `LIBREVM_WHPX_IRQCHIP=off|on|split|default` override for Windows 10/11 tuning) or automatically falls back to multi-threaded **TCG** software emulation, controls VMs over localhost **TCP QMP** (`127.0.0.1`), enforces exclusive VM locks via Win32 `LockFileEx`, copies `edk2-i386-vars.fd` into a writable per-VM `OVMF_VARS.fd`, and opens native GTK/SDL (or localhost VNC) displays. Remaining platform notes: Linux KVM remains the fastest execution path; cloud-init `seed.iso` generation on Windows requires `xorriso` when unattended Linux credentials are provided; and Windows relies on per-user `%LOCALAPPDATA%` profile ACLs rather than POSIX `0600` file modes.
+- **Windows x64 Status:** `LibreVM-1.3.0-windows-x64-setup.exe` bundles the windowless `librevm.exe` launcher (with embedded multi-size `librevm.ico` and single-instance mutex), `librevm-core.exe`, a self-contained MSYS2 UCRT64 Python + GTK4/Libadwaita runtime, and bundled x86_64 QEMU (`qemu-system-x86_64.exe`, `qemu-img.exe`, and EDK2 UEFI firmware `edk2-x86_64-code.fd` / `edk2-i386-vars.fd`). On Windows, `librevm-core` runs QEMU with **WHPX** hardware acceleration when Windows Hypervisor Platform is enabled (via `optionalfeatures.exe` or `DISM /online /Enable-Feature /FeatureName:HypervisorPlatform /All`; optional `LIBREVM_WHPX_IRQCHIP=off|on|split|default` override for Windows 10/11 tuning) or automatically falls back to multi-threaded **TCG** software emulation, controls VMs over localhost **TCP QMP** (`127.0.0.1`), enforces exclusive VM locks via Win32 `LockFileEx`, copies `edk2-i386-vars.fd` into a writable per-VM `OVMF_VARS.fd`, and opens native GTK/SDL (or localhost VNC) displays. Remaining platform notes: Linux KVM remains the fastest execution path; cloud-init `seed.iso` generation on Windows requires `xorriso` when unattended Linux credentials are provided; and Windows relies on per-user `%LOCALAPPDATA%` profile ACLs rather than POSIX `0600` file modes.
 
 ---
 
@@ -109,7 +109,7 @@ librevm/
 │   ├── bin/librevm                     # POSIX shell launcher (supports /opt/librevm bundles)
 │   └── share/
 │       ├── librevm/                    # Python GTK4/Libadwaita GUI
-│       │   ├── __init__.py             # Package version (1.2.0)
+│       │   ├── __init__.py             # Package version (1.3.0)
 │       │   ├── librevm.svg             # Monochrome application icon
 │       │   ├── librevm_state.py        # State cache, task tracker & IPC
 │       │   └── librevm_gui.py          # ESXi-style GTK4/Libadwaita UI
