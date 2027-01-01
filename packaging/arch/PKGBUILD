@@ -1,6 +1,6 @@
 # Maintainer: LibreVM Developers <dev@librevm.org>
 pkgname=librevm
-pkgver=1.0.1
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="Virtual Machine Manager with GTK4/Libadwaita UI and Rust core"
 arch=('x86_64')

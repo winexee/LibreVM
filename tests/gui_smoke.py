@@ -140,6 +140,39 @@ class TestGuiSmoke(unittest.TestCase):
             self.assertIn(selector, css)
         self.assertIn("border-radius: 0px;", css)
 
+    def test_main_split_and_sidebar_exist(self):
+        window = self._create_window()
+        self.assertIsNotNone(window.main_split)
+        self.assertIsNotNone(window.navigator_box)
+        self.assertTrue(window.navigator_box.get_visible())
+
+    def test_content_stack_and_core_pages_exist(self):
+        window = self._create_window()
+        self.assertIsNotNone(window.content_stack)
+        for page_name in (
+            "overview",
+            "host_manage",
+            "host_monitor",
+            "vms",
+            "storage",
+            "networking",
+            "settings",
+            "about",
+            "detail",
+        ):
+            self.assertIsNotNone(
+                window.content_stack.get_child_by_name(page_name),
+                f"Expected stack page '{page_name}' to exist",
+            )
+
+    def test_update_overview(self):
+        window = self._create_window()
+        window._update_overview()
+
+    def test_update_ui(self):
+        window = self._create_window()
+        window._update_ui()
+
     def test_simplified_top_header_bar(self):
         window = self._create_window()
 
@@ -279,11 +312,11 @@ class TestGuiSmoke(unittest.TestCase):
     def test_settings_and_about_pages(self):
         window = self._create_window()
 
-        # About page displays dynamic version LibreVM 1.0.1, license, and GitHub link
+        # About page displays dynamic version LibreVM 1.1.0, license, and GitHub link
         window._select_nav_item("about")
         self.assertEqual(window.content_stack.get_visible_child_name(), "about")
-        self.assertEqual(window.about_title_label.get_text(), "LibreVM 1.0.1")
-        self.assertEqual(window.about_ver_val.get_text(), "1.0.1")
+        self.assertEqual(window.about_title_label.get_text(), "LibreVM 1.1.0")
+        self.assertEqual(window.about_ver_val.get_text(), "1.1.0")
         self.assertIn("MIT", window.about_license_val.get_text())
         self.assertIn("github.com", window.about_repo_link.get_uri())
 
@@ -321,6 +354,21 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertEqual(load_settings(self._settings_path)["language"], "en")
         self.assertEqual(window._nav_labels["host"].get_text(), "Host")
 
+    def test_language_switching_en_and_tr_without_locale_error(self):
+        window = self._create_window()
+        vm = VmConfig(id="vm-lang", name="Lang VM", status=VmStatus.STOPPED)
+        window.state.vms = {vm.id: vm}
+        window._show_vm_detail(vm.id)
+
+        # Switch to Turkish and back to English while detail page is active without locale.Error
+        window.set_language("tr", persist=True)
+        self.assertEqual(window._nav_labels["host"].get_text(), "Ana Bilgisayar")
+        self.assertTrue(window.lang_buttons["tr"].get_active())
+
+        window.set_language("en", persist=True)
+        self.assertEqual(window._nav_labels["host"].get_text(), "Host")
+        self.assertTrue(window.lang_buttons["en"].get_active())
+
     def test_startup_turkish_locale_loads_before_widget_creation(self):
         import librevm_gui
 
@@ -355,7 +403,7 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertTrue(dialog.get_modal())
         self.assertEqual(dialog.get_transient_for(), window)
 
-        # Empty name disables Create button
+        # Empty name disables Create button; passwordless sudo defaults to False
         self.assertFalse(dialog.create_btn.get_sensitive())
         self.assertFalse(dialog.passwordless_sudo_check.get_active())
 
@@ -443,16 +491,28 @@ class TestGuiSmoke(unittest.TestCase):
         dlg_run.close()
         dlg_run.destroy()
 
-    def test_esxi_action_toolbar_and_multi_vm_tables(self):
+    def test_esxi_action_toolbar_controls(self):
         window = self._create_window()
-        now = time.monotonic()
 
+        self.assertIsNotNone(window.action_toolbar)
         self.assertEqual(window.toolbar_create_label.get_text(), "+ Create / Register VM")
         self.assertEqual(window.toolbar_shutdown_label.get_text(), "Shut down")
         self.assertEqual(window.toolbar_reboot_label.get_text(), "Reboot")
         self.assertEqual(window.toolbar_refresh_label.get_text(), "Refresh")
         self.assertEqual(window.toolbar_actions_btn.get_label(), "Actions")
+
+        # Popover actions exist
+        self.assertEqual(window.action_start_btn.get_label(), "Start")
+        self.assertEqual(window.action_force_stop_btn.get_label(), "Force Stop")
+        self.assertEqual(window.action_console_btn.get_label(), "Open Console")
         self.assertEqual(window.action_edit_btn.get_label(), "Edit Settings")
+        self.assertEqual(window.action_snapshots_btn.get_label(), "Snapshots")
+        self.assertEqual(window.action_details_btn.get_label(), "View Details")
+        self.assertEqual(window.action_delete_btn.get_label(), "Delete")
+
+    def test_esxi_multi_vm_status_tables_and_multi_selection(self):
+        window = self._create_window()
+        now = time.monotonic()
 
         vm1 = VmConfig(
             id="vm-r1",
@@ -463,6 +523,15 @@ class TestGuiSmoke(unittest.TestCase):
             status=VmStatus.RUNNING,
         )
         vm2 = VmConfig(
+            id="vm-r2",
+            name="Beta Windows",
+            os_type=OsType.WINDOWS,
+            vcpus=2,
+            memory_mb=2048,
+            disk_size_gb=60,
+            status=VmStatus.RUNNING,
+        )
+        vm3 = VmConfig(
             id="vm-s1",
             name="Gamma Stopped",
             vcpus=1,
@@ -470,43 +539,122 @@ class TestGuiSmoke(unittest.TestCase):
             disk_size_gb=15,
             status=VmStatus.STOPPED,
         )
-        window.state.vms = {vm1.id: vm1, vm2.id: vm2}
-        window.state.vm_started_at = {"vm-r1": now - 305.0}
+
+        window.state.vms = {vm1.id: vm1, vm2.id: vm2, vm3.id: vm3}
+        window.state.vm_started_at = {
+            "vm-r1": now - 305.0,
+            "vm-r2": now - 3723.0,
+        }
         window.state.vm_displays = {
             "vm-r1": {"protocol": "spice", "host": "127.0.0.1", "port": 5911},
+            "vm-r2": {"protocol": "vnc", "host": "127.0.0.1", "port": 5905},
         }
         window._update_ui()
 
-        for table_card in (window.host_vm_table, window.vms_table):
-            lb = table_card.list_box
-            self.assertEqual(lb.get_selection_mode(), Gtk.SelectionMode.MULTIPLE)
-            rows = list(lb)
-            self.assertEqual(len(rows), 2)
-            rows_by_id = {row.vm_id: row for row in rows}
-            r1_texts = _collect_label_texts(rows_by_id["vm-r1"])
-            self.assertIn("Running", r1_texts)
-            self.assertIn("Alpha Linux", r1_texts)
-            self.assertIn("spice:5911", r1_texts)
-            self.assertGreaterEqual(len(_collect_buttons(rows_by_id["vm-r1"])), 5)
+        expected_columns = [
+            "Status",
+            "Name",
+            "vCPU",
+            "RAM",
+            "Disk",
+            "Console / Port",
+            "Uptime",
+            "Quick Actions",
+        ]
 
-    def test_recent_tasks_panel_and_cleanup(self):
+        for table_name, table_card in (
+            ("host_vm_table", window.host_vm_table),
+            ("vms_table", window.vms_table),
+        ):
+            with self.subTest(table=table_name):
+                header_texts = _collect_label_texts(table_card)
+                for col in expected_columns:
+                    self.assertIn(col, header_texts, f"Missing column '{col}' in {table_name}")
+
+                lb = table_card.list_box
+                self.assertEqual(lb.get_selection_mode(), Gtk.SelectionMode.MULTIPLE)
+
+                rows = list(lb)
+                self.assertEqual(len(rows), 3)
+                rows_by_id = {row.vm_id: row for row in rows}
+
+                r1_texts = _collect_label_texts(rows_by_id["vm-r1"])
+                self.assertIn("Running", r1_texts)
+                self.assertIn("Alpha Linux", r1_texts)
+                self.assertIn("4", r1_texts)
+                self.assertIn("4 GB", r1_texts)
+                self.assertIn("40 GB", r1_texts)
+                self.assertIn("spice:5911", r1_texts)
+                self.assertTrue(any(t.startswith("00:05:") for t in r1_texts))
+                self.assertGreaterEqual(len(_collect_buttons(rows_by_id["vm-r1"])), 5)
+
+                r2_texts = _collect_label_texts(rows_by_id["vm-r2"])
+                self.assertIn("Running", r2_texts)
+                self.assertIn("Beta Windows", r2_texts)
+                self.assertIn("vnc:5905", r2_texts)
+                self.assertTrue(any(t.startswith("01:02:") for t in r2_texts))
+
+                r3_texts = _collect_label_texts(rows_by_id["vm-s1"])
+                self.assertIn("Stopped", r3_texts)
+                self.assertIn("Gamma Stopped", r3_texts)
+                self.assertGreaterEqual(r3_texts.count("—"), 2)
+
+                # Multi-row selection works simultaneously
+                lb.select_row(rows_by_id["vm-r1"])
+                lb.select_row(rows_by_id["vm-r2"])
+                selected_ids = {r.vm_id for r in lb.get_selected_rows()}
+                self.assertEqual(selected_ids, {"vm-r1", "vm-r2"})
+
+    def test_esxi_recent_tasks_panel_columns_and_live_rendering(self):
         window = self._create_window()
-        t1 = window.state._start_task("Update VM", "Alpha Linux")
-        window.state._finish_task(t1, True, "Completed")
-        window._update_recent_tasks()
-        self.assertEqual(window.tasks_count_label.get_text(), "1")
-        row0_texts = _collect_label_texts(list(window.recent_tasks_list)[0])
-        self.assertIn("Update VM", row0_texts)
-        self.assertIn("Alpha Linux", row0_texts)
 
+        self.assertIsNotNone(window.recent_tasks_box)
+        self.assertIsNotNone(window.recent_tasks_list)
+
+        # Verify all 6 column headers
+        col_texts = [lbl.get_text() for lbl in window._task_col_labels]
+        self.assertEqual(
+            col_texts,
+            ["Task", "Target", "Initiator", "Queued / Started", "Result", "Completed"],
+        )
+
+        t1 = window.state._start_task("Power On VM", "Alpha Linux")
+        window.state._finish_task(t1, True, "Completed")
+
+        t2 = window.state._start_task("Update VM", "Beta Windows")
+        window.state._finish_task(t2, False, "VM must be stopped")
+
+        window._update_recent_tasks()
+        self.assertEqual(window.tasks_count_label.get_text(), "2")
+
+        rows = list(window.recent_tasks_list)
+        self.assertEqual(len(rows), 2)
+
+        row0_texts = _collect_label_texts(rows[0])
+        self.assertIn("Update VM", row0_texts)
+        self.assertIn("Beta Windows", row0_texts)
+        self.assertIn("VM must be stopped", row0_texts)
+        self.assertIn(t2.initiator, row0_texts)
+
+        row1_texts = _collect_label_texts(rows[1])
+        self.assertIn("Power On VM", row1_texts)
+        self.assertIn("Alpha Linux", row1_texts)
+        self.assertIn("Completed", row1_texts)
+        self.assertIn(t1.initiator, row1_texts)
+
+    def test_destroy_cleans_up_periodic_refresh_timer(self):
+        window = self._create_window()
         self.assertIsNotNone(window._poll_source_id)
+        self.assertFalse(window._destroyed)
+
         window.destroy()
         self.window = None
+
         self.assertTrue(window._destroyed)
         self.assertIsNone(window._poll_source_id)
         self.assertFalse(window._on_periodic_refresh())
 
-    def test_detail_page_and_snapshot_dialog(self):
+    def test_detail_page_rebuild_does_not_duplicate_children(self):
         window = self._create_window()
         vm = VmConfig(
             id="vm-detail-1",
@@ -515,21 +663,222 @@ class TestGuiSmoke(unittest.TestCase):
             iso_path="/isos/linux.iso",
         )
         window.state.vms = {vm.id: vm}
+
         window._show_vm_detail(vm.id)
         initial_count = len(list(window.detail_content))
         self.assertGreater(initial_count, 0)
+
         window._refresh_vm_detail(vm.id)
         self.assertEqual(len(list(window.detail_content)), initial_count)
 
-        snapshots = [{"id": "1", "name": "before-upgrade", "created_at": "2026-12-13 10:00:00"}]
-        box = window._build_snapshot_dialog_content(vm)
-        self.assertTrue(box.create_btn.get_sensitive())
-        window._populate_snapshot_list(snapshots, box)
+        window._refresh_vm_detail(vm.id)
+        self.assertEqual(len(list(window.detail_content)), initial_count)
+
+    def test_snapshot_dialog_stopped_vs_running_and_no_handler_duplication(self):
+        window = self._create_window()
+        snapshots = [
+            {"id": "1", "name": "before-upgrade", "created_at": "2026-12-13 10:00:00"},
+            {"id": "2", "name": "after-upgrade", "created_at": "2026-12-13 11:00:00"},
+        ]
+
+        # Stopped VM: selecting a snapshot enables restore_btn and delete_btn
+        stopped_vm = VmConfig(id="vm-stopped", name="Stopped VM", status=VmStatus.STOPPED)
+        stopped_box = window._build_snapshot_dialog_content(stopped_vm)
+        self.assertTrue(stopped_box.create_btn.get_sensitive())
+        window._populate_snapshot_list(snapshots, stopped_box)
+
+        self.assertFalse(stopped_box.restore_btn.get_sensitive())
+        self.assertFalse(stopped_box.delete_btn.get_sensitive())
+
         rows = list(window.snapshot_list_box)
-        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(rows), 2)
         window.snapshot_list_box.select_row(rows[0])
-        self.assertTrue(box.restore_btn.get_sensitive())
-        self.assertTrue(box.delete_btn.get_sensitive())
+        self.assertTrue(stopped_box.restore_btn.get_sensitive())
+        self.assertTrue(stopped_box.delete_btn.get_sensitive())
+
+        # Re-populating snapshot list multiple times must NOT duplicate row-selected handlers
+        window._populate_snapshot_list(snapshots, stopped_box)
+        window._populate_snapshot_list(snapshots, stopped_box)
+        rows_after = list(window.snapshot_list_box)
+        self.assertEqual(len(rows_after), 2)
+
+        with patch.object(
+            stopped_box.delete_btn,
+            "set_sensitive",
+            wraps=stopped_box.delete_btn.set_sensitive,
+        ) as spy_sensitive:
+            window.snapshot_list_box.select_row(rows_after[0])
+            self.assertEqual(
+                spy_sensitive.call_count,
+                1,
+                "row-selected handler should fire exactly once per selection",
+            )
+
+        # Running VM: create_btn, restore_btn, and delete_btn stay insensitive
+        running_vm = VmConfig(id="vm-running", name="Running VM", status=VmStatus.RUNNING)
+        running_box = window._build_snapshot_dialog_content(running_vm)
+        self.assertFalse(running_box.create_btn.get_sensitive())
+        window._populate_snapshot_list(snapshots, running_box)
+
+        running_rows = list(window.snapshot_list_box)
+        self.assertEqual(len(running_rows), 2)
+        window.snapshot_list_box.select_row(running_rows[0])
+        self.assertFalse(running_box.restore_btn.get_sensitive())
+        self.assertFalse(running_box.delete_btn.get_sensitive())
+
+    def test_error_and_delete_dialogs_do_not_raise_type_error(self):
+        window = self._create_window()
+        vm = VmConfig(id="vm-del", name="Delete Me", status=VmStatus.STOPPED)
+        created_dialogs = []
+        orig_new = Adw.MessageDialog.new
+
+        def tracking_new(*args, **kwargs):
+            dlg = orig_new(*args, **kwargs)
+            created_dialogs.append(dlg)
+            return dlg
+
+        try:
+            with patch.object(Adw.MessageDialog, "new", side_effect=tracking_new):
+                window._show_error("Test error message")
+                window._confirm_delete(vm)
+            self.assertEqual(len(created_dialogs), 2)
+        finally:
+            for dlg in created_dialogs:
+                dlg.close()
+                dlg.destroy()
+
+    def test_update_vm_list_preserves_selection_by_vm_id(self):
+        window = self._create_window()
+        vm1 = VmConfig(id="vm-alpha", name="Alpha VM", status=VmStatus.STOPPED)
+        vm2 = VmConfig(id="vm-beta", name="Beta VM", status=VmStatus.RUNNING)
+        window.state.vms = {vm1.id: vm1, vm2.id: vm2}
+
+        window._update_vm_list()
+        rows = list(window.vm_list_box)
+        beta_row = next(r for r in rows if getattr(r, "vm_id", None) == "vm-beta")
+        window.vm_list_box.select_row(beta_row)
+
+        # Rebuild list and verify selection is preserved via row.vm_id
+        window._update_vm_list()
+        selected = window.vm_list_box.get_selected_row()
+        self.assertIsNotNone(selected)
+        self.assertEqual(getattr(selected, "vm_id", None), "vm-beta")
+
+    def test_update_overview_cleans_up_kvm_status_icon_css_classes(self):
+        window = self._create_window()
+        icon = window.kvm_status_icon
+
+        window.state.host_info = HostInfo(
+            cpu_cores=8,
+            total_memory_mb=16384,
+            available_memory_mb=8192,
+            kvm_available=True,
+            kvm_accessible=True,
+        )
+        window._update_overview()
+        self.assertTrue(icon.has_css_class("success"))
+        self.assertFalse(icon.has_css_class("warning"))
+        self.assertFalse(icon.has_css_class("error"))
+
+        window.state.host_info = HostInfo(
+            cpu_cores=8,
+            total_memory_mb=16384,
+            available_memory_mb=8192,
+            kvm_available=True,
+            kvm_accessible=False,
+        )
+        window._update_overview()
+        self.assertFalse(icon.has_css_class("success"))
+        self.assertTrue(icon.has_css_class("warning"))
+        self.assertFalse(icon.has_css_class("error"))
+
+        window.state.host_info = HostInfo(
+            cpu_cores=8,
+            total_memory_mb=16384,
+            available_memory_mb=8192,
+            kvm_available=False,
+            kvm_accessible=False,
+        )
+        window._update_overview()
+        self.assertFalse(icon.has_css_class("success"))
+        self.assertFalse(icon.has_css_class("warning"))
+        self.assertTrue(icon.has_css_class("error"))
+
+
+@unittest.skipUnless(STATE_AVAILABLE, "librevm_state not available")
+class TestStateManagement(unittest.TestCase):
+    def setUp(self):
+        self.state = LibreVMState(core_binary="echo")
+
+    def test_initial_state(self):
+        self.assertEqual(len(self.state.get_all_vms()), 0)
+        self.assertIsNone(self.state.host_info)
+
+    def test_vm_config_creation(self):
+        vm = VmConfig(
+            id="test-123",
+            name="Test VM",
+            os_type=OsType.LINUX,
+            vcpus=2,
+            memory_mb=2048,
+            disk_size_gb=20,
+            network_mode=NetworkMode.USER_NAT,
+            firmware=FirmwareType.UEFI,
+        )
+        self.assertEqual(vm.id, "test-123")
+        self.assertEqual(vm.name, "Test VM")
+        self.assertEqual(vm.status, VmStatus.STOPPED)
+
+    def test_vm_config_to_dict(self):
+        vm = VmConfig(
+            id="test-123",
+            name="Test VM",
+            os_type=OsType.LINUX,
+            vcpus=2,
+            memory_mb=2048,
+            disk_size_gb=20,
+            network_mode=NetworkMode.USER_NAT,
+            firmware=FirmwareType.UEFI,
+            identity=IdentityProfile(
+                username="testuser",
+                password="secret",
+                hostname="testvm",
+                authorized_keys=[],
+            ),
+        )
+        data = vm.to_dict()
+        self.assertEqual(data["id"], "test-123")
+        self.assertEqual(data["name"], "Test VM")
+        self.assertEqual(data["identity"]["username"], "testuser")
+
+    def test_vm_config_from_dict(self):
+        data = {
+            "id": "test-456",
+            "name": "Another VM",
+            "os_type": "windows",
+            "vcpus": 4,
+            "memory_mb": 4096,
+            "disk_size_gb": 50,
+            "network_mode": "isolated",
+            "firmware": "bios",
+            "iso_path": "/path/to/iso",
+            "identity": {
+                "username": "admin",
+                "password": "pass",
+                "hostname": "winvm",
+                "authorized_keys": ["ssh-rsa KEY"],
+            },
+            "status": "running",
+            "created_at": "2024-01-01T00:00:00Z",
+            "updated_at": "2024-01-01T00:00:00Z",
+        }
+        vm = VmConfig.from_dict(data)
+        self.assertEqual(vm.id, "test-456")
+        self.assertEqual(vm.os_type, OsType.WINDOWS)
+        self.assertEqual(vm.network_mode, NetworkMode.ISOLATED)
+        self.assertEqual(vm.firmware, FirmwareType.BIOS)
+        self.assertEqual(vm.status, VmStatus.RUNNING)
+        self.assertEqual(vm.identity.username, "admin")
 
 
 if __name__ == "__main__":

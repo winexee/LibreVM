@@ -1,3 +1,14 @@
+librevm (1.1.0-1) unstable; urgency=medium
+
+  * Release 1.1.0
+  * Add `librevm-core update` command for stopped VM hardware changes (vCPU, RAM, firmware, ISO attach/eject) and safe grow-only `qemu-img resize`
+  * Refine rectangular ESXi frame, simplified header bar, 54px icon-only rail Navigator, and live VM list above Host
+  * Add collapsible Host tree (Manage/Monitor), Settings page (Theme + Language persistence), and About page
+  * Add separate VirtualBox-style modal New VM and Edit VM Settings windows
+  * Fix Windows startup locale detection so saved/system Turkish language loads before widget creation
+
+ -- LibreVM Developers <dev@librevm.org>  Fri, 01 Jan 2027 16:40:00 +0300
+
 librevm (1.0.1-1) unstable; urgency=medium
 
   * Release 1.0.1
