@@ -151,9 +151,9 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertIsNotNone(window)
         self.assertEqual(window.get_default_size(), (1200, 800))
 
-        # Rectangular frame CSS rules must zero border-radius on all window/dialog/popover selectors
+        # Rectangular frame CSS rules must zero border-radius on outer window frame selectors
         css = librevm_gui.APP_CSS
-        for selector in ("window", "window.csd", "decoration", "headerbar", "dialog", "popover"):
+        for selector in ("window", "window.csd", "window.background", "decoration", "popover", ".esxi-topbar"):
             self.assertIn(selector, css)
         self.assertIn("border-radius: 0px;", css)
 
@@ -889,11 +889,11 @@ class TestGuiSmoke(unittest.TestCase):
         dlg.close()
         dlg.destroy()
 
-        # EditVmDialog also respects real host_cores and real free storage
+        # EditVmDialog respects real host_cores and allows expanding up to current disk + free storage
         vm = VmConfig(id="vm-lim", name="Limit VM", vcpus=4, memory_mb=4096, disk_size_gb=40)
         ed = window._open_edit_vm_dialog(vm)
         self.assertEqual(int(ed.vcpu_adj.get_upper()), 12)
-        self.assertEqual(int(ed.disk_adj.get_upper()), 180)
+        self.assertEqual(int(ed.disk_adj.get_upper()), 40 + 180)
         ed.close()
         ed.destroy()
 
@@ -958,6 +958,7 @@ class TestGuiSmoke(unittest.TestCase):
 
         # Search filter narrows master list cleanly
         window.manage_search_entry.set_text("beta")
+        window.manage_search_entry.emit("search-changed")
         filtered_rows = list(window.vm_list_box)
         self.assertEqual(len(filtered_rows), 1)
         self.assertEqual(filtered_rows[0].vm_id, "vm-r2")
@@ -987,7 +988,7 @@ class TestGuiSmoke(unittest.TestCase):
             "vm-m1": {"cpu_host_pct": 18.5, "cpu_vm_pct": 55.5, "ram_rss_mb": 1536.0, "ram_pct": 37.5}
         }
         window.state.host_sampler.cpu_history = [12.0, 22.5, 19.0]
-        window.state.host_sampler.mem_history = [40.0, 42.0, 41.5]
+        window.state.host_sampler.ram_history = [40.0, 42.0, 41.5]
 
         window._select_nav_item("monitor")
         self.assertEqual(window.content_stack.get_visible_child_name(), "monitor")

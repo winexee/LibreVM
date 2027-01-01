@@ -3997,6 +3997,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.state.add_callback(self._on_state_changed)
         self._current_detail_vm_id: Optional[str] = None
         self._selected_manage_vm_id: Optional[str] = None
+        self._rebuilding_manage_list: bool = False
         self._manage_search_query: str = ""
         self._manage_card_expanded: Dict[str, bool] = {
             "general": True,
@@ -5032,6 +5033,8 @@ class LibreVMWindow(Adw.ApplicationWindow):
     def _on_manage_vm_selected(
         self, _list_box: Gtk.ListBox, row: Optional[Gtk.ListBoxRow]
     ) -> None:
+        if self._rebuilding_manage_list:
+            return
         vm_id = getattr(row, "vm_id", None) if row is not None else None
         if vm_id != self._selected_manage_vm_id:
             self._selected_manage_vm_id = vm_id
@@ -5523,30 +5526,34 @@ class LibreVMWindow(Adw.ApplicationWindow):
         if self._selected_manage_vm_id not in valid_ids:
             self._selected_manage_vm_id = vms[0].id if vms else (all_vms[0].id if all_vms else None)
 
-        for child in list(self.vm_list_box):
-            self.vm_list_box.remove(child)
+        self._rebuilding_manage_list = True
+        try:
+            for child in list(self.vm_list_box):
+                self.vm_list_box.remove(child)
 
-        if not vms:
-            empty_text = (
-                _("No matching virtual machines.")
-                if query
-                else _("No virtual machines yet.")
-            )
-            empty_lbl = Gtk.Label(label=empty_text)
-            empty_lbl.add_css_class("dim-label")
-            empty_lbl.set_halign(Gtk.Align.CENTER)
-            empty_lbl.set_margin_top(28)
-            empty_lbl.set_margin_bottom(28)
-            self.vm_list_box.append(empty_lbl)
-        else:
-            selected_row: Optional[Gtk.ListBoxRow] = None
-            for vm in vms:
-                row = self._create_manage_vm_row(vm)
-                self.vm_list_box.append(row)
-                if vm.id == self._selected_manage_vm_id:
-                    selected_row = row
-            if selected_row is not None:
-                self.vm_list_box.select_row(selected_row)
+            if not vms:
+                empty_text = (
+                    _("No matching virtual machines.")
+                    if query
+                    else _("No virtual machines yet.")
+                )
+                empty_lbl = Gtk.Label(label=empty_text)
+                empty_lbl.add_css_class("dim-label")
+                empty_lbl.set_halign(Gtk.Align.CENTER)
+                empty_lbl.set_margin_top(28)
+                empty_lbl.set_margin_bottom(28)
+                self.vm_list_box.append(empty_lbl)
+            else:
+                selected_row: Optional[Gtk.ListBoxRow] = None
+                for vm in vms:
+                    row = self._create_manage_vm_row(vm)
+                    self.vm_list_box.append(row)
+                    if vm.id == self._selected_manage_vm_id:
+                        selected_row = row
+                if selected_row is not None:
+                    self.vm_list_box.select_row(selected_row)
+        finally:
+            self._rebuilding_manage_list = False
 
         self._render_manage_detail()
 
@@ -5701,7 +5708,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
                     cr.line_to(x, y)
             cr.stroke()
 
-        _plot_series(self.state.host_sampler.mem_history, (0.05, 0.58, 0.53, 0.85))
+        _plot_series(self.state.host_sampler.ram_history, (0.05, 0.58, 0.53, 0.85))
         _plot_series(self.state.host_sampler.cpu_history, (0.10, 0.45, 0.91, 0.95))
 
     def _update_monitor_page(self) -> None:
@@ -5722,7 +5729,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
             _("{} host cores · {} active vCPUs").format(cores, running_vcpus)
         )
 
-        host_mem_pct = self.state.host_sampler.mem_history[-1] if self.state.host_sampler.mem_history else 0.0
+        host_mem_pct = self.state.host_sampler.ram_history[-1] if self.state.host_sampler.ram_history else 0.0
         if hi and hi.total_memory_mb > 0:
             used_mb = max(0, hi.total_memory_mb - hi.available_memory_mb)
             if host_mem_pct <= 0.0:
