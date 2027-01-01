@@ -33,7 +33,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=commandline
-SetupIconFile=librevm.ico
+SetupIconFile=librevm-setup.ico
+ChangesAssociations=yes
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
 UninstallDisplayIcon={app}\librevm.exe
 
@@ -75,15 +76,30 @@ Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.tr.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\librevm.exe"; WorkingDir: "{app}"; IconFilename: "{app}\librevm.ico"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\librevm.exe"; WorkingDir: "{app}"; IconFilename: "{app}\librevm.exe"
 Name: "{group}\{#MyAppName} CLI"; Filename: "{sys}\cmd.exe"; Parameters: "/k """"{app}\librevm.cmd"" --help"""; WorkingDir: "{app}"; IconFilename: "{app}\librevm.ico"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\librevm.exe"; WorkingDir: "{app}"; IconFilename: "{app}\librevm.ico"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\librevm.exe"; WorkingDir: "{app}"; IconFilename: "{app}\librevm.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\librevm.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent unchecked
 
 [Code]
+procedure SHChangeNotify(wEventId: LongInt; uFlags: Cardinal; dwItem1: LongInt; dwItem2: LongInt);
+  external 'SHChangeNotify@shell32.dll stdcall';
+
+const
+  SHCNE_ASSOCCHANGED = $08000000;
+  SHCNF_IDLIST = $0000;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, 0, 0);
+  end;
+end;
+
 function HasGtk4Runtime(): Boolean;
 begin
   Result :=

@@ -155,6 +155,7 @@ jobs:
             "target\release\librevm-core.exe",
             "target\release\librevm.exe",
             "packaging\windows\librevm.ico",
+            "packaging\windows\librevm-setup.ico",
             "packaging\windows\wizard_logo_box.bmp",
             "packaging\windows\wizard_small_logo.bmp"
           )) {
