@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 fn default_true() -> bool {
@@ -737,5 +737,158 @@ impl VmConfig {
 
     pub fn snapshots_dir(&self, storage: &StoragePaths) -> PathBuf {
         storage.vms_dir.join(&self.id).join("snapshots")
+    }
+
+    pub fn snapshots_meta_path(&self, storage: &StoragePaths) -> PathBuf {
+        storage.vms_dir.join(&self.id).join("snapshots.json")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotNode {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    pub created_at: String,
+    pub firmware: FirmwareType,
+    pub vcpus: u32,
+    pub memory_mb: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotTreeMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_snapshot: Option<String>,
+    #[serde(default)]
+    pub nodes: Vec<SnapshotNode>,
+}
+
+impl SnapshotTreeMetadata {
+    pub fn load(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let bytes =
+            serde_json::to_vec_pretty(self).context("Failed to serialize snapshots.json")?;
+        crate::storage::atomic_write(path, &bytes).context("Failed to write snapshots.json")
+    }
+
+    pub fn record_create(&mut self, vm: &VmConfig, name: &str, description: &str) {
+        let valid_parent = self
+            .current_snapshot
+            .as_ref()
+            .filter(|p| p.as_str() != name && self.nodes.iter().any(|n| &n.name == *p))
+            .cloned();
+        self.nodes.retain(|n| n.name != name);
+        self.nodes.push(SnapshotNode {
+            name: name.to_string(),
+            parent: valid_parent,
+            description: description.trim().to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            firmware: vm.firmware.clone(),
+            vcpus: vm.vcpus,
+            memory_mb: vm.memory_mb,
+        });
+        self.current_snapshot = Some(name.to_string());
+    }
+
+    pub fn record_apply(&mut self, name: &str) {
+        self.current_snapshot = Some(name.to_string());
+    }
+
+    pub fn record_delete(&mut self, name: &str) {
+        let deleted_parent = self
+            .nodes
+            .iter()
+            .find(|n| n.name == name)
+            .and_then(|n| n.parent.clone());
+        for node in &mut self.nodes {
+            if node.parent.as_deref() == Some(name) {
+                node.parent = deleted_parent.clone();
+            }
+        }
+        self.nodes.retain(|n| n.name != name);
+        if self.current_snapshot.as_deref() == Some(name) {
+            self.current_snapshot = deleted_parent;
+        }
+    }
+
+    pub fn edit_description(&mut self, name: &str, description: &str) -> Result<()> {
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|n| n.name == name)
+            .with_context(|| format!("Snapshot '{}' not found", name))?;
+        node.description = description.trim().to_string();
+        Ok(())
+    }
+
+    /// Reconcile `snapshots.json` against the authoritative list from `qemu-img info`:
+    /// - Purge orphan metadata entries no longer present on disk (re-parenting surviving children).
+    /// - Register external snapshots created outside LibreVM as root nodes (`parent: None`).
+    /// - Clear `current_snapshot` if it no longer exists on disk.
+    ///
+    /// Returns `true` if metadata was modified.
+    pub fn reconcile_with_disk(
+        &mut self,
+        vm: &VmConfig,
+        disk_snapshots: &[(String, String)],
+    ) -> bool {
+        let mut changed = false;
+        let live_names: HashSet<&str> = disk_snapshots.iter().map(|(n, _)| n.as_str()).collect();
+
+        // Purge orphans while re-parenting surviving children
+        let orphan_names: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|n| !live_names.contains(n.name.as_str()))
+            .map(|n| n.name.clone())
+            .collect();
+        for orphan in orphan_names {
+            self.record_delete(&orphan);
+            changed = true;
+        }
+
+        // Fix dangling parent pointers (e.g. from hand-edited JSON)
+        let remaining_names: HashSet<String> = self.nodes.iter().map(|n| n.name.clone()).collect();
+        for node in &mut self.nodes {
+            if let Some(ref parent) = node.parent {
+                if !remaining_names.contains(parent) || parent == &node.name {
+                    node.parent = None;
+                    changed = true;
+                }
+            }
+        }
+
+        // Register external disk snapshots not tracked in metadata as root nodes
+        for (snap_name, snap_created) in disk_snapshots {
+            if !self.nodes.iter().any(|n| &n.name == snap_name) {
+                self.nodes.push(SnapshotNode {
+                    name: snap_name.clone(),
+                    parent: None,
+                    description: String::new(),
+                    created_at: snap_created.clone(),
+                    firmware: vm.firmware.clone(),
+                    vcpus: vm.vcpus,
+                    memory_mb: vm.memory_mb,
+                });
+                changed = true;
+            }
+        }
+
+        if let Some(ref cur) = self.current_snapshot {
+            if !live_names.contains(cur.as_str()) {
+                self.current_snapshot = None;
+                changed = true;
+            }
+        }
+
+        changed
     }
 }

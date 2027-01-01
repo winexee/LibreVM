@@ -2459,3 +2459,162 @@ fn test_clone_full_and_linked_with_dependency_guards_import_and_check_disk() {
         String::from_utf8_lossy(&del_base.stderr)
     );
 }
+
+#[test]
+fn test_annotated_branching_snapshot_tree_reparent_and_orphan_cleanup() {
+    let Ok(qemu_img) = which::which("qemu-img") else {
+        return;
+    };
+
+    let temp = TempDir::new().unwrap();
+    let storage = cli_storage(&temp);
+
+    let create_out = cli_command(&temp)
+        .args([
+            "--json",
+            "create",
+            "--name",
+            "Tree VM",
+            "--vcpus",
+            "2",
+            "--memory-mb",
+            "2048",
+            "--disk-size-gb",
+            "1",
+            "--firmware",
+            "bios",
+        ])
+        .output()
+        .unwrap();
+    assert!(create_out.status.success());
+    let vm_id = serde_json::from_slice::<serde_json::Value>(&create_out.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Create root s1 -> child s2 -> apply s1 -> branch child s3
+    for (name, desc) in [("s1", "Clean base install"), ("s2", "Installed nginx")] {
+        let out = cli_command(&temp)
+            .args([
+                "--json",
+                "snapshot",
+                "--id",
+                "Tree VM",
+                "create",
+                "--name",
+                name,
+                "--description",
+                desc,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let apply_s1 = cli_command(&temp)
+        .args([
+            "--json", "snapshot", "--id", "Tree VM", "apply", "--name", "s1",
+        ])
+        .output()
+        .unwrap();
+    assert!(apply_s1.status.success());
+
+    let create_s3 = cli_command(&temp)
+        .args([
+            "--json",
+            "snapshot",
+            "--id",
+            "Tree VM",
+            "create",
+            "--name",
+            "s3",
+            "--description",
+            "Testing postgres",
+        ])
+        .output()
+        .unwrap();
+    assert!(create_s3.status.success());
+
+    // 2. Edit description of s3
+    let edit_s3 = cli_command(&temp)
+        .args([
+            "--json",
+            "snapshot",
+            "--id",
+            "Tree VM",
+            "edit",
+            "--name",
+            "s3",
+            "--description",
+            "Postgres 16 branch",
+        ])
+        .output()
+        .unwrap();
+    assert!(edit_s3.status.success());
+
+    // 3. Inject an orphan metadata entry and an external untracked qcow2 snapshot
+    let meta_path = storage.vm_dir(&vm_id).unwrap().join("snapshots.json");
+    let mut meta = librevm_core::model::SnapshotTreeMetadata::load(&meta_path);
+    meta.nodes.push(librevm_core::model::SnapshotNode {
+        name: "ghost-orphan".to_string(),
+        parent: Some("s1".to_string()),
+        description: "should be pruned".to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        firmware: FirmwareType::BIOS,
+        vcpus: 2,
+        memory_mb: 2048,
+    });
+    meta.save(&meta_path).unwrap();
+
+    let disk_path = storage.vm_dir(&vm_id).unwrap().join("disk.qcow2");
+    let ext_status = Command::new(&qemu_img)
+        .args(["snapshot", "-c", "ext-cli", disk_path.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(ext_status.success());
+
+    // 4. List reconciles: orphan purged, ext-cli present as root, s2 & s3 parented to s1, current=s3
+    let list_out = cli_command(&temp)
+        .args(["--json", "snapshot", "--id", "Tree VM", "list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json["current_snapshot"], "s3");
+    let snaps = list_json["snapshots"].as_array().unwrap();
+    assert!(!snaps.iter().any(|s| s["name"] == "ghost-orphan"));
+    let s1 = snaps.iter().find(|s| s["name"] == "s1").unwrap();
+    let s2 = snaps.iter().find(|s| s["name"] == "s2").unwrap();
+    let s3 = snaps.iter().find(|s| s["name"] == "s3").unwrap();
+    let ext = snaps.iter().find(|s| s["name"] == "ext-cli").unwrap();
+    assert!(s1["parent"].is_null());
+    assert_eq!(s2["parent"], "s1");
+    assert_eq!(s3["parent"], "s1");
+    assert_eq!(s3["description"], "Postgres 16 branch");
+    assert_eq!(s3["is_current"], true);
+    assert!(ext["parent"].is_null());
+
+    // 5. Delete s1 -> s2 and s3 must be re-parented to null (root)
+    let del_s1 = cli_command(&temp)
+        .args([
+            "--json", "snapshot", "--id", "Tree VM", "delete", "--name", "s1",
+        ])
+        .output()
+        .unwrap();
+    assert!(del_s1.status.success());
+
+    let list2 = cli_command(&temp)
+        .args(["--json", "snapshot", "--id", "Tree VM", "list"])
+        .output()
+        .unwrap();
+    assert!(list2.status.success());
+    let list2_json: serde_json::Value = serde_json::from_slice(&list2.stdout).unwrap();
+    let snaps2 = list2_json["snapshots"].as_array().unwrap();
+    assert!(!snaps2.iter().any(|s| s["name"] == "s1"));
+    assert!(snaps2.iter().find(|s| s["name"] == "s2").unwrap()["parent"].is_null());
+    assert!(snaps2.iter().find(|s| s["name"] == "s3").unwrap()["parent"].is_null());
+}

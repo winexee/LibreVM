@@ -3,9 +3,9 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use librevm_core::{
     disk::{
-        apply_snapshot, check_disk, clone_disk_full, clone_disk_linked, create_disk,
-        create_snapshot, delete_snapshot, get_disk_info, import_disk, list_snapshots,
-        resize_disk_grow_only,
+        apply_snapshot_with_tree, check_disk, clone_disk_full, clone_disk_linked, create_disk,
+        create_snapshot_with_description, delete_snapshot_with_tree, edit_snapshot_description,
+        get_disk_info, import_disk, list_snapshot_tree, resize_disk_grow_only,
     },
     hypervisor::{
         build_qemu_args, get_vm_status, read_display_info, validate_start_prerequisites,
@@ -210,6 +210,8 @@ enum SnapshotAction {
     Create {
         #[arg(long)]
         name: String,
+        #[arg(long, default_value = "")]
+        description: String,
     },
     #[command(name = "list")]
     List,
@@ -222,6 +224,13 @@ enum SnapshotAction {
     Delete {
         #[arg(long)]
         name: String,
+    },
+    #[command(name = "edit")]
+    Edit {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        description: String,
     },
 }
 
@@ -255,24 +264,40 @@ async fn handle_snapshot(
 ) -> Result<()> {
     let disk_path: PathBuf = VmConfig::disk_path(vm, storage);
     match action {
-        SnapshotAction::Create { name } => {
-            create_snapshot(vm, storage, qemu_img, &disk_path, &name).await?;
+        SnapshotAction::Create { name, description } => {
+            create_snapshot_with_description(
+                vm,
+                storage,
+                qemu_img,
+                &disk_path,
+                &name,
+                &description,
+            )
+            .await?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
         SnapshotAction::List => {
-            let snapshots = list_snapshots(qemu_img, &disk_path)?;
+            let (current_snapshot, snapshots) =
+                list_snapshot_tree(vm, storage, qemu_img, &disk_path)?;
             println!(
                 "{}",
-                serde_json::to_string(&json!({ "snapshots": snapshots }))?
+                serde_json::to_string(&json!({
+                    "current_snapshot": current_snapshot,
+                    "snapshots": snapshots,
+                }))?
             );
         }
         SnapshotAction::Apply { name } => {
             ensure_no_dependent_clones(storage, vm, "apply snapshot on")?;
-            apply_snapshot(vm, storage, qemu_img, &disk_path, &name).await?;
+            apply_snapshot_with_tree(vm, storage, qemu_img, &disk_path, &name).await?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
         SnapshotAction::Delete { name } => {
-            delete_snapshot(vm, storage, qemu_img, &disk_path, &name).await?;
+            delete_snapshot_with_tree(vm, storage, qemu_img, &disk_path, &name).await?;
+            println!("{}", serde_json::to_string(&json!({ "success": true }))?);
+        }
+        SnapshotAction::Edit { name, description } => {
+            edit_snapshot_description(vm, storage, qemu_img, &disk_path, &name, &description)?;
             println!("{}", serde_json::to_string(&json!({ "success": true }))?);
         }
     }

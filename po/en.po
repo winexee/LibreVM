@@ -1103,3 +1103,159 @@ msgstr "Startup Log (startup.log)"
 
 msgid "{} rule(s)"
 msgstr "{} rule(s)"
+
+msgid "Active Branch"
+msgstr "Active Branch"
+
+msgid "Check Disk"
+msgstr "Check Disk"
+
+msgid "Clone"
+msgstr "Clone"
+
+msgid "Clone Type"
+msgstr "Clone Type"
+
+msgid "Clone VM (Full)"
+msgstr "Clone VM (Full)"
+
+msgid "Clone VM (Linked)"
+msgstr "Clone VM (Linked)"
+
+msgid "Clone VM: {}"
+msgstr "Clone VM: {}"
+
+msgid "Clone Virtual Machine — {}"
+msgstr "Clone Virtual Machine — {}"
+
+msgid "Cloning..."
+msgstr "Cloning..."
+
+msgid "Create New Disk"
+msgstr "Create New Disk"
+
+msgid "Create an independent full clone or a space-saving linked clone"
+msgstr "Create an independent full clone or a space-saving linked clone"
+
+msgid "Current State"
+msgstr "Current State"
+
+msgid "Description / Notes (optional)"
+msgstr "Description / Notes (optional)"
+
+msgid "Disk Integrity Check"
+msgstr "Disk Integrity Check"
+
+msgid "Disk check for '{}' found {} corruption(s) and {} leak(s)."
+msgstr "Disk check for '{}' found {} corruption(s) and {} leak(s)."
+
+msgid "Disk image for '{}' is healthy (0 corruptions, 0 leaks)."
+msgstr "Disk image for '{}' is healthy (0 corruptions, 0 leaks)."
+
+msgid "Disk integrity check failed"
+msgstr "Disk integrity check failed"
+
+msgid "Disk integrity check failed: {}"
+msgstr "Disk integrity check failed: {}"
+
+msgid "Edit Note"
+msgstr "Edit Note"
+
+msgid "Edit Snapshot Note"
+msgstr "Edit Snapshot Note"
+
+msgid "Enter a name and optional note for the snapshot:"
+msgstr "Enter a name and optional note for the snapshot:"
+
+msgid "Failed to clone VM"
+msgstr "Failed to clone VM"
+
+msgid "Failed to clone VM: {}"
+msgstr "Failed to clone VM: {}"
+
+msgid "Failed to import disk"
+msgstr "Failed to import disk"
+
+msgid "Failed to import disk: {}"
+msgstr "Failed to import disk: {}"
+
+msgid "Failed to update snapshot note"
+msgstr "Failed to update snapshot note"
+
+msgid "Failed to update snapshot note: {}"
+msgstr "Failed to update snapshot note: {}"
+
+msgid "Full Clone (Independent Copy)"
+msgstr "Full Clone (Independent Copy)"
+
+msgid "Full clone copies the entire disk into an independent qcow2 image with a fresh MAC address. Conversion runs in the background so the interface stays responsive."
+msgstr "Full clone copies the entire disk into an independent qcow2 image with a fresh MAC address. Conversion runs in the background so the interface stays responsive."
+
+msgid "Import Disk"
+msgstr "Import Disk"
+
+msgid "Import Disk Image into '{}'"
+msgstr "Import Disk Image into '{}'"
+
+msgid "Import Existing Disk (VDI / VMDK / VHDX / qcow2)"
+msgstr "Import Existing Disk (VDI / VMDK / VHDX / qcow2)"
+
+msgid "Linked"
+msgstr "Linked"
+
+msgid "Linked Clone (Shared Base Disk)"
+msgstr "Linked Clone (Shared Base Disk)"
+
+msgid "Linked clone backed by VM {}"
+msgstr "Linked clone backed by VM {}"
+
+msgid "Linked clone creates a thin qcow2 overlay pointing to the source VM's disk. The source VM cannot be deleted, resized, or rolled back while linked clones exist."
+msgstr "Linked clone creates a thin qcow2 overlay pointing to the source VM's disk. The source VM cannot be deleted, resized, or rolled back while linked clones exist."
+
+msgid "Linked clone depends on '{}' staying intact on disk."
+msgstr "Linked clone depends on '{}' staying intact on disk."
+
+msgid "New VM Name"
+msgstr "New VM Name"
+
+msgid "No notes added."
+msgstr "No notes added."
+
+msgid "Notes: {}"
+msgstr "Notes: {}"
+
+msgid "Path to VDI, VMDK, VHDX, raw, or qcow2 image"
+msgstr "Path to VDI, VMDK, VHDX, raw, or qcow2 image"
+
+msgid "Please choose a source disk image to import"
+msgstr "Please choose a source disk image to import"
+
+msgid "Please enter a name for the cloned VM."
+msgstr "Please enter a name for the cloned VM."
+
+msgid "Ready to clone virtual machine"
+msgstr "Ready to clone virtual machine"
+
+msgid "Select Disk Image to Import"
+msgstr "Select Disk Image to Import"
+
+msgid "Select a snapshot in the tree to view its notes and hardware summary."
+msgstr "Select a snapshot in the tree to view its notes and hardware summary."
+
+msgid "Shut down the source VM before cloning."
+msgstr "Shut down the source VM before cloning."
+
+msgid "Source Disk Image"
+msgstr "Source Disk Image"
+
+msgid "Source disk image does not exist: {}"
+msgstr "Source disk image does not exist: {}"
+
+msgid "The selected image will be validated and converted into a managed qcow2 disk inside the VM folder; the original file is not modified."
+msgstr "The selected image will be validated and converted into a managed qcow2 disk inside the VM folder; the original file is not modified."
+
+msgid "Update notes for snapshot '{}':"
+msgstr "Update notes for snapshot '{}':"
+
+msgid "Virtual Disk Images (VDI, VMDK, VHDX, qcow2, raw)"
+msgstr "Virtual Disk Images (VDI, VMDK, VHDX, qcow2, raw)"

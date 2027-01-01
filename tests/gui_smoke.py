@@ -1101,6 +1101,184 @@ class TestGuiSmoke(unittest.TestCase):
         self.assertFalse(icon.has_css_class("warning"))
         self.assertTrue(icon.has_css_class("error"))
 
+    def test_snapshot_branching_tree_rows_and_annotated_dialog_ui(self):
+        from librevm_gui import build_snapshot_tree_rows
+
+        snaps = [
+            {
+                "id": "1",
+                "name": "base",
+                "parent": None,
+                "description": "Fresh install",
+                "created_at": "2027-01-01 10:00:00",
+                "vcpus": 2,
+                "memory_mb": 2048,
+                "firmware": "uefi",
+                "is_current": False,
+            },
+            {
+                "id": "2",
+                "name": "branch-a",
+                "parent": "base",
+                "description": "App v1",
+                "created_at": "2027-01-01 11:00:00",
+                "vcpus": 2,
+                "memory_mb": 2048,
+                "firmware": "uefi",
+                "is_current": False,
+            },
+            {
+                "id": "3",
+                "name": "branch-b",
+                "parent": "base",
+                "description": "Experimental kernel",
+                "created_at": "2027-01-01 12:00:00",
+                "vcpus": 4,
+                "memory_mb": 4096,
+                "firmware": "uefi",
+                "is_current": True,
+            },
+        ]
+        tree_rows = build_snapshot_tree_rows(snaps)
+        self.assertEqual(len(tree_rows), 4)
+        self.assertEqual(tree_rows[0]["snap"]["name"], "base")
+        self.assertEqual(tree_rows[1]["snap"]["name"], "branch-a")
+        self.assertIn("├─ ", tree_rows[1]["prefix"])
+        self.assertEqual(tree_rows[2]["snap"]["name"], "branch-b")
+        self.assertIn("└─ ", tree_rows[2]["prefix"])
+        self.assertEqual(tree_rows[3]["kind"], "current_state")
+        self.assertIn("└─ ", tree_rows[3]["prefix"])
+
+        window = self._create_window()
+        vm = VmConfig(id="vm-tree", name="Tree VM", status=VmStatus.STOPPED)
+        box = window._build_snapshot_dialog_content(vm)
+        window._populate_snapshot_list(snaps, box)
+
+        rows = list(window.snapshot_list_box)
+        self.assertEqual(len(rows), 4)
+        all_texts = _collect_label_texts(window.snapshot_list_box)
+        self.assertIn("Active Branch", all_texts)
+        self.assertIn("Current State", all_texts)
+
+        # Selecting branch-b shows notes and hardware summary and enables Edit Note
+        window.snapshot_list_box.select_row(rows[2])
+        self.assertTrue(box.edit_note_btn.get_sensitive())
+        detail_txt = box.detail_label.get_text()
+        self.assertIn("branch-b", detail_txt)
+        self.assertIn("Experimental kernel", detail_txt)
+        self.assertIn("4 vCPU", detail_txt)
+
+    def test_clone_vm_dialog_full_linked_and_running_guard(self):
+        from librevm_gui import CloneVmDialog
+
+        window = self._create_window()
+        stopped_vm = VmConfig(id="vm-src", name="Ubuntu Base", status=VmStatus.STOPPED)
+        dlg = CloneVmDialog(window, stopped_vm)
+        try:
+            self.assertTrue(dlg.clone_btn.get_sensitive())
+            self.assertTrue(dlg.full_btn.get_active())
+
+            # Toggle to Linked Clone -> warning shown, still valid
+            dlg.linked_btn.set_active(True)
+            self.assertTrue(dlg.clone_btn.get_sensitive())
+            banner_texts = _collect_label_texts(dlg.validation_banner)
+            self.assertTrue(any("Ubuntu Base" in t for t in banner_texts))
+
+            # Empty name blocks cloning
+            dlg.name_entry.set_text("   ")
+            self.assertFalse(dlg.clone_btn.get_sensitive())
+
+            # Valid name invokes state.clone_vm with linked=True
+            dlg.name_entry.set_text("Ubuntu Linked")
+            self.assertTrue(dlg.clone_btn.get_sensitive())
+            with patch.object(window.state, "clone_vm") as mock_clone:
+                dlg._on_clone_clicked(dlg.clone_btn)
+                mock_clone.assert_called_once()
+                args, kwargs = mock_clone.call_args
+                self.assertEqual(args[0], "vm-src")
+                self.assertEqual(args[1], "Ubuntu Linked")
+                self.assertTrue(kwargs.get("linked"))
+        finally:
+            dlg.close()
+            dlg.destroy()
+
+        # Running source VM blocks cloning
+        running_vm = VmConfig(id="vm-run", name="Running VM", status=VmStatus.RUNNING)
+        dlg_run = CloneVmDialog(window, running_vm)
+        try:
+            self.assertFalse(dlg_run.clone_btn.get_sensitive())
+        finally:
+            dlg_run.close()
+            dlg_run.destroy()
+
+    def test_storage_page_actual_virtual_size_linked_badge_and_actions(self):
+        window = self._create_window()
+        base_vm = VmConfig(id="vm-base", name="Base VM", disk_size_gb=30, status=VmStatus.STOPPED)
+        linked_vm = VmConfig(
+            id="vm-linked",
+            name="Linked VM",
+            disk_size_gb=30,
+            backing_vm_id="vm-base",
+            status=VmStatus.STOPPED,
+        )
+        window.state.vms = {base_vm.id: base_vm, linked_vm.id: linked_vm}
+        window.state.vm_disk_info = {
+            "vm-linked": {
+                "actual_size_bytes": 512 * 1024 * 1024,
+                "virtual_size_bytes": 30 * 1024 * 1024 * 1024,
+            }
+        }
+        window._update_storage_page()
+
+        texts = _collect_label_texts(window.storage_vm_list_box)
+        self.assertIn("Linked", texts)
+        self.assertTrue(any("0.5 GB / 30.0 GB" in t for t in texts))
+
+        btn_labels = [
+            b.get_label()
+            for b in _collect_buttons(window.storage_vm_list_box)
+            if b.get_label()
+        ]
+        self.assertIn("Check Disk", btn_labels)
+        self.assertIn("Import Disk", btn_labels)
+        self.assertIn("Clone", btn_labels)
+
+    def test_new_vm_dialog_import_existing_disk_mode_validation(self):
+        from librevm_gui import NewVmDialog
+
+        window = self._create_window()
+        dlg = NewVmDialog(window)
+        try:
+            dlg.name_entry.set_text("Imported Box")
+            dlg.disk_mode_import_btn.set_active(True)
+            self.assertTrue(dlg.import_disk_box.get_visible())
+            self.assertFalse(dlg.new_disk_box.get_visible())
+            # Empty path -> blocked
+            self.assertFalse(dlg.create_btn.get_sensitive())
+
+            # Non-existent path -> blocked
+            dlg.import_disk_entry.set_text("/nonexistent/image.vdi")
+            self.assertFalse(dlg.create_btn.get_sensitive())
+
+            # Existing file -> valid and passed to create_vm
+            with tempfile.NamedTemporaryFile(suffix=".vdi", delete=False) as tf:
+                tmp_path = tf.name
+            try:
+                dlg.import_disk_entry.set_text(tmp_path)
+                self.assertTrue(dlg.create_btn.get_sensitive())
+                with patch.object(window.state, "create_vm") as mock_create:
+                    dlg._on_create_clicked(dlg.create_btn)
+                    mock_create.assert_called_once()
+                    self.assertEqual(mock_create.call_args.kwargs.get("import_disk"), tmp_path)
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        finally:
+            dlg.close()
+            dlg.destroy()
+
 
 @unittest.skipUnless(STATE_AVAILABLE, "librevm_state not available")
 class TestStateManagement(unittest.TestCase):

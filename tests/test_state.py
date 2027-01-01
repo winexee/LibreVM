@@ -1095,6 +1095,178 @@ class TestLibreVMStateSubprocess(unittest.TestCase):
         self.assertEqual(fail_task.task, "Update VM")
         self.assertEqual(fail_task.status, "failed")
 
+    def test_clone_vm_full_and_linked_and_backing_vm_id_roundtrip(self):
+        vm = VmConfig.from_dict(
+            {
+                "id": "vm-clone-1",
+                "name": "Clone Linked",
+                "backing_vm_id": "vm-base-1",
+            }
+        )
+        self.assertEqual(vm.backing_vm_id, "vm-base-1")
+        self.assertEqual(vm.to_dict()["backing_vm_id"], "vm-base-1")
+
+        self.state.vms = {
+            "vm-base-1": VmConfig(id="vm-base-1", name="Base Box", status=VmStatus.STOPPED)
+        }
+
+        with patch("librevm_state.subprocess.run") as mock_run:
+            # Full clone
+            mock_run.return_value = _make_completed_process(
+                stdout=json.dumps(
+                    {
+                        "id": "vm-full-1",
+                        "linked": False,
+                        "vm": {"id": "vm-full-1", "name": "Full Copy", "status": "stopped"},
+                    }
+                )
+            )
+            done = threading.Event()
+            res = {}
+
+            def on_full(new_id, err):
+                res["id"] = new_id
+                res["err"] = err
+                done.set()
+
+            self.state.clone_vm("vm-base-1", "Full Copy", linked=False, callback=on_full)
+            self.assertTrue(done.wait(timeout=3.0))
+            self.assertEqual(res["id"], "vm-full-1")
+            self.assertIsNone(res["err"])
+            cmd = mock_run.call_args.args[0]
+            self.assertIn("clone", cmd)
+            self.assertNotIn("--linked", cmd)
+            self.assertIn("vm-full-1", self.state.vms)
+
+            # Linked clone
+            mock_run.return_value = _make_completed_process(
+                stdout=json.dumps(
+                    {
+                        "success": True,
+                        "linked": True,
+                        "vm": {
+                            "id": "vm-linked-1",
+                            "name": "Linked Copy",
+                            "backing_vm_id": "vm-base-1",
+                            "status": "stopped",
+                        },
+                    }
+                )
+            )
+            done.clear()
+            self.state.clone_vm("vm-base-1", "Linked Copy", linked=True, callback=on_full)
+            self.assertTrue(done.wait(timeout=3.0))
+            self.assertEqual(res["id"], "vm-linked-1")
+            self.assertIn("--linked", mock_run.call_args.args[0])
+            self.assertEqual(self.state.vms["vm-linked-1"].backing_vm_id, "vm-base-1")
+
+        task_names = [t.task for t in self.state.get_recent_tasks()]
+        self.assertIn("Clone VM (Full)", task_names)
+        self.assertIn("Clone VM (Linked)", task_names)
+
+    def test_import_disk_check_disk_and_create_vm_import_disk(self):
+        self.state.vms = {
+            "vm-1": VmConfig(id="vm-1", name="Disk Box", status=VmStatus.STOPPED)
+        }
+        with patch("librevm_state.subprocess.run") as mock_run, patch.object(
+            self.state, "refresh_vms"
+        ):
+            mock_run.return_value = _make_completed_process(stdout=json.dumps({"id": "vm-imp"}))
+            self.state.create_vm(name="Imported VM", import_disk="/tmp/source.vdi")
+            cmd = mock_run.call_args.args[0]
+            self.assertIn("--import-disk", cmd)
+            self.assertEqual(cmd[cmd.index("--import-disk") + 1], "/tmp/source.vdi")
+
+            # import_disk on existing VM
+            mock_run.return_value = _make_completed_process(
+                stdout=json.dumps(
+                    {
+                        "success": True,
+                        "vm": {"id": "vm-1", "name": "Disk Box", "disk_size_gb": 40},
+                        "disk": {
+                            "actual_size_bytes": 1073741824,
+                            "virtual_size_bytes": 42949672960,
+                        },
+                    }
+                )
+            )
+            done = threading.Event()
+            imp_ok = {}
+
+            def on_imp(ok, err):
+                imp_ok["ok"] = ok
+                imp_ok["err"] = err
+                done.set()
+
+            self.state.import_disk("vm-1", "/tmp/disk.vmdk", callback=on_imp)
+            self.assertTrue(done.wait(timeout=3.0))
+            self.assertTrue(imp_ok["ok"])
+            self.assertEqual(self.state.vms["vm-1"].disk_size_gb, 40)
+            self.assertEqual(self.state.vm_disk_info["vm-1"]["actual_size_bytes"], 1073741824)
+            self.assertIn("import-disk", mock_run.call_args.args[0])
+
+            # check_disk
+            mock_run.return_value = _make_completed_process(
+                stdout=json.dumps(
+                    {
+                        "success": True,
+                        "check": {"clean": True, "corruptions": 0, "leaks": 0},
+                    }
+                )
+            )
+            done.clear()
+            chk_res = {}
+
+            def on_chk(data, err):
+                chk_res["data"] = data
+                chk_res["err"] = err
+                done.set()
+
+            self.state.check_disk("vm-1", callback=on_chk)
+            self.assertTrue(done.wait(timeout=3.0))
+            self.assertTrue(chk_res["data"]["clean"])
+            self.assertIsNone(chk_res["err"])
+            self.assertIn("check-disk", mock_run.call_args.args[0])
+
+        task_names = [t.task for t in self.state.get_recent_tasks()]
+        self.assertIn("Import Disk", task_names)
+        self.assertIn("Check Disk", task_names)
+
+    def test_snapshot_create_with_description_and_edit_note(self):
+        self.state.vms = {
+            "vm-1": VmConfig(id="vm-1", name="Snap Box", status=VmStatus.STOPPED)
+        }
+        with patch("librevm_state.subprocess.run") as mock_run:
+            mock_run.return_value = _make_completed_process(stdout=json.dumps({"success": True}))
+            done = threading.Event()
+            self.state.create_snapshot(
+                "vm-1",
+                "pre-upgrade",
+                description="Clean OS baseline",
+                callback=lambda ok, err: done.set(),
+            )
+            self.assertTrue(done.wait(timeout=3.0))
+            create_cmd = mock_run.call_args.args[0]
+            self.assertIn("--description", create_cmd)
+            self.assertEqual(create_cmd[create_cmd.index("--description") + 1], "Clean OS baseline")
+
+            done.clear()
+            self.state.edit_snapshot(
+                "vm-1",
+                "pre-upgrade",
+                "Updated note",
+                callback=lambda ok, err: done.set(),
+            )
+            self.assertTrue(done.wait(timeout=3.0))
+            edit_cmd = mock_run.call_args.args[0]
+            self.assertIn("edit", edit_cmd)
+            self.assertIn("--description", edit_cmd)
+            self.assertEqual(edit_cmd[edit_cmd.index("--description") + 1], "Updated note")
+
+        task_names = [t.task for t in self.state.get_recent_tasks()]
+        self.assertIn("Create Snapshot", task_names)
+        self.assertIn("Edit Snapshot Note", task_names)
+
 
 @unittest.skipUnless(STATE_AVAILABLE, "librevm_state not available")
 class TestSettingsAndStartupLocale(unittest.TestCase):

@@ -1646,6 +1646,23 @@ class NewVmDialog(Gtk.Window):
         box.set_margin_start(20)
         box.set_margin_end(20)
 
+        # Disk Mode Selector: Create New vs Import Existing Disk Image
+        mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.disk_mode_new_btn = Gtk.ToggleButton(label=_("Create New Disk"))
+        self.disk_mode_new_btn.add_css_class("esxi-segment-btn")
+        self.disk_mode_new_btn.set_active(True)
+        self.disk_mode_import_btn = Gtk.ToggleButton(
+            label=_("Import Existing Disk (VDI / VMDK / VHDX / qcow2)")
+        )
+        self.disk_mode_import_btn.add_css_class("esxi-segment-btn")
+        self.disk_mode_import_btn.set_group(self.disk_mode_new_btn)
+        self.disk_mode_new_btn.connect("toggled", lambda _: self._on_disk_mode_toggled())
+        self.disk_mode_import_btn.connect("toggled", lambda _: self._on_disk_mode_toggled())
+        mode_row.append(self.disk_mode_new_btn)
+        mode_row.append(self.disk_mode_import_btn)
+        box.append(mode_row)
+
+        self.new_disk_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         disk_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         disk_title = Gtk.Label(label=_("Virtual Hard Disk Size (GB)"))
         disk_title.add_css_class("esxi-metric-title")
@@ -1657,7 +1674,7 @@ class NewVmDialog(Gtk.Window):
         self.disk_summary_label.add_css_class("esxi-metric-value")
         self.disk_summary_label.add_css_class("monospace")
         disk_header.append(self.disk_summary_label)
-        box.append(disk_header)
+        self.new_disk_box.append(disk_header)
 
         disk_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.disk_adj = Gtk.Adjustment(value=25, lower=1, upper=2048, step_increment=1, page_increment=10)
@@ -1670,9 +1687,45 @@ class NewVmDialog(Gtk.Window):
         self.disk_spin = Gtk.SpinButton(adjustment=self.disk_adj, climb_rate=5, digits=0)
         self.disk_spin.set_size_request(100, -1)
         disk_controls.append(self.disk_spin)
-        box.append(disk_controls)
+        self.new_disk_box.append(disk_controls)
+        box.append(self.new_disk_box)
 
         self.disk_adj.connect("value-changed", self._on_disk_changed)
+
+        # Import Disk Section (shown when Import Existing Disk is active)
+        self.import_disk_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        imp_lbl = Gtk.Label(label=_("Source Disk Image"))
+        imp_lbl.add_css_class("esxi-metric-title")
+        imp_lbl.set_halign(Gtk.Align.START)
+        self.import_disk_box.append(imp_lbl)
+
+        imp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.import_disk_entry = Gtk.Entry()
+        self.import_disk_entry.set_hexpand(True)
+        self.import_disk_entry.set_placeholder_text(
+            _("Path to VDI, VMDK, VHDX, raw, or qcow2 image")
+        )
+        self.import_disk_entry.connect("changed", lambda _: self._validate())
+        imp_row.append(self.import_disk_entry)
+
+        imp_browse_btn = Gtk.Button(label=_("Browse"))
+        imp_browse_btn.add_css_class("esxi-toolbar-btn")
+        imp_browse_btn.connect("clicked", self._on_import_disk_browse)
+        imp_row.append(imp_browse_btn)
+        self.import_disk_box.append(imp_row)
+
+        imp_hint = Gtk.Label(
+            label=_(
+                "The selected image will be validated and converted into a managed qcow2 disk "
+                "inside the VM folder; the original file is not modified."
+            )
+        )
+        imp_hint.add_css_class("dim-label")
+        imp_hint.set_halign(Gtk.Align.START)
+        imp_hint.set_wrap(True)
+        self.import_disk_box.append(imp_hint)
+        self.import_disk_box.set_visible(False)
+        box.append(self.import_disk_box)
 
         free_gb_display = (
             self._host_free_gb
@@ -1900,6 +1953,35 @@ class NewVmDialog(Gtk.Window):
         self.disk_summary_label.set_text(f"{disk_gb} GB (qcow2)")
         self._validate()
 
+    def _on_disk_mode_toggled(self) -> None:
+        importing = self.disk_mode_import_btn.get_active()
+        self.new_disk_box.set_visible(not importing)
+        self.import_disk_box.set_visible(importing)
+        self._validate()
+
+    def _on_import_disk_browse(self, _button: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog.new()
+        dialog.set_title(_("Select Disk Image to Import"))
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        disk_filter = Gtk.FileFilter.new()
+        disk_filter.set_name(_("Virtual Disk Images (VDI, VMDK, VHDX, qcow2, raw)"))
+        for pat in ("*.vdi", "*.vmdk", "*.vhdx", "*.qcow2", "*.raw", "*.img"):
+            disk_filter.add_pattern(pat)
+            disk_filter.add_pattern(pat.upper())
+        filters.append(disk_filter)
+        dialog.set_filters(filters)
+        dialog.open(self, None, self._on_import_disk_selected)
+
+    def _on_import_disk_selected(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+        try:
+            file = dialog.open_finish(result)
+            if file:
+                path = file.get_path()
+                if path:
+                    self.import_disk_entry.set_text(path)
+        except GLib.Error:
+            pass
+
     def _on_iso_browse(self, _button: Gtk.Button) -> None:
         dialog = Gtk.FileDialog.new()
         dialog.set_title(_("Select ISO Image"))
@@ -1933,6 +2015,13 @@ class NewVmDialog(Gtk.Window):
         iso_path = self.iso_entry.get_text().strip()
         if iso_path and not Path(iso_path).is_file():
             errors.append(_("ISO file does not exist: {}").format(iso_path))
+
+        if hasattr(self, "disk_mode_import_btn") and self.disk_mode_import_btn.get_active():
+            import_path = self.import_disk_entry.get_text().strip()
+            if not import_path:
+                errors.append(_("Please choose a source disk image to import"))
+            elif not Path(import_path).is_file():
+                errors.append(_("Source disk image does not exist: {}").format(import_path))
 
         profile = self._selected_profile()
         firmware = FirmwareType.UEFI if self.firmware_dropdown.get_selected() == 0 else FirmwareType.BIOS
@@ -2021,6 +2110,12 @@ class NewVmDialog(Gtk.Window):
                 msg = _("Failed to create VM: {}").format(error) if error else _("Failed to create VM")
                 self.validation_banner.set_issues([msg], [], "")
 
+        import_disk_arg = (
+            self.import_disk_entry.get_text().strip() or None
+            if hasattr(self, "disk_mode_import_btn") and self.disk_mode_import_btn.get_active()
+            else None
+        )
+
         self.parent_window.state.create_vm(
             name=self.name_entry.get_text().strip(),
             os_type=os_type,
@@ -2030,6 +2125,7 @@ class NewVmDialog(Gtk.Window):
             disk_size_gb=int(self.disk_adj.get_value()),
             network_mode=network_mode,
             firmware=firmware,
+            import_disk=import_disk_arg,
             iso_path=self.iso_entry.get_text().strip() or None,
             username=self.username_entry.get_text().strip() or "user",
             password=self.password_entry.get_text() if os_type == OsType.LINUX else "",
@@ -2515,6 +2611,35 @@ class EditVmDialog(Gtk.Window):
         self.save_btn.set_sensitive(valid)
         return valid
 
+    def _on_disk_mode_toggled(self) -> None:
+        importing = self.disk_mode_import_btn.get_active()
+        self.new_disk_box.set_visible(not importing)
+        self.import_disk_box.set_visible(importing)
+        self._validate()
+
+    def _on_import_disk_browse(self, _button: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog.new()
+        dialog.set_title(_("Select Disk Image to Import"))
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        disk_filter = Gtk.FileFilter.new()
+        disk_filter.set_name(_("Virtual Disk Images (VDI, VMDK, VHDX, qcow2, raw)"))
+        for pat in ("*.vdi", "*.vmdk", "*.vhdx", "*.qcow2", "*.raw", "*.img"):
+            disk_filter.add_pattern(pat)
+            disk_filter.add_pattern(pat.upper())
+        filters.append(disk_filter)
+        dialog.set_filters(filters)
+        dialog.open(self, None, self._on_import_disk_selected)
+
+    def _on_import_disk_selected(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+        try:
+            file = dialog.open_finish(result)
+            if file:
+                path = file.get_path()
+                if path:
+                    self.import_disk_entry.set_text(path)
+        except GLib.Error:
+            pass
+
     def _on_iso_browse(self, _button: Gtk.Button) -> None:
         dialog = Gtk.FileDialog.new()
         dialog.set_title(_("Select ISO Image"))
@@ -2984,6 +3109,235 @@ class NetworkEditDialog(Gtk.Window):
 
 
 # ------------------------------------------------------------------
+# Modal Window: Clone Virtual Machine (Full / Linked)
+# ------------------------------------------------------------------
+
+class CloneVmDialog(Gtk.Window):
+    """Modal dialog for creating a Full or Linked clone of a stopped VM."""
+
+    def __init__(self, parent: "LibreVMWindow", vm: VmConfig):
+        super().__init__(transient_for=parent, modal=True)
+        self.parent_window = parent
+        self.vm = vm
+        self._is_cloneable = vm.status == VmStatus.STOPPED
+
+        self.set_title(_("Clone Virtual Machine — {}").format(vm.name))
+        self.set_default_size(520, 380)
+        self.set_resizable(True)
+        if parent.has_css_class("librevm-dark"):
+            self.add_css_class("librevm-dark")
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_child(root)
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        header.add_css_class("librevm-modal-header")
+        icon = Gtk.Image.new_from_icon_name("edit-copy-symbolic")
+        icon.set_pixel_size(24)
+        header.append(icon)
+
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        title_box.set_hexpand(True)
+        title_lbl = Gtk.Label(label=_("Clone VM: {}").format(vm.name))
+        title_lbl.add_css_class("librevm-modal-title")
+        title_lbl.set_halign(Gtk.Align.START)
+        sub_lbl = Gtk.Label(
+            label=_("Create an independent full clone or a space-saving linked clone")
+        )
+        sub_lbl.add_css_class("librevm-modal-subtitle")
+        sub_lbl.set_halign(Gtk.Align.START)
+        title_box.append(title_lbl)
+        title_box.append(sub_lbl)
+        header.append(title_box)
+        root.append(header)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        body.set_margin_top(16)
+        body.set_margin_bottom(16)
+        body.set_margin_start(18)
+        body.set_margin_end(18)
+        body.set_vexpand(True)
+
+        name_lbl = Gtk.Label(label=_("New VM Name"))
+        name_lbl.add_css_class("esxi-metric-title")
+        name_lbl.set_halign(Gtk.Align.START)
+        body.append(name_lbl)
+
+        self.name_entry = Gtk.Entry()
+        self.name_entry.set_text(f"{vm.name} Clone")
+        self.name_entry.connect("changed", lambda _: self._validate())
+        body.append(self.name_entry)
+
+        type_lbl = Gtk.Label(label=_("Clone Type"))
+        type_lbl.add_css_class("esxi-metric-title")
+        type_lbl.set_halign(Gtk.Align.START)
+        body.append(type_lbl)
+
+        mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.full_btn = Gtk.ToggleButton(label=_("Full Clone (Independent Copy)"))
+        self.full_btn.add_css_class("esxi-segment-btn")
+        self.full_btn.set_active(True)
+        self.linked_btn = Gtk.ToggleButton(label=_("Linked Clone (Shared Base Disk)"))
+        self.linked_btn.add_css_class("esxi-segment-btn")
+        self.linked_btn.set_group(self.full_btn)
+        self.full_btn.connect("toggled", lambda _: self._on_type_changed())
+        self.linked_btn.connect("toggled", lambda _: self._on_type_changed())
+        mode_row.append(self.full_btn)
+        mode_row.append(self.linked_btn)
+        body.append(mode_row)
+
+        self.type_note_label = Gtk.Label(label="")
+        self.type_note_label.add_css_class("librevm-info-banner")
+        self.type_note_label.set_halign(Gtk.Align.FILL)
+        self.type_note_label.set_xalign(0.0)
+        self.type_note_label.set_wrap(True)
+        body.append(self.type_note_label)
+
+        root.append(body)
+
+        self.validation_banner = ValidationBanner()
+        root.append(self.validation_banner)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        footer.add_css_class("librevm-modal-footer")
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        footer.append(spacer)
+
+        self.cancel_btn = Gtk.Button(label=_("Cancel"))
+        self.cancel_btn.add_css_class("esxi-toolbar-btn")
+        self.cancel_btn.connect("clicked", lambda _: self.close())
+        footer.append(self.cancel_btn)
+
+        self.clone_btn = Gtk.Button(label=_("Clone"))
+        self.clone_btn.add_css_class("esxi-primary-btn")
+        self.clone_btn.connect("clicked", self._on_clone_clicked)
+        footer.append(self.clone_btn)
+        root.append(footer)
+
+        self._on_type_changed()
+
+    def _on_type_changed(self) -> None:
+        if self.linked_btn.get_active():
+            self.type_note_label.set_text(
+                _(
+                    "Linked clone creates a thin qcow2 overlay pointing to the source VM's disk. "
+                    "The source VM cannot be deleted, resized, or rolled back while linked clones exist."
+                )
+            )
+        else:
+            self.type_note_label.set_text(
+                _(
+                    "Full clone copies the entire disk into an independent qcow2 image with a fresh MAC address. "
+                    "Conversion runs in the background so the interface stays responsive."
+                )
+            )
+        self._validate()
+
+    def _validate(self) -> bool:
+        errors: List[str] = []
+        warnings: List[str] = []
+        if not self._is_cloneable:
+            errors.append(_("Shut down the source VM before cloning."))
+        if not self.name_entry.get_text().strip():
+            errors.append(_("Please enter a name for the cloned VM."))
+        if self.linked_btn.get_active():
+            warnings.append(
+                _("Linked clone depends on '{}' staying intact on disk.").format(self.vm.name)
+            )
+        self.validation_banner.set_issues(
+            errors=errors,
+            warnings=warnings,
+            ok_text=_("Ready to clone virtual machine"),
+        )
+        valid = len(errors) == 0
+        self.clone_btn.set_sensitive(valid)
+        return valid
+
+    def _on_clone_clicked(self, _btn: Gtk.Button) -> None:
+        if not self._validate():
+            return
+        new_name = self.name_entry.get_text().strip()
+        linked = bool(self.linked_btn.get_active())
+
+        self.clone_btn.set_sensitive(False)
+        self.clone_btn.set_label(_("Cloning..."))
+
+        def on_done(new_id: Optional[str], error: Optional[str]) -> None:
+            if new_id:
+                self.parent_window._update_ui()
+                self.close()
+            else:
+                self.clone_btn.set_sensitive(True)
+                self.clone_btn.set_label(_("Clone"))
+                msg = _("Failed to clone VM: {}").format(error) if error else _("Failed to clone VM")
+                self.validation_banner.set_issues([msg], [], "")
+
+        self.parent_window.state.clone_vm(
+            self.vm.id, new_name, linked=linked, callback=on_done
+        )
+
+
+def build_snapshot_tree_rows(snapshots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Build deterministic depth-first display rows with box-drawing prefixes and Current State."""
+    by_name: Dict[str, Dict[str, Any]] = {
+        str(s.get("name", "")): s for s in snapshots if s.get("name")
+    }
+    children: Dict[Optional[str], List[Dict[str, Any]]] = {}
+    for snap in snapshots:
+        name = str(snap.get("name", ""))
+        if not name:
+            continue
+        parent = snap.get("parent")
+        if parent not in by_name or parent == name:
+            parent = None
+        children.setdefault(parent, []).append(snap)
+
+    rows: List[Dict[str, Any]] = []
+
+    def visit(parent_key: Optional[str], prefix: str, depth: int) -> None:
+        siblings = children.get(parent_key, [])
+        for idx, snap in enumerate(siblings):
+            is_last = idx == len(siblings) - 1
+            branch = "" if depth == 0 else ("└─ " if is_last else "├─ ")
+            child_prefix = "" if depth == 0 else (prefix + ("   " if is_last else "│  "))
+            rows.append(
+                {
+                    "kind": "snapshot",
+                    "prefix": f"{prefix}{branch}",
+                    "depth": depth,
+                    "snap": snap,
+                }
+            )
+            name = str(snap.get("name", ""))
+            has_kids = bool(children.get(name))
+            if snap.get("is_current"):
+                cur_branch = "├─ " if has_kids else "└─ "
+                rows.append(
+                    {
+                        "kind": "current_state",
+                        "prefix": f"{child_prefix}{cur_branch}",
+                        "depth": depth + 1,
+                        "snap": snap,
+                    }
+                )
+            visit(name, child_prefix, depth + 1)
+
+    visit(None, "", 0)
+    return rows
+
+
+def _format_bytes_gb(num_bytes: Optional[int]) -> str:
+    if num_bytes is None or num_bytes < 0:
+        return "—"
+    gb = num_bytes / (1024.0 * 1024.0 * 1024.0)
+    if gb >= 0.1:
+        return f"{gb:.1f} GB"
+    mb = num_bytes / (1024.0 * 1024.0)
+    return f"{mb:.1f} MB"
+
+
+# ------------------------------------------------------------------
 # Main Application Window
 # ------------------------------------------------------------------
 
@@ -3015,6 +3369,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._active_create_dialog: Optional[NewVmDialog] = None
         self._active_edit_dialog: Optional[EditVmDialog] = None
         self._active_network_dialog: Optional[NetworkEditDialog] = None
+        self._active_clone_dialog: Optional[CloneVmDialog] = None
         self._log_source_ids: List[str] = ["startup", "tasks"]
         self._updating_settings_controls: bool = False
         self._style_manager = Adw.StyleManager.get_default()
@@ -3097,6 +3452,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
             self._active_create_dialog,
             self._active_edit_dialog,
             self._active_network_dialog,
+            self._active_clone_dialog,
         ]
         for target in targets:
             if target is None:
@@ -3145,6 +3501,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
             self._active_create_dialog,
             self._active_edit_dialog,
             self._active_network_dialog,
+            self._active_clone_dialog,
         ):
             if dlg is not None:
                 try:
@@ -3155,6 +3512,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._active_create_dialog = None
         self._active_edit_dialog = None
         self._active_network_dialog = None
+        self._active_clone_dialog = None
         return False
 
     def _on_periodic_refresh(self) -> bool:
@@ -3675,6 +4033,12 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.action_edit_btn.connect("clicked", self._on_action_edit)
         popover_box.append(self.action_edit_btn)
 
+        self.action_clone_btn = Gtk.Button(label=_("Clone"))
+        self.action_clone_btn.add_css_class("flat")
+        self.action_clone_btn.set_halign(Gtk.Align.FILL)
+        self.action_clone_btn.connect("clicked", self._on_action_clone)
+        popover_box.append(self.action_clone_btn)
+
         self.action_snapshots_btn = Gtk.Button(label=_("Snapshots"))
         self.action_snapshots_btn.add_css_class("flat")
         self.action_snapshots_btn.set_halign(Gtk.Align.FILL)
@@ -4037,6 +4401,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.action_force_stop_btn.set_sensitive(has_active)
         self.action_console_btn.set_sensitive(has_active)
         self.action_edit_btn.set_sensitive(has_any)
+        self.action_clone_btn.set_sensitive(has_any and not has_active)
         self.action_snapshots_btn.set_sensitive(has_any)
         self.action_details_btn.set_sensitive(has_any)
         self.action_delete_btn.set_sensitive(has_any and not has_active)
@@ -4958,19 +5323,39 @@ class LibreVMWindow(Adw.ApplicationWindow):
             return
 
         for vm in vms:
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row.vm_id = vm.id
             row.add_css_class("esxi-table-row")
 
+            name_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            name_box.set_size_request(190, -1)
             name = Gtk.Label(label=vm.name)
             name.add_css_class("esxi-vm-name")
-            name.set_size_request(180, -1)
             name.set_halign(Gtk.Align.START)
-            row.append(name)
+            name.set_ellipsize(3)
+            name_box.append(name)
 
-            disk = Gtk.Label(label=f"{vm.disk_size_gb} GB")
-            disk.set_size_request(80, -1)
-            disk.set_halign(Gtk.Align.START)
-            row.append(disk)
+            if vm.backing_vm_id:
+                linked_badge = Gtk.Label(label=_("Linked"))
+                linked_badge.add_css_class("esxi-badge")
+                linked_badge.set_tooltip_text(
+                    _("Linked clone backed by VM {}").format(vm.backing_vm_id[:8])
+                )
+                name_box.append(linked_badge)
+            row.append(name_box)
+
+            disk_cache = self.state.vm_disk_info.get(vm.id) or {}
+            actual_bytes = disk_cache.get("actual_size_bytes", disk_cache.get("actual_size"))
+            virtual_bytes = disk_cache.get("virtual_size_bytes", disk_cache.get("virtual_size"))
+            if actual_bytes is not None and virtual_bytes is not None:
+                size_text = f"{_format_bytes_gb(int(actual_bytes))} / {_format_bytes_gb(int(virtual_bytes))}"
+            else:
+                size_text = f"— / {vm.disk_size_gb} GB"
+            disk_lbl = Gtk.Label(label=size_text)
+            disk_lbl.add_css_class("monospace")
+            disk_lbl.set_size_request(145, -1)
+            disk_lbl.set_halign(Gtk.Align.START)
+            row.append(disk_lbl)
 
             iso = Gtk.Label(label=vm.iso_path or _("No ISO attached"))
             iso.add_css_class("dim-label")
@@ -4980,10 +5365,115 @@ class LibreVMWindow(Adw.ApplicationWindow):
             row.append(iso)
 
             fw = Gtk.Label(label=vm.firmware.value.upper())
-            fw.set_size_request(60, -1)
+            fw.set_size_request(52, -1)
             row.append(fw)
 
+            is_stopped = vm.status == VmStatus.STOPPED
+            check_btn = Gtk.Button(label=_("Check Disk"))
+            check_btn.add_css_class("esxi-row-btn")
+            check_btn.set_sensitive(is_stopped)
+            check_btn.connect("clicked", lambda btn, v=vm: self._on_check_disk_clicked(v, btn))
+            row.append(check_btn)
+
+            import_btn = Gtk.Button(label=_("Import Disk"))
+            import_btn.add_css_class("esxi-row-btn")
+            import_btn.set_sensitive(is_stopped)
+            import_btn.connect("clicked", lambda _btn, v=vm: self._on_import_disk_for_vm(v))
+            row.append(import_btn)
+
+            clone_btn = Gtk.Button(label=_("Clone"))
+            clone_btn.add_css_class("esxi-row-btn")
+            clone_btn.set_sensitive(is_stopped)
+            clone_btn.connect("clicked", lambda _btn, v=vm: self._open_clone_vm_dialog(v))
+            row.append(clone_btn)
+
             self.storage_vm_list_box.append(row)
+
+    def _on_check_disk_clicked(self, vm: VmConfig, button: Gtk.Button) -> None:
+        button.set_sensitive(False)
+
+        def on_done(result: Optional[Dict[str, Any]], error: Optional[str]) -> None:
+            button.set_sensitive(vm.status == VmStatus.STOPPED)
+            if error or result is None:
+                self._show_error(
+                    _("Disk integrity check failed: {}").format(error)
+                    if error
+                    else _("Disk integrity check failed")
+                )
+                return
+            if result.get("clean"):
+                body = _("Disk image for '{}' is healthy (0 corruptions, 0 leaks).").format(vm.name)
+            else:
+                body = _(
+                    "Disk check for '{}' found {} corruption(s) and {} leak(s)."
+                ).format(vm.name, result.get("corruptions", 0), result.get("leaks", 0))
+            dlg = Adw.MessageDialog.new(self, _("Disk Integrity Check"), body)
+            dlg.add_response("ok", _("OK"))
+            dlg.set_default_response("ok")
+            dlg.set_close_response("ok")
+            dlg.present()
+
+        self.state.check_disk(vm.id, callback=on_done)
+
+    def _on_import_disk_for_vm(self, vm: VmConfig) -> None:
+        dialog = Gtk.FileDialog.new()
+        dialog.set_title(_("Import Disk Image into '{}'").format(vm.name))
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        disk_filter = Gtk.FileFilter.new()
+        disk_filter.set_name(_("Virtual Disk Images (VDI, VMDK, VHDX, qcow2, raw)"))
+        for pat in ("*.vdi", "*.vmdk", "*.vhdx", "*.qcow2", "*.raw", "*.img"):
+            disk_filter.add_pattern(pat)
+            disk_filter.add_pattern(pat.upper())
+        filters.append(disk_filter)
+        dialog.set_filters(filters)
+        dialog.open(self, None, lambda d, res, v=vm: self._on_import_disk_for_vm_selected(v, d, res))
+
+    def _on_import_disk_for_vm_selected(
+        self, vm: VmConfig, dialog: Gtk.FileDialog, result: Gio.AsyncResult
+    ) -> None:
+        try:
+            file = dialog.open_finish(result)
+            if not file:
+                return
+            src_path = file.get_path()
+            if not src_path:
+                return
+
+            def on_done(success: bool, error: Optional[str]) -> None:
+                if success:
+                    self._update_ui()
+                else:
+                    self._show_error(
+                        _("Failed to import disk: {}").format(error)
+                        if error
+                        else _("Failed to import disk")
+                    )
+
+            self.state.import_disk(vm.id, src_path, callback=on_done)
+        except GLib.Error:
+            pass
+
+    def _open_clone_vm_dialog(self, vm: VmConfig) -> CloneVmDialog:
+        latest = self.state.get_vm(vm.id) or vm
+        if self._active_clone_dialog is not None:
+            try:
+                self._active_clone_dialog.close()
+            except Exception:
+                pass
+            self._active_clone_dialog = None
+
+        dialog = CloneVmDialog(self, latest)
+        self._active_clone_dialog = dialog
+
+        def _on_close(_dlg: Gtk.Window) -> bool:
+            if self._active_clone_dialog is dialog:
+                self._active_clone_dialog = None
+            return False
+
+        dialog.connect("close-request", _on_close)
+        dialog.connect("destroy", lambda _dlg: setattr(self, "_active_clone_dialog", None))
+        dialog.present()
+        return dialog
 
     def _update_networking_page(self) -> None:
         vms = sorted(self.state.get_all_vms(), key=lambda x: x.name.lower())
@@ -5281,6 +5771,12 @@ class LibreVMWindow(Adw.ApplicationWindow):
         selected = self._get_selected_vms()
         if selected:
             self._open_edit_vm_dialog(selected[0])
+
+    def _on_action_clone(self, _button: Gtk.Button) -> None:
+        self.actions_popover.popdown()
+        selected = self._get_selected_vms()
+        if selected:
+            self._open_clone_vm_dialog(selected[0])
 
     def _on_action_snapshots(self, _button: Gtk.Button) -> None:
         self.actions_popover.popdown()
@@ -5582,6 +6078,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.action_force_stop_btn.set_label(_("Force Stop"))
         self.action_console_btn.set_label(_("Open Console"))
         self.action_edit_btn.set_label(_("Edit Settings"))
+        self.action_clone_btn.set_label(_("Clone"))
         self.action_snapshots_btn.set_label(_("Snapshots"))
         self.action_details_btn.set_label(_("View Details"))
         self.action_delete_btn.set_label(_("Delete"))
@@ -5856,12 +6353,12 @@ class LibreVMWindow(Adw.ApplicationWindow):
         dialog.present(self)
 
     def _build_snapshot_dialog_content(self, vm: VmConfig) -> Gtk.Widget:
-        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        main_box.set_margin_top(24)
-        main_box.set_margin_bottom(24)
-        main_box.set_margin_start(24)
-        main_box.set_margin_end(24)
-        main_box.set_size_request(500, 400)
+        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        main_box.set_margin_top(20)
+        main_box.set_margin_bottom(20)
+        main_box.set_margin_start(20)
+        main_box.set_margin_end(20)
+        main_box.set_size_request(580, 480)
 
         header_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         title = Gtk.Label(label=_("Snapshots for {}").format(vm.name))
@@ -5889,8 +6386,26 @@ class LibreVMWindow(Adw.ApplicationWindow):
         scrolled.set_hexpand(True)
         main_box.append(scrolled)
 
-        action_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        # Selected Snapshot Details Panel (Description + Hardware + Timestamp)
+        detail_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        detail_box.add_css_class("librevm-info-banner")
+        detail_label = Gtk.Label(
+            label=_("Select a snapshot in the tree to view its notes and hardware summary.")
+        )
+        detail_label.set_halign(Gtk.Align.START)
+        detail_label.set_xalign(0.0)
+        detail_label.set_wrap(True)
+        detail_box.append(detail_label)
+        main_box.append(detail_box)
+
+        action_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         action_box.set_halign(Gtk.Align.END)
+
+        edit_note_btn = Gtk.Button(label=_("Edit Note"))
+        edit_note_btn.add_css_class("esxi-toolbar-btn")
+        edit_note_btn.set_sensitive(False)
+        edit_note_btn.connect("clicked", lambda _: self._on_edit_snapshot_note(vm, main_box))
+        action_box.append(edit_note_btn)
 
         restore_btn = Gtk.Button(label=_("Restore"))
         restore_btn.add_css_class("esxi-primary-btn")
@@ -5916,6 +6431,8 @@ class LibreVMWindow(Adw.ApplicationWindow):
         main_box.append(action_box)
 
         main_box.vm = vm
+        main_box.detail_label = detail_label
+        main_box.edit_note_btn = edit_note_btn
         main_box.restore_btn = restore_btn
         main_box.delete_btn = delete_btn
         main_box.close_btn = close_btn
@@ -5924,8 +6441,22 @@ class LibreVMWindow(Adw.ApplicationWindow):
         def on_row_selected(_listbox: Gtk.ListBox, row: Optional[Gtk.ListBoxRow]) -> None:
             has_selection = row is not None and hasattr(row, "snapshot_name")
             is_stopped = main_box.vm.status == VmStatus.STOPPED
+            main_box.edit_note_btn.set_sensitive(has_selection)
             main_box.restore_btn.set_sensitive(has_selection and is_stopped)
             main_box.delete_btn.set_sensitive(has_selection and is_stopped)
+
+            if has_selection:
+                snap_data = getattr(row, "snapshot_data", {}) or {}
+                desc = snap_data.get("description") or _("No notes added.")
+                created = snap_data.get("created_at") or _("Date unknown")
+                hw = f"{snap_data.get('vcpus', vm.vcpus)} vCPU · {snap_data.get('memory_mb', vm.memory_mb)} MB · {str(snap_data.get('firmware', vm.firmware.value)).upper()}"
+                main_box.detail_label.set_text(
+                    f"{row.snapshot_name} — {hw}\n{_('Created: {}').format(created)}\n{_('Notes: {}').format(desc)}"
+                )
+            else:
+                main_box.detail_label.set_text(
+                    _("Select a snapshot in the tree to view its notes and hardware summary.")
+                )
 
             if not is_stopped:
                 main_box.restore_btn.set_tooltip_text(_("VM must be stopped to restore snapshot"))
@@ -5949,6 +6480,8 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         dialog_box.restore_btn.set_sensitive(False)
         dialog_box.delete_btn.set_sensitive(False)
+        if hasattr(dialog_box, "edit_note_btn"):
+            dialog_box.edit_note_btn.set_sensitive(False)
 
         if not snapshots:
             empty_label = Gtk.Label(label=_("No snapshots yet. Create one to save VM state."))
@@ -5960,33 +6493,71 @@ class LibreVMWindow(Adw.ApplicationWindow):
             self.snapshot_list_box.append(empty_label)
             return
 
-        for snap in snapshots:
+        tree_rows = build_snapshot_tree_rows(snapshots)
+        for item in tree_rows:
             row = Gtk.ListBoxRow()
-            row.snapshot_name = snap.get("name", "")
             row.add_css_class("esxi-table-row")
+            prefix = item["prefix"]
+            snap = item["snap"]
 
-            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-            box.set_margin_top(6)
-            box.set_margin_bottom(6)
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            box.set_margin_top(5)
+            box.set_margin_bottom(5)
             box.set_margin_start(10)
             box.set_margin_end(10)
 
+            if prefix:
+                tree_lbl = Gtk.Label(label=prefix)
+                tree_lbl.add_css_class("monospace")
+                tree_lbl.add_css_class("dim-label")
+                box.append(tree_lbl)
+
+            if item["kind"] == "current_state":
+                row.set_selectable(False)
+                icon = Gtk.Image.new_from_icon_name("media-playback-start-symbolic")
+                icon.set_pixel_size(16)
+                icon.add_css_class("success")
+                box.append(icon)
+                cur_lbl = Gtk.Label(label=_("Current State"))
+                cur_lbl.add_css_class("esxi-metric-title")
+                cur_lbl.add_css_class("status-running")
+                cur_lbl.set_halign(Gtk.Align.START)
+                box.append(cur_lbl)
+                row.set_child(box)
+                self.snapshot_list_box.append(row)
+                continue
+
+            row.snapshot_name = snap.get("name", "")
+            row.snapshot_data = snap
+
             icon = Gtk.Image.new_from_icon_name("document-save-symbolic")
-            icon.set_pixel_size(22)
+            icon.set_pixel_size(20)
             box.append(icon)
 
             text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text_box.set_hexpand(True)
+
+            name_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             name_label = Gtk.Label(label=row.snapshot_name)
             name_label.add_css_class("esxi-vm-name")
             name_label.set_halign(Gtk.Align.START)
-            text_box.append(name_label)
+            name_line.append(name_label)
+            if snap.get("is_current"):
+                active_badge = Gtk.Label(label=_("Active Branch"))
+                active_badge.add_css_class("esxi-badge")
+                name_line.append(active_badge)
+            text_box.append(name_line)
 
+            desc = (snap.get("description") or "").strip()
             created_at = snap.get("created_at", "")
-            details_label = Gtk.Label(
-                label=_("Created: {}").format(created_at) if created_at else _("Date unknown")
-            )
+            sub_parts = []
+            if desc:
+                sub_parts.append(desc)
+            sub_parts.append(_("Created: {}").format(created_at) if created_at else _("Date unknown"))
+            details_label = Gtk.Label(label=" · ".join(sub_parts))
             details_label.add_css_class("dim-label")
             details_label.set_halign(Gtk.Align.START)
+            details_label.set_ellipsize(3)
             text_box.append(details_label)
 
             box.append(text_box)
@@ -5994,24 +6565,36 @@ class LibreVMWindow(Adw.ApplicationWindow):
             self.snapshot_list_box.append(row)
 
     def _on_create_snapshot(self, vm: VmConfig, dialog_box: Gtk.Box) -> None:
-        dialog = Adw.MessageDialog.new(self, _("Create Snapshot"), _("Enter a name for the snapshot:"))
+        dialog = Adw.MessageDialog.new(
+            self,
+            _("Create Snapshot"),
+            _("Enter a name and optional note for the snapshot:"),
+        )
         dialog.add_response("cancel", _("Cancel"))
         dialog.add_response("create", _("Create"))
         dialog.set_default_response("create")
         dialog.set_close_response("cancel")
         dialog.set_response_appearance("create", Adw.ResponseAppearance.SUGGESTED)
 
+        extra = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        extra.set_margin_top(8)
+        extra.set_margin_bottom(8)
+        extra.set_margin_start(12)
+        extra.set_margin_end(12)
+
         entry = Gtk.Entry()
         entry.set_placeholder_text(_("Snapshot name (e.g., before-update)"))
-        entry.set_margin_top(12)
-        entry.set_margin_bottom(12)
-        entry.set_margin_start(12)
-        entry.set_margin_end(12)
-        dialog.set_extra_child(entry)
+        extra.append(entry)
+
+        desc_entry = Gtk.Entry()
+        desc_entry.set_placeholder_text(_("Description / Notes (optional)"))
+        extra.append(desc_entry)
+        dialog.set_extra_child(extra)
 
         def on_response(_dlg, response):
             if response == "create":
                 name = entry.get_text().strip()
+                desc = desc_entry.get_text().strip()
                 if not name:
                     self._show_error(_("Please enter a snapshot name"))
                     return
@@ -6030,7 +6613,57 @@ class LibreVMWindow(Adw.ApplicationWindow):
                         )
                         self._show_error(msg)
 
-                self.state.create_snapshot(vm.id, name, callback=on_created)
+                self.state.create_snapshot(vm.id, name, description=desc, callback=on_created)
+
+        dialog.connect("response", on_response)
+        dialog.present()
+
+    def _on_edit_snapshot_note(self, vm: VmConfig, dialog_box: Gtk.Box) -> None:
+        selected_row = self.snapshot_list_box.get_selected_row()
+        if not selected_row or not hasattr(selected_row, "snapshot_name"):
+            return
+        snap_name = selected_row.snapshot_name
+        snap_data = getattr(selected_row, "snapshot_data", {}) or {}
+
+        dialog = Adw.MessageDialog.new(
+            self,
+            _("Edit Snapshot Note"),
+            _("Update notes for snapshot '{}':").format(snap_name),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("save", _("Save Changes"))
+        dialog.set_default_response("save")
+        dialog.set_close_response("cancel")
+        dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+
+        entry = Gtk.Entry()
+        entry.set_text(snap_data.get("description") or "")
+        entry.set_placeholder_text(_("Description / Notes (optional)"))
+        entry.set_margin_top(10)
+        entry.set_margin_bottom(10)
+        entry.set_margin_start(12)
+        entry.set_margin_end(12)
+        dialog.set_extra_child(entry)
+
+        def on_response(_dlg, response):
+            if response == "save":
+                new_desc = entry.get_text().strip()
+
+                def on_edited(success: bool, error: Optional[str]) -> None:
+                    if success:
+                        self.state.list_snapshots(
+                            vm.id,
+                            callback=lambda snaps: self._populate_snapshot_list(snaps, dialog_box),
+                        )
+                    else:
+                        msg = (
+                            _("Failed to update snapshot note: {}").format(error)
+                            if error
+                            else _("Failed to update snapshot note")
+                        )
+                        self._show_error(msg)
+
+                self.state.edit_snapshot(vm.id, snap_name, new_desc, callback=on_edited)
 
         dialog.connect("response", on_response)
         dialog.present()

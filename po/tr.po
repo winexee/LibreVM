@@ -1103,3 +1103,159 @@ msgstr "Başlangıç Günlüğü (startup.log)"
 
 msgid "{} rule(s)"
 msgstr "{} kural"
+
+msgid "Active Branch"
+msgstr "Aktif Dal"
+
+msgid "Check Disk"
+msgstr "Diski Doğrula"
+
+msgid "Clone"
+msgstr "Klonla"
+
+msgid "Clone Type"
+msgstr "Klonlama Türü"
+
+msgid "Clone VM (Full)"
+msgstr "VM Klonla (Tam)"
+
+msgid "Clone VM (Linked)"
+msgstr "VM Klonla (Bağlı)"
+
+msgid "Clone VM: {}"
+msgstr "VM Klonla: {}"
+
+msgid "Clone Virtual Machine — {}"
+msgstr "Sanal Makine Klonla — {}"
+
+msgid "Cloning..."
+msgstr "Klonlanıyor..."
+
+msgid "Create New Disk"
+msgstr "Yeni Disk Oluştur"
+
+msgid "Create an independent full clone or a space-saving linked clone"
+msgstr "Bağımsız tam klon veya yerden tasarruf eden bağlı klon oluşturun"
+
+msgid "Current State"
+msgstr "Geçerli Durum"
+
+msgid "Description / Notes (optional)"
+msgstr "Açıklama / Notlar (isteğe bağlı)"
+
+msgid "Disk Integrity Check"
+msgstr "Disk Bütünlük Denetimi"
+
+msgid "Disk check for '{}' found {} corruption(s) and {} leak(s)."
+msgstr "'{}' diski denetiminde {} bozulma ve {} sızıntı bulundu."
+
+msgid "Disk image for '{}' is healthy (0 corruptions, 0 leaks)."
+msgstr "'{}' disk görüntüsü sağlıklı (0 bozulma, 0 sızıntı)."
+
+msgid "Disk integrity check failed"
+msgstr "Disk bütünlük denetimi başarısız oldu"
+
+msgid "Disk integrity check failed: {}"
+msgstr "Disk bütünlük denetimi başarısız oldu: {}"
+
+msgid "Edit Note"
+msgstr "Not Düzenle"
+
+msgid "Edit Snapshot Note"
+msgstr "Anlık Görüntü Notunu Düzenle"
+
+msgid "Enter a name and optional note for the snapshot:"
+msgstr "Anlık görüntü için bir ad ve isteğe bağlı not girin:"
+
+msgid "Failed to clone VM"
+msgstr "VM klonlanamadı"
+
+msgid "Failed to clone VM: {}"
+msgstr "VM klonlanamadı: {}"
+
+msgid "Failed to import disk"
+msgstr "Disk içe aktarılamadı"
+
+msgid "Failed to import disk: {}"
+msgstr "Disk içe aktarılamadı: {}"
+
+msgid "Failed to update snapshot note"
+msgstr "Anlık görüntü notu güncellenemedi"
+
+msgid "Failed to update snapshot note: {}"
+msgstr "Anlık görüntü notu güncellenemedi: {}"
+
+msgid "Full Clone (Independent Copy)"
+msgstr "Tam Klon (Bağımsız Kopya)"
+
+msgid "Full clone copies the entire disk into an independent qcow2 image with a fresh MAC address. Conversion runs in the background so the interface stays responsive."
+msgstr "Tam klon, tüm diski yeni bir MAC adresiyle bağımsız bir qcow2 görüntüsüne kopyalar. Dönüştürme arka planda çalışır, arayüz donmaz."
+
+msgid "Import Disk"
+msgstr "Disk İçe Aktar"
+
+msgid "Import Disk Image into '{}'"
+msgstr "'{}' İçine Disk Görüntüsü İçe Aktar"
+
+msgid "Import Existing Disk (VDI / VMDK / VHDX / qcow2)"
+msgstr "Mevcut Diskten İçe Aktar (VDI / VMDK / VHDX / qcow2)"
+
+msgid "Linked"
+msgstr "Bağlı"
+
+msgid "Linked Clone (Shared Base Disk)"
+msgstr "Bağlı Klon (Paylaşılan Temel Disk)"
+
+msgid "Linked clone backed by VM {}"
+msgstr "{} sanal makinesine bağlı klon"
+
+msgid "Linked clone creates a thin qcow2 overlay pointing to the source VM's disk. The source VM cannot be deleted, resized, or rolled back while linked clones exist."
+msgstr "Bağlı klon, kaynak VM'nin diskini gösteren ince bir qcow2 katmanı oluşturur. Bağlı klonlar varken kaynak VM silinemez, büyütülemez veya geri döndürülemez."
+
+msgid "Linked clone depends on '{}' staying intact on disk."
+msgstr "Bağlı klon, '{}' diskinin diskte bozulmadan kalmasına bağlıdır."
+
+msgid "New VM Name"
+msgstr "Yeni VM Adı"
+
+msgid "No notes added."
+msgstr "Not eklenmedi."
+
+msgid "Notes: {}"
+msgstr "Notlar: {}"
+
+msgid "Path to VDI, VMDK, VHDX, raw, or qcow2 image"
+msgstr "VDI, VMDK, VHDX, raw veya qcow2 görüntü yolu"
+
+msgid "Please choose a source disk image to import"
+msgstr "Lütfen içe aktarılacak bir kaynak disk görüntüsü seçin"
+
+msgid "Please enter a name for the cloned VM."
+msgstr "Lütfen klonlanan VM için bir ad girin."
+
+msgid "Ready to clone virtual machine"
+msgstr "Sanal makine klonlamaya hazır"
+
+msgid "Select Disk Image to Import"
+msgstr "İçe Aktarılacak Disk Görüntüsünü Seçin"
+
+msgid "Select a snapshot in the tree to view its notes and hardware summary."
+msgstr "Notlarını ve donanım özetini görmek için ağaçtan bir anlık görüntü seçin."
+
+msgid "Shut down the source VM before cloning."
+msgstr "Klonlamadan önce kaynak VM'yi kapatın."
+
+msgid "Source Disk Image"
+msgstr "Kaynak Disk Görüntüsü"
+
+msgid "Source disk image does not exist: {}"
+msgstr "Kaynak disk görüntüsü bulunamadı: {}"
+
+msgid "The selected image will be validated and converted into a managed qcow2 disk inside the VM folder; the original file is not modified."
+msgstr "Seçilen görüntü doğrulanıp VM klasörü içinde yönetilen bir qcow2 diskine dönüştürülür; özgün dosya değiştirilmez."
+
+msgid "Update notes for snapshot '{}':"
+msgstr "'{}' anlık görüntüsü için notları güncelleyin:"
+
+msgid "Virtual Disk Images (VDI, VMDK, VHDX, qcow2, raw)"
+msgstr "Sanal Disk Görüntüleri (VDI, VMDK, VHDX, qcow2, raw)"

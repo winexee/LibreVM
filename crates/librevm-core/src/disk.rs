@@ -1,5 +1,5 @@
 use crate::hypervisor::get_vm_status;
-use crate::model::VmConfig;
+use crate::model::{FirmwareType, SnapshotTreeMetadata, VmConfig};
 use crate::storage::{set_secure_permissions, StoragePaths};
 use crate::sys::detect_storage_free_bytes;
 use anyhow::{Context, Result};
@@ -68,6 +68,22 @@ pub struct SnapshotInfo {
     pub created_at: String,
     pub vm_state: String,
     pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotTreeEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub description: String,
+    pub created_at: String,
+    pub vm_state: String,
+    pub size: u64,
+    pub firmware: FirmwareType,
+    pub vcpus: u32,
+    pub memory_mb: u64,
+    pub is_current: bool,
 }
 
 pub fn create_disk(qemu_img: &Path, path: &Path, size_gb: u64) -> Result<()> {
@@ -571,5 +587,136 @@ pub fn ensure_disk_exists(vm: &VmConfig, storage: &StoragePaths, qemu_img: &Path
     if !disk_path.exists() {
         create_disk(qemu_img, &disk_path, vm.disk_size_gb)?;
     }
+    Ok(())
+}
+
+/// Create a qcow2 snapshot and record its branching tree metadata in `<vm_dir>/snapshots.json`.
+pub async fn create_snapshot_with_description(
+    vm: &VmConfig,
+    storage: &StoragePaths,
+    qemu_img: &Path,
+    path: &Path,
+    snapshot_name: &str,
+    description: &str,
+) -> Result<()> {
+    create_snapshot(vm, storage, qemu_img, path, snapshot_name).await?;
+    let meta_path = vm.snapshots_meta_path(storage);
+    let mut meta = SnapshotTreeMetadata::load(&meta_path);
+    meta.record_create(vm, snapshot_name, description);
+    meta.save(&meta_path)?;
+    Ok(())
+}
+
+/// Reconcile `<vm_dir>/snapshots.json` with `qemu-img info` and return the merged snapshot tree.
+pub fn list_snapshot_tree(
+    vm: &VmConfig,
+    storage: &StoragePaths,
+    qemu_img: &Path,
+    path: &Path,
+) -> Result<(Option<String>, Vec<SnapshotTreeEntry>)> {
+    let disk_snaps = list_snapshots(qemu_img, path)?;
+    let meta_path = vm.snapshots_meta_path(storage);
+    let mut meta = SnapshotTreeMetadata::load(&meta_path);
+    let disk_pairs: Vec<(String, String)> = disk_snaps
+        .iter()
+        .map(|s| (s.name.clone(), s.created_at.clone()))
+        .collect();
+    if meta.reconcile_with_disk(vm, &disk_pairs) && (meta_path.exists() || !meta.nodes.is_empty()) {
+        let _ = meta.save(&meta_path);
+    }
+
+    let current = meta.current_snapshot.clone();
+    let entries = disk_snaps
+        .into_iter()
+        .map(|ds| {
+            let node = meta.nodes.iter().find(|n| n.name == ds.name);
+            let is_current = current.as_deref() == Some(ds.name.as_str());
+            SnapshotTreeEntry {
+                id: ds.id,
+                name: ds.name,
+                parent: node.and_then(|n| n.parent.clone()),
+                description: node.map(|n| n.description.clone()).unwrap_or_default(),
+                created_at: node
+                    .map(|n| n.created_at.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ds.created_at),
+                vm_state: ds.vm_state,
+                size: ds.size,
+                firmware: node
+                    .map(|n| n.firmware.clone())
+                    .unwrap_or_else(|| vm.firmware.clone()),
+                vcpus: node.map(|n| n.vcpus).unwrap_or(vm.vcpus),
+                memory_mb: node.map(|n| n.memory_mb).unwrap_or(vm.memory_mb),
+                is_current,
+            }
+        })
+        .collect();
+
+    Ok((current, entries))
+}
+
+/// Apply a qcow2 snapshot and update `current_snapshot` in `<vm_dir>/snapshots.json`.
+pub async fn apply_snapshot_with_tree(
+    vm: &VmConfig,
+    storage: &StoragePaths,
+    qemu_img: &Path,
+    path: &Path,
+    snapshot_name: &str,
+) -> Result<()> {
+    apply_snapshot(vm, storage, qemu_img, path, snapshot_name).await?;
+    let meta_path = vm.snapshots_meta_path(storage);
+    let mut meta = SnapshotTreeMetadata::load(&meta_path);
+    let disk_snaps = list_snapshots(qemu_img, path)?;
+    let disk_pairs: Vec<(String, String)> = disk_snaps
+        .iter()
+        .map(|s| (s.name.clone(), s.created_at.clone()))
+        .collect();
+    meta.reconcile_with_disk(vm, &disk_pairs);
+    meta.record_apply(snapshot_name);
+    meta.save(&meta_path)?;
+    Ok(())
+}
+
+/// Delete a qcow2 snapshot, re-parenting any child nodes in `<vm_dir>/snapshots.json`.
+pub async fn delete_snapshot_with_tree(
+    vm: &VmConfig,
+    storage: &StoragePaths,
+    qemu_img: &Path,
+    path: &Path,
+    snapshot_name: &str,
+) -> Result<()> {
+    delete_snapshot(vm, storage, qemu_img, path, snapshot_name).await?;
+    let meta_path = vm.snapshots_meta_path(storage);
+    if meta_path.exists() {
+        let mut meta = SnapshotTreeMetadata::load(&meta_path);
+        meta.record_delete(snapshot_name);
+        meta.save(&meta_path)?;
+    }
+    Ok(())
+}
+
+/// Edit the description/notes of an existing snapshot in `<vm_dir>/snapshots.json` atomically.
+pub fn edit_snapshot_description(
+    vm: &VmConfig,
+    storage: &StoragePaths,
+    qemu_img: &Path,
+    path: &Path,
+    snapshot_name: &str,
+    description: &str,
+) -> Result<()> {
+    validate_snapshot_name(snapshot_name)?;
+    let disk_snaps = list_snapshots(qemu_img, path)?;
+    if !disk_snaps.iter().any(|s| s.name == snapshot_name) {
+        anyhow::bail!("Snapshot '{}' does not exist on disk", snapshot_name);
+    }
+    let meta_path = vm.snapshots_meta_path(storage);
+    let mut meta = SnapshotTreeMetadata::load(&meta_path);
+    let disk_pairs: Vec<(String, String)> = disk_snaps
+        .iter()
+        .map(|s| (s.name.clone(), s.created_at.clone()))
+        .collect();
+    meta.reconcile_with_disk(vm, &disk_pairs);
+    meta.edit_description(snapshot_name, description)?;
+    meta.save(&meta_path)?;
     Ok(())
 }

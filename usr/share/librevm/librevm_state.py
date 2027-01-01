@@ -156,6 +156,7 @@ class VmConfig:
     nic_model: NicModel = NicModel.VIRTIO_NET
     mac_address: Optional[str] = None
     port_forwards: List[PortForwardRule] = field(default_factory=list)
+    backing_vm_id: Optional[str] = None
     firmware: FirmwareType = FirmwareType.UEFI
     boot_order: List[str] = field(default_factory=lambda: ["cdrom", "disk"])
     link_up: bool = True
@@ -178,6 +179,7 @@ class VmConfig:
             "nic_model": self.nic_model.value,
             "mac_address": self.mac_address,
             "port_forwards": [r.to_dict() for r in self.port_forwards],
+            "backing_vm_id": self.backing_vm_id,
             "firmware": self.firmware.value,
             "boot_order": list(self.boot_order),
             "link_up": bool(self.link_up),
@@ -212,6 +214,12 @@ class VmConfig:
             for item in raw_pfs
             if isinstance(item, dict)
         ]
+        raw_backing = data.get("backing_vm_id")
+        backing_vm_id = (
+            str(raw_backing).strip()
+            if isinstance(raw_backing, str) and raw_backing.strip()
+            else None
+        )
         raw_boot = data.get("boot_order")
         if isinstance(raw_boot, list) and raw_boot:
             boot_order = [str(b).strip().lower() for b in raw_boot if str(b).strip()]
@@ -230,6 +238,7 @@ class VmConfig:
             nic_model=nic_model,
             mac_address=mac_address,
             port_forwards=port_forwards,
+            backing_vm_id=backing_vm_id,
             firmware=FirmwareType(data.get("firmware", "uefi")),
             boot_order=boot_order,
             link_up=link_up,
@@ -826,6 +835,7 @@ class LibreVMState:
         hostname: str = "librevm",
         passwordless_sudo: bool = False,
         os_profile: Optional[str] = None,
+        import_disk: Optional[str] = None,
         callback: Optional[Callable[[Optional[str]], None]] = None,
     ) -> Optional[str]:
         """Create a VM. If callback is provided, runs asynchronously and calls callback with VM ID or None on error."""
@@ -843,6 +853,8 @@ class LibreVMState:
         ]
         if os_profile and str(os_profile).strip():
             args.extend(["--os-profile", str(os_profile).strip()])
+        if import_disk and str(import_disk).strip():
+            args.extend(["--import-disk", str(import_disk).strip()])
         if iso_path:
             args.extend(["--iso-path", iso_path])
         if passwordless_sudo:
@@ -853,10 +865,12 @@ class LibreVMState:
             args.append("--password-stdin")
             stdin_input = password
 
+        create_timeout = 300 if import_disk else 60
+
         def run_create() -> Optional[str]:
             task = self._start_task("Create VM", name)
             try:
-                data = self._run_core_command(args, stdin_input=stdin_input, timeout=60)
+                data = self._run_core_command(args, stdin_input=stdin_input, timeout=create_timeout)
                 vm_id = data.get("id", "")
                 self._set_last_error(None)
                 if vm_id:
@@ -1211,6 +1225,7 @@ class LibreVMState:
         self,
         vm_id: str,
         name: str,
+        description: str = "",
         callback: Optional[Callable[[bool, Optional[str]], None]] = None,
     ) -> None:
         def worker():
@@ -1219,10 +1234,10 @@ class LibreVMState:
             success = False
             error: Optional[str] = None
             try:
-                self._run_core_command(
-                    ["snapshot", "--id", vm_id, "create", "--name", name],
-                    timeout=60,
-                )
+                cmd = ["snapshot", "--id", vm_id, "create", "--name", name]
+                if description and description.strip():
+                    cmd.extend(["--description", description.strip()])
+                self._run_core_command(cmd, timeout=60)
                 success = True
             except RuntimeError as e:
                 error = str(e)
@@ -1231,6 +1246,167 @@ class LibreVMState:
                 self._finish_task(task, success, None if success else error)
                 self._notify()
                 self._dispatch_result_callback(callback, success, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def edit_snapshot(
+        self,
+        vm_id: str,
+        name: str,
+        description: str,
+        callback: Optional[Callable[[bool, Optional[str]], None]] = None,
+    ) -> None:
+        def worker():
+            target = f"{self._vm_target_label(vm_id)} ({name})"
+            task = self._start_task("Edit Snapshot Note", target)
+            success = False
+            error: Optional[str] = None
+            try:
+                self._run_core_command(
+                    [
+                        "snapshot",
+                        "--id",
+                        vm_id,
+                        "edit",
+                        "--name",
+                        name,
+                        "--description",
+                        description.strip(),
+                    ],
+                    timeout=30,
+                )
+                success = True
+            except RuntimeError as e:
+                error = str(e)
+                print(f"Failed to edit snapshot: {e}")
+            finally:
+                self._finish_task(task, success, None if success else error)
+                self._notify()
+                self._dispatch_result_callback(callback, success, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def clone_vm(
+        self,
+        vm_id: str,
+        new_name: str,
+        linked: bool = False,
+        callback: Optional[Callable[[Optional[str], Optional[str]], None]] = None,
+    ) -> None:
+        """Clone a stopped VM (full or linked) in a background thread so GTK never freezes."""
+        def worker():
+            task_label = "Clone VM (Linked)" if linked else "Clone VM (Full)"
+            task = self._start_task(task_label, f"{self._vm_target_label(vm_id)} -> {new_name}")
+            new_id: Optional[str] = None
+            error: Optional[str] = None
+            try:
+                cmd = ["clone", "--id", vm_id, "--name", new_name]
+                if linked:
+                    cmd.append("--linked")
+                data = self._run_core_command(cmd, timeout=300)
+                vm_data = data.get("vm")
+                new_id = data.get("id") or (
+                    vm_data.get("id") if isinstance(vm_data, dict) else None
+                )
+                if isinstance(vm_data, dict) and vm_data.get("id"):
+                    with self._lock:
+                        self.vms[vm_data["id"]] = VmConfig.from_dict(vm_data)
+                else:
+                    self.refresh_vms()
+            except RuntimeError as e:
+                error = str(e)
+                print(f"Failed to clone VM: {e}")
+            finally:
+                self._finish_task(task, new_id is not None, None if new_id else error)
+                self._notify()
+                if callback:
+                    GLib.idle_add(callback, new_id, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def import_disk(
+        self,
+        vm_id: str,
+        source_path: str,
+        callback: Optional[Callable[[bool, Optional[str]], None]] = None,
+    ) -> None:
+        """Import a VDI/VMDK/VHDX/raw/qcow2 disk into a stopped VM in a background thread."""
+        def worker():
+            task = self._start_task("Import Disk", self._vm_target_label(vm_id))
+            success = False
+            error: Optional[str] = None
+            try:
+                data = self._run_core_command(
+                    ["import-disk", "--id", vm_id, "--source", source_path],
+                    timeout=300,
+                )
+                vm_data = data.get("vm")
+                disk_data = data.get("disk")
+                with self._lock:
+                    if isinstance(vm_data, dict) and vm_data.get("id"):
+                        self.vms[vm_id] = VmConfig.from_dict(vm_data)
+                    if isinstance(disk_data, dict):
+                        self.vm_disk_info[vm_id] = disk_data
+                success = True
+            except RuntimeError as e:
+                error = str(e)
+                print(f"Failed to import disk: {e}")
+            finally:
+                self._finish_task(task, success, None if success else error)
+                self._notify()
+                self._dispatch_result_callback(callback, success, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def check_disk(
+        self,
+        vm_id: str,
+        repair: Optional[str] = None,
+        callback: Optional[Callable[[Optional[Dict[str, Any]], Optional[str]], None]] = None,
+    ) -> None:
+        """Run `qemu-img check` on a stopped VM in a background thread."""
+        def worker():
+            task = self._start_task("Check Disk", self._vm_target_label(vm_id))
+            result_dict: Optional[Dict[str, Any]] = None
+            error: Optional[str] = None
+            try:
+                cmd = ["check-disk", "--id", vm_id]
+                if repair:
+                    cmd.extend(["--repair", repair])
+                data = self._run_core_command(cmd, timeout=180)
+                result_dict = data.get("check") if isinstance(data, dict) else None
+            except RuntimeError as e:
+                error = str(e)
+                print(f"Failed to check disk: {e}")
+            finally:
+                ok = result_dict is not None and error is None
+                summary = (
+                    "Clean"
+                    if (ok and result_dict.get("clean"))
+                    else (
+                        f"corruptions={result_dict.get('corruptions', 0)}, leaks={result_dict.get('leaks', 0)}"
+                        if ok
+                        else error
+                    )
+                )
+                self._finish_task(task, ok, summary)
+                self._notify()
+                if callback:
+                    GLib.idle_add(callback, result_dict, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh_disk_info(self, vm_id: str) -> None:
+        def worker():
+            try:
+                data = self._run_core_command(["disk-info", "--id", vm_id], timeout=20)
+                disk = data.get("disk") if isinstance(data, dict) else None
+                if isinstance(disk, dict):
+                    with self._lock:
+                        self.vm_disk_info[vm_id] = disk
+                    self._notify()
+            except RuntimeError:
+                pass
 
         threading.Thread(target=worker, daemon=True).start()
 
