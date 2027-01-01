@@ -57,7 +57,7 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "LibreVM Developers"
+            VALUE "CompanyName", "LibreVM"
             VALUE "FileDescription", "LibreVM Virtual Machine Manager"
             VALUE "FileVersion", "{ver}"
             VALUE "InternalName", "librevm"

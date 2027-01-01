@@ -4745,11 +4745,20 @@ class LibreVMWindow(Adw.ApplicationWindow):
 class LibreVMApp(Adw.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self._window: Optional[LibreVMWindow] = None
         self.connect("activate", self.on_activate)
 
     def on_activate(self, app: Adw.Application) -> None:
+        if self._window is not None and not getattr(self._window, "_destroyed", False):
+            self._window.present()
+            return
         window = LibreVMWindow(app)
+        self._window = window
+        window.connect("destroy", self._on_window_destroyed)
         window.present()
+
+    def _on_window_destroyed(self, _window: Gtk.Window) -> None:
+        self._window = None
 
 
 def _set_windows_app_user_model_id() -> None:

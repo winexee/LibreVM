@@ -140,6 +140,28 @@ class TestGuiSmoke(unittest.TestCase):
             self.assertIn(selector, css)
         self.assertIn("border-radius: 0px;", css)
 
+    def test_single_instance_app_activation_reuses_existing_window(self):
+        import librevm_gui
+
+        app = librevm_gui.LibreVMApp()
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+        app.register(None)
+        try:
+            with patch.object(librevm_gui.LibreVMWindow, "present") as mock_present:
+                app.on_activate(app)
+                first_window = app._window
+                self.assertIsNotNone(first_window)
+                self.assertEqual(mock_present.call_count, 1)
+
+                # Second activate must NOT create a new window; it must present the existing one
+                app.on_activate(app)
+                self.assertIs(app._window, first_window)
+                self.assertEqual(mock_present.call_count, 2)
+        finally:
+            if app._window is not None:
+                app._window.destroy()
+                app._window = None
+
     def test_main_split_and_sidebar_exist(self):
         window = self._create_window()
         self.assertIsNotNone(window.main_split)

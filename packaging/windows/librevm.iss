@@ -38,6 +38,10 @@ UninstallDisplayIcon={app}\librevm.exe
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 
+[CustomMessages]
+english.RemoveUserDataPrompt=Do you also want to delete your LibreVM virtual machines, disk images, and saved settings?%n%nClick NO (recommended) to keep all virtual machines and settings.
+turkish.RemoveUserDataPrompt=LibreVM sanal makinelerinizi, disk görüntülerinizi ve kayıtlı ayarlarınızı da silmek istiyor musunuz?%n%nTüm sanal makinelerinizi ve ayarlarınızı korumak için HAYIR (önerilen) seçeneğini tıklayın.
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
@@ -97,5 +101,31 @@ begin
       'To launch the graphical UI, install MSYS2 (https://www.msys2.org/) and ' +
       'run in MSYS2 UCRT64:' + #13#10 +
       'pacman -S --needed mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-python-gobject mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-libadwaita';
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  VmDataDir: string;
+  SettingsDir: string;
+begin
+  if (CurUninstallStep = usPostUninstall) and (not UninstallSilent()) then
+  begin
+    VmDataDir := ExpandConstant('{localappdata}\librevm');
+    SettingsDir := ExpandConstant('{userappdata}\LibreVM');
+    if DirExists(VmDataDir) or DirExists(SettingsDir) then
+    begin
+      if MsgBox(
+        ExpandConstant('{cm:RemoveUserDataPrompt}'),
+        mbConfirmation,
+        MB_YESNO or MB_DEFBUTTON2
+      ) = IDYES then
+      begin
+        if DirExists(VmDataDir) then
+          DelTree(VmDataDir, True, True, True);
+        if DirExists(SettingsDir) then
+          DelTree(SettingsDir, True, True, True);
+      end;
+    end;
   end;
 end;

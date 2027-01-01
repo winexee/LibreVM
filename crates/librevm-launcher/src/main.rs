@@ -139,6 +139,9 @@ mod win {
     const MB_ICONINFORMATION: u32 = 0x0000_0040;
     const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
     const LANG_TURKISH: u16 = 0x1F;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_RESTORE: i32 = 9;
+    const DEFAULT_MUTEX_NAME: &str = r"Local\winexee.LibreVM.SingleInstance";
 
     #[link(name = "user32")]
     extern "system" {
@@ -148,12 +151,105 @@ mod win {
             caption: *const u16,
             flags: u32,
         ) -> i32;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(*mut core::ffi::c_void, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
+        fn GetWindowTextW(hwnd: *mut core::ffi::c_void, lp_string: *mut u16, max_count: i32)
+            -> i32;
+        fn IsIconic(hwnd: *mut core::ffi::c_void) -> i32;
+        fn ShowWindow(hwnd: *mut core::ffi::c_void, cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut core::ffi::c_void) -> i32;
     }
 
     #[link(name = "kernel32")]
     extern "system" {
         fn AttachConsole(process_id: u32) -> i32;
         fn GetUserDefaultUILanguage() -> u16;
+        fn CreateMutexW(
+            attrs: *mut core::ffi::c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    struct SingleInstanceGuard {
+        handle: *mut core::ffi::c_void,
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` was returned by CreateMutexW and has not yet been closed.
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn focus_librevm_window_cb(
+        hwnd: *mut core::ffi::c_void,
+        l_param: isize,
+    ) -> i32 {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == "LibreVM" {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+                if l_param != 0 {
+                    *(l_param as *mut bool) = true;
+                }
+                return 0;
+            }
+        }
+        1
+    }
+
+    fn focus_existing_librevm_window() -> bool {
+        let mut focused = false;
+        let ptr = (&mut focused as *mut bool) as isize;
+        // SAFETY: `focused` remains valid on the stack for the synchronous EnumWindows call.
+        unsafe {
+            EnumWindows(focus_librevm_window_cb, ptr);
+        }
+        focused
+    }
+
+    fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+        let mutex_name = env::var("LIBREVM_MUTEX_NAME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_MUTEX_NAME.to_string());
+        let w_name = to_wide(&mutex_name);
+        // SAFETY: `w_name` is a valid null-terminated UTF-16 string.
+        let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, w_name.as_ptr()) };
+        if handle.is_null() {
+            // Fail open if mutex creation fails so startup is never blocked unexpectedly.
+            return Some(SingleInstanceGuard {
+                handle: std::ptr::null_mut(),
+            });
+        }
+        // SAFETY: GetLastError has no safety preconditions.
+        let last_err = unsafe { GetLastError() };
+        if last_err == ERROR_ALREADY_EXISTS {
+            // SAFETY: Close duplicate handle before returning.
+            unsafe {
+                CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(SingleInstanceGuard { handle })
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -606,6 +702,20 @@ mod win {
         };
 
         let (log_path, mut log_file) = open_startup_log();
+
+        // Single-instance check: focus existing window and exit cleanly if already running
+        let Some(_instance_guard) = acquire_single_instance() else {
+            let focused = focus_existing_librevm_window();
+            if let Some(f) = log_file.as_mut() {
+                let _ = writeln!(
+                    f,
+                    "Existing LibreVM instance detected (window_focused={focused}); exiting cleanly."
+                );
+                let _ = f.flush();
+            }
+            return ExitCode::SUCCESS;
+        };
+
         if let Some(f) = log_file.as_mut() {
             let _ = writeln!(f, "App dir: {}", layout.app_dir.display());
             let _ = writeln!(f, "GUI script: {}", layout.gui_script.display());
