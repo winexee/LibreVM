@@ -1,3 +1,12 @@
+librevm (1.4.1-1) unstable; urgency=medium
+
+  * Release 1.4.1 (Windows launcher hotfix)
+  * Fix IndentationError in embedded Windows Python runtime/GSK renderer probe script by using concat!() instead of backslash line continuations
+  * Guard GTK/Gdk/Gsk renderer probing inside try/except so valid Python 3 + GTK4 + Libadwaita runtimes are never rejected on renderer probe failures
+  * Add Python ast.parse() syntax regression test for RUNTIME_PROBE_SCRIPT in librevm-launcher
+
+ -- LibreVM Developers <dev@librevm.org>  Sat, 02 Jan 2027 22:42:00 +0300
+
 librevm (1.4.0-1) unstable; urgency=medium
 
   * Release 1.4.0

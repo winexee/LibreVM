@@ -1,8 +1,8 @@
 ; Inno Setup 6 Installer Script for LibreVM (Windows x64)
-; Build with: iscc /DMyAppVersion=1.4.0 packaging\windows\librevm.iss
+; Build with: iscc /DMyAppVersion=1.4.1 packaging\windows\librevm.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.0"
+  #define MyAppVersion "1.4.1"
 #endif
 
 #define MyAppName "LibreVM"
