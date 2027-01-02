@@ -128,6 +128,37 @@ fn prepend_path_entries(prefix_dirs: &[PathBuf], existing: Option<&str>) -> Stri
     parts.join(sep)
 }
 
+#[allow(dead_code)]
+fn resolve_gsk_renderer_override(
+    existing_env: Option<&str>,
+    probed_renderer: Option<&str>,
+) -> Option<String> {
+    if let Some(val) = existing_env {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return None;
+        }
+    }
+    let chosen = probed_renderer
+        .map(str::trim)
+        .filter(|s| matches!(*s, "gl" | "ngl" | "vulkan" | "cairo"))
+        .unwrap_or("gl");
+    Some(chosen.to_string())
+}
+
+#[allow(dead_code)]
+fn parse_probed_gsk_renderer(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim().strip_prefix("LIBREVM_GSK_RENDERER=") {
+            let val = rest.trim().to_ascii_lowercase();
+            if matches!(val.as_str(), "ngl" | "gl" | "vulkan" | "cairo") {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
@@ -504,16 +535,45 @@ mod win {
         None
     }
 
-    fn probe_candidate(candidate: &PythonCandidate, work_dir: &Path) -> Result<(), String> {
+    fn probe_candidate(
+        candidate: &PythonCandidate,
+        work_dir: &Path,
+    ) -> Result<Option<String>, String> {
+        const PROBE_SCRIPT: &str = "\
+import gi\n\
+gi.require_version('Gtk', '4.0')\n\
+gi.require_version('Adw', '1')\n\
+from gi.repository import Gtk, Gdk, Gsk\n\
+chosen = 'gl'\n\
+try:\n\
+    if Gtk.init_check():\n\
+        display = Gdk.Display.get_default()\n\
+        if display is not None:\n\
+            surf = Gdk.Surface.new_toplevel(display)\n\
+            chosen = 'cairo'\n\
+            for name, cls_name in (('gl', 'GLRenderer'), ('vulkan', 'VulkanRenderer')):\n\
+                cls = getattr(Gsk, cls_name, None)\n\
+                if cls is None:\n\
+                    continue\n\
+                try:\n\
+                    r = cls()\n\
+                    if r.realize(surf):\n\
+                        r.unrealize()\n\
+                        chosen = name\n\
+                        break\n\
+                except Exception:\n\
+                    continue\n\
+            surf.destroy()\n\
+except Exception:\n\
+    pass\n\
+print('LIBREVM_GSK_RENDERER=' + chosen)\n";
+
         let mut cmd = Command::new(&candidate.program);
         cmd.args(&candidate.prefix_args)
-            .args([
-                "-c",
-                "import gi; gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1')",
-            ])
+            .args(["-c", PROBE_SCRIPT])
             .current_dir(work_dir)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
 
@@ -528,7 +588,8 @@ mod win {
             .output()
             .map_err(|e| format!("spawn failed for {}: {e}", candidate.description))?;
         if output.status.success() {
-            Ok(())
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            Ok(parse_probed_gsk_renderer(&stdout))
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             Err(if stderr.is_empty() {
@@ -594,11 +655,22 @@ mod win {
             });
         }
 
+        let existing_renderer = env::var("GSK_RENDERER").ok();
         let mut last_err = String::from("No Python 3 + GTK4/Libadwaita runtime found");
         if let Some(f) = log_file {
-            for cand in candidates {
+            for mut cand in candidates {
                 match probe_candidate(&cand, &layout.app_dir) {
-                    Ok(()) => {
+                    Ok(probed) => {
+                        if let Some(chosen) = resolve_gsk_renderer_override(
+                            existing_renderer.as_deref(),
+                            probed.as_deref(),
+                        ) {
+                            let _ =
+                                writeln!(f, "Selected GSK_RENDERER={chosen} (probed={probed:?})");
+                            cand.envs.push(("GSK_RENDERER".to_string(), chosen));
+                        } else if let Some(ref user_ren) = existing_renderer {
+                            let _ = writeln!(f, "Using user GSK_RENDERER={user_ren}");
+                        }
                         let _ = writeln!(f, "Selected Python runtime: {}", cand.description);
                         let _ = f.flush();
                         return Ok(cand);
@@ -611,9 +683,17 @@ mod win {
             }
             let _ = f.flush();
         } else {
-            for cand in candidates {
+            for mut cand in candidates {
                 match probe_candidate(&cand, &layout.app_dir) {
-                    Ok(()) => return Ok(cand),
+                    Ok(probed) => {
+                        if let Some(chosen) = resolve_gsk_renderer_override(
+                            existing_renderer.as_deref(),
+                            probed.as_deref(),
+                        ) {
+                            cand.envs.push(("GSK_RENDERER".to_string(), chosen));
+                        }
+                        return Ok(cand);
+                    }
                     Err(err) => last_err = err,
                 }
             }
@@ -1007,5 +1087,42 @@ mod tests {
         );
         let sep = if cfg!(windows) { ";" } else { ":" };
         assert_eq!(joined, format!("/a{sep}/b{sep}/existing"));
+    }
+
+    #[test]
+    fn test_gsk_renderer_resolution_and_parsing() {
+        // Explicit user override is always preserved
+        assert_eq!(
+            resolve_gsk_renderer_override(Some("vulkan"), Some("ngl")),
+            None
+        );
+        assert_eq!(
+            resolve_gsk_renderer_override(Some("cairo"), Some("gl")),
+            None
+        );
+
+        // When unset or blank, probed hardware renderer is selected (defaulting to ngl)
+        assert_eq!(
+            resolve_gsk_renderer_override(None, Some("ngl")),
+            Some("ngl".to_string())
+        );
+        assert_eq!(
+            resolve_gsk_renderer_override(Some("  "), Some("gl")),
+            Some("gl".to_string())
+        );
+        assert_eq!(
+            resolve_gsk_renderer_override(None, Some("cairo")),
+            Some("cairo".to_string())
+        );
+        assert_eq!(
+            resolve_gsk_renderer_override(None, None),
+            Some("gl".to_string())
+        );
+
+        assert_eq!(
+            parse_probed_gsk_renderer("warn\nLIBREVM_GSK_RENDERER=ngl\n"),
+            Some("ngl".to_string())
+        );
+        assert_eq!(parse_probed_gsk_renderer("LIBREVM_GSK_RENDERER=bad"), None);
     }
 }

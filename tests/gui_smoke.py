@@ -1049,8 +1049,19 @@ class TestGuiSmoke(unittest.TestCase):
     def test_destroy_cleans_up_periodic_refresh_timer(self):
         window = self._create_window()
         self.assertIsNotNone(window._poll_source_id)
-        self.assertIsNotNone(window._monitor_source_id)
+        # Monitor timer must stay idle (None) when not on Monitor page
+        self.assertIsNone(window._monitor_source_id)
         self.assertFalse(window._destroyed)
+
+        # Switching to Monitor starts the on-demand timer; leaving stops it
+        window._select_nav_item("monitor")
+        self.assertIsNotNone(window._monitor_source_id)
+        window._select_nav_item("manage")
+        self.assertIsNone(window._monitor_source_id)
+
+        # Switching back to Monitor and destroying cleans up both timers
+        window._select_nav_item("monitor")
+        self.assertIsNotNone(window._monitor_source_id)
 
         window.destroy()
         self.window = None

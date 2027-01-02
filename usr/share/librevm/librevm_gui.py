@@ -9,6 +9,7 @@ import shutil
 import struct
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -349,19 +350,30 @@ def _vm_os_badge_key(vm: VmConfig) -> str:
     return "other"
 
 
+_OS_BADGE_TEXTURE_CACHE: Dict[Tuple[str, int], Gdk.Texture] = {}
+_BRAND_ICON_TEXTURE_CACHE: Dict[Tuple[str, int], Gdk.Texture] = {}
+_WIN32_ICON_HANDLES_CACHE: Optional[Tuple[Any, Any]] = None
+
+
 def _create_os_badge_widget(vm: VmConfig, size: int = 34) -> Gtk.Widget:
-    """Create a crisp vector SVG OS emblem widget (zero crude black squares)."""
+    """Create a crisp vector SVG OS emblem widget (cached Gdk.Texture; zero crude black squares)."""
     key = _vm_os_badge_key(vm)
     bg, fg, abbr = _OS_BADGE_SPECS.get(key, _OS_BADGE_SPECS["other"])
-    font_size = 13 if len(abbr) <= 2 else 10.5
-    svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="{size}" height="{size}">'
-        f'<rect x="1" y="1" width="34" height="34" rx="9" ry="9" fill="{bg}"/>'
-        f'<rect x="1.5" y="1.5" width="33" height="33" rx="8.5" ry="8.5" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1"/>'
-        f'<text x="18" y="22.5" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="{font_size}" fill="{fg}">{abbr}</text>'
-        f'</svg>'
-    ).encode("utf-8")
+    cache_key = (key, size)
+    cached_tex = _OS_BADGE_TEXTURE_CACHE.get(cache_key)
+    if cached_tex is not None:
+        img = Gtk.Image.new_from_paintable(cached_tex)
+        img.set_pixel_size(size)
+        return img
     if GdkPixbuf is not None:
+        font_size = 13 if len(abbr) <= 2 else 10.5
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="{size}" height="{size}">'
+            f'<rect x="1" y="1" width="34" height="34" rx="9" ry="9" fill="{bg}"/>'
+            f'<rect x="1.5" y="1.5" width="33" height="33" rx="8.5" ry="8.5" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1"/>'
+            f'<text x="18" y="22.5" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="{font_size}" fill="{fg}">{abbr}</text>'
+            f'</svg>'
+        ).encode("utf-8")
         try:
             loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
             loader.set_size(size, size)
@@ -370,6 +382,7 @@ def _create_os_badge_widget(vm: VmConfig, size: int = 34) -> Gtk.Widget:
             pixbuf = loader.get_pixbuf()
             if pixbuf is not None:
                 texture = Gdk.Texture.new_for_pixbuf(pixbuf)
+                _OS_BADGE_TEXTURE_CACHE[cache_key] = texture
                 img = Gtk.Image.new_from_paintable(texture)
                 img.set_pixel_size(size)
                 return img
@@ -398,26 +411,31 @@ def _resolve_windows_ico_path() -> Optional[Path]:
 
 
 def _apply_windows_icon_to_pid(pid: Optional[int] = None) -> bool:
-    """Apply `librevm.ico` via Win32 WM_SETICON (ICON_SMALL + ICON_BIG) to all top-level windows of `pid`."""
+    """Apply `librevm.ico` via Win32 WM_SETICON (cached HICON, safe to run off main thread)."""
+    global _WIN32_ICON_HANDLES_CACHE
     if sys.platform != "win32":
-        return False
-    ico_path = _resolve_windows_ico_path()
-    if ico_path is None:
         return False
     target_pid = int(pid) if pid else os.getpid()
     try:
         user32 = ctypes.windll.user32
-        IMAGE_ICON = 1
-        LR_LOADFROMFILE = 0x0010
         WM_SETICON = 0x0080
         ICON_SMALL = 0
         ICON_BIG = 1
 
-        user32.LoadImageW.restype = ctypes.c_void_p
-        h_small = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
-        h_big = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
-        if not h_small and not h_big:
-            return False
+        if _WIN32_ICON_HANDLES_CACHE is None:
+            ico_path = _resolve_windows_ico_path()
+            if ico_path is None:
+                return False
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x0010
+            user32.LoadImageW.restype = ctypes.c_void_p
+            h_small = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+            h_big = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+            if not h_small and not h_big:
+                return False
+            _WIN32_ICON_HANDLES_CACHE = (h_small, h_big)
+        else:
+            h_small, h_big = _WIN32_ICON_HANDLES_CACHE
 
         applied = [False]
         WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
@@ -725,7 +743,6 @@ popover > contents {
     min-height: 28px;
     min-width: 28px;
     opacity: 0;
-    transition: opacity 120ms ease;
 }
 .vm-row-more-btn.vm-row-more-visible,
 .vm-row-more-btn.vm-row-more-visible > button,
@@ -4016,6 +4033,11 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._monitor_preview_textures: Dict[str, Gdk.Texture] = {}
         self._monitor_card_widgets: Dict[str, Dict[str, Any]] = {}
         self._branded_qemu_pids: Set[int] = set()
+        self._qemu_icon_attempts: Dict[int, int] = {}
+        self._window_icon_applied: bool = False
+        self.active_renderer_name: str = ""
+        self._last_ui_fingerprints: Dict[str, Any] = {}
+        self._storage_usage_cache: Optional[Tuple[float, Dict[str, int]]] = None
         self._destroyed: bool = False
         self._nav_rows: Dict[str, Gtk.ListBoxRow] = {}
         self._nav_labels: Dict[str, Gtk.Label] = {}
@@ -4046,8 +4068,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         self.state.refresh_host_info()
         self.state.refresh_vms()
-        self._poll_source_id = GLib.timeout_add_seconds(5, self._on_periodic_refresh)
-        self._monitor_source_id = GLib.timeout_add(2500, self._on_monitor_tick)
+        self._poll_source_id = GLib.timeout_add_seconds(8, self._on_periodic_refresh)
 
     # ------------------------------------------------------------------
     # Lifecycle, theme & icon setup
@@ -4097,7 +4118,23 @@ class LibreVMWindow(Adw.ApplicationWindow):
     def _create_brand_icon(self, pixel_size: int = 24) -> Gtk.Image:
         icon_path = self._resolve_brand_icon_path()
         if icon_path is not None:
+            cache_key = (str(icon_path), pixel_size)
+            cached = _BRAND_ICON_TEXTURE_CACHE.get(cache_key)
+            if cached is not None:
+                image = Gtk.Image.new_from_paintable(cached)
+                image.set_pixel_size(pixel_size)
+                return image
             try:
+                if GdkPixbuf is not None:
+                    pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                        str(icon_path), pixel_size, pixel_size, True
+                    )
+                    if pixbuf is not None:
+                        tex = Gdk.Texture.new_for_pixbuf(pixbuf)
+                        _BRAND_ICON_TEXTURE_CACHE[cache_key] = tex
+                        image = Gtk.Image.new_from_paintable(tex)
+                        image.set_pixel_size(pixel_size)
+                        return image
                 image = Gtk.Image.new_from_file(str(icon_path))
                 image.set_pixel_size(pixel_size)
                 return image
@@ -4143,8 +4180,16 @@ class LibreVMWindow(Adw.ApplicationWindow):
             save_settings(self._settings)
 
     def _on_window_realized(self, *_args: Any) -> None:
-        if sys.platform == "win32":
-            GLib.idle_add(_apply_windows_icon_to_pid)
+        if not self.active_renderer_name:
+            try:
+                renderer = self.get_renderer() if hasattr(self, "get_renderer") else None
+                if renderer is not None:
+                    self.active_renderer_name = type(renderer).__name__
+            except Exception:
+                self.active_renderer_name = ""
+        if sys.platform == "win32" and not self._window_icon_applied:
+            self._window_icon_applied = True
+            threading.Thread(target=_apply_windows_icon_to_pid, daemon=True).start()
 
     def destroy(self) -> None:
         self._on_window_cleanup()
@@ -4190,19 +4235,63 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._active_about_vm_dialog = None
         return False
 
+    def _start_monitor_timer(self) -> None:
+        if self._destroyed or self._monitor_source_id is not None:
+            return
+        self._monitor_source_id = GLib.timeout_add(3000, self._on_monitor_tick)
+
+    def _stop_monitor_timer(self) -> None:
+        if self._monitor_source_id is not None:
+            try:
+                GLib.source_remove(self._monitor_source_id)
+            except Exception:
+                pass
+            self._monitor_source_id = None
+
     def _on_periodic_refresh(self) -> bool:
         if self._destroyed:
             self._poll_source_id = None
             return False
         self.state.refresh_vms()
-        self.state.refresh_running_telemetry()
-        self._update_host_uptime_and_storage()
-        if sys.platform == "win32":
-            for pid in list(self.state.vm_pids.values()):
-                if pid and pid not in self._branded_qemu_pids:
-                    if _apply_windows_icon_to_pid(pid):
-                        self._branded_qemu_pids.add(pid)
+        has_active = any(
+            vm.status in (VmStatus.RUNNING, VmStatus.PAUSED)
+            for vm in self.state.get_all_vms()
+        )
+        if has_active:
+            self.state.refresh_running_telemetry()
+        visible = (
+            self.content_stack.get_visible_child_name()
+            if hasattr(self, "content_stack")
+            else "manage"
+        )
+        if visible in ("overview", "monitor", "storage"):
+            self._update_host_uptime_and_storage()
+        if sys.platform == "win32" and has_active:
+            pending_pids = [
+                pid
+                for pid in list(self.state.vm_pids.values())
+                if pid
+                and pid not in self._branded_qemu_pids
+                and self._qemu_icon_attempts.get(pid, 0) < 3
+            ]
+            if pending_pids:
+                def _brand_worker(pids: List[int]) -> None:
+                    for pid in pids:
+                        self._qemu_icon_attempts[pid] = self._qemu_icon_attempts.get(pid, 0) + 1
+                        if _apply_windows_icon_to_pid(pid):
+                            self._branded_qemu_pids.add(pid)
+                threading.Thread(target=_brand_worker, args=(pending_pids,), daemon=True).start()
         return True
+
+    def _on_live_metrics_sampled(self, _sample: Dict[str, Any]) -> bool:
+        if self._destroyed:
+            return False
+        if (
+            hasattr(self, "content_stack")
+            and self.content_stack.get_visible_child_name() == "monitor"
+        ):
+            self._update_monitor_page()
+        return False
 
     def _on_monitor_tick(self) -> bool:
         if self._destroyed:
@@ -4211,9 +4300,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
         if not hasattr(self, "content_stack"):
             return True
         if self.content_stack.get_visible_child_name() != "monitor":
-            return True
-        self.state.sample_live_metrics()
-        self._update_monitor_page()
+            self._monitor_source_id = None
+            return False
+        self.state.sample_live_metrics_async(self._on_live_metrics_sampled)
         for vm in self.state.get_all_vms():
             if vm.status == VmStatus.RUNNING:
                 self.state.capture_vm_screendump(vm.id, self._on_screendump_ready)
@@ -4510,11 +4599,16 @@ class LibreVMWindow(Adw.ApplicationWindow):
             self._current_detail_vm_id = None
             self.content_stack.set_visible_child_name(target_page)
             if target_page == "monitor":
-                self.state.sample_live_metrics()
+                self._start_monitor_timer()
                 self._update_monitor_page()
+                self.state.sample_live_metrics_async(self._on_live_metrics_sampled)
                 for vm in self.state.get_all_vms():
                     if vm.status == VmStatus.RUNNING:
                         self.state.capture_vm_screendump(vm.id, self._on_screendump_ready)
+            else:
+                self._stop_monitor_timer()
+                if target_page in ("overview", "storage"):
+                    self._update_host_uptime_and_storage()
             self._update_toolbar_sensitivity()
 
     # ------------------------------------------------------------------
@@ -4531,8 +4625,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         self.content_stack = Gtk.Stack()
         self.content_stack.set_vexpand(True)
-        self.content_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self.content_stack.set_transition_duration(110)
+        self.content_stack.set_transition_type(Gtk.StackTransitionType.NONE)
 
         self._setup_manage_page()
         self._setup_monitor_page()
@@ -5088,8 +5181,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         card.append(header)
 
         revealer = Gtk.Revealer()
-        revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
-        revealer.set_transition_duration(120)
+        revealer.set_transition_type(Gtk.RevealerTransitionType.NONE)
         revealer.set_reveal_child(expanded)
 
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -5512,7 +5604,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
             )
         )
 
-    def _update_manage_page(self) -> None:
+    def _update_manage_page(self, force: bool = False) -> None:
         if not hasattr(self, "vm_list_box"):
             return
         all_vms = sorted(self.state.get_all_vms(), key=lambda vm: vm.name.lower())
@@ -5526,36 +5618,83 @@ class LibreVMWindow(Adw.ApplicationWindow):
         if self._selected_manage_vm_id not in valid_ids:
             self._selected_manage_vm_id = vms[0].id if vms else (all_vms[0].id if all_vms else None)
 
-        self._rebuilding_manage_list = True
-        try:
-            for child in list(self.vm_list_box):
-                self.vm_list_box.remove(child)
-
-            if not vms:
-                empty_text = (
-                    _("No matching virtual machines.")
-                    if query
-                    else _("No virtual machines yet.")
+        lang = get_active_language()
+        list_fp = (
+            lang,
+            query,
+            self._selected_manage_vm_id,
+            tuple(
+                (
+                    vm.id,
+                    vm.name,
+                    vm.status.value,
+                    vm.vcpus,
+                    vm.memory_mb,
+                    vm.disk_size_gb,
+                    vm.os_profile,
+                    vm.os_type.value,
+                    vm.backing_vm_id,
                 )
-                empty_lbl = Gtk.Label(label=empty_text)
-                empty_lbl.add_css_class("dim-label")
-                empty_lbl.set_halign(Gtk.Align.CENTER)
-                empty_lbl.set_margin_top(28)
-                empty_lbl.set_margin_bottom(28)
-                self.vm_list_box.append(empty_lbl)
-            else:
-                selected_row: Optional[Gtk.ListBoxRow] = None
-                for vm in vms:
-                    row = self._create_manage_vm_row(vm)
-                    self.vm_list_box.append(row)
-                    if vm.id == self._selected_manage_vm_id:
-                        selected_row = row
-                if selected_row is not None:
-                    self.vm_list_box.select_row(selected_row)
-        finally:
-            self._rebuilding_manage_list = False
+                for vm in vms
+            ),
+        )
+        if force or self._last_ui_fingerprints.get("manage_list") != list_fp:
+            self._last_ui_fingerprints["manage_list"] = list_fp
+            self._rebuilding_manage_list = True
+            try:
+                for child in list(self.vm_list_box):
+                    self.vm_list_box.remove(child)
 
-        self._render_manage_detail()
+                if not vms:
+                    empty_text = (
+                        _("No matching virtual machines.")
+                        if query
+                        else _("No virtual machines yet.")
+                    )
+                    empty_lbl = Gtk.Label(label=empty_text)
+                    empty_lbl.add_css_class("dim-label")
+                    empty_lbl.set_halign(Gtk.Align.CENTER)
+                    empty_lbl.set_margin_top(28)
+                    empty_lbl.set_margin_bottom(28)
+                    self.vm_list_box.append(empty_lbl)
+                else:
+                    selected_row: Optional[Gtk.ListBoxRow] = None
+                    for vm in vms:
+                        row = self._create_manage_vm_row(vm)
+                        self.vm_list_box.append(row)
+                        if vm.id == self._selected_manage_vm_id:
+                            selected_row = row
+                    if selected_row is not None:
+                        self.vm_list_box.select_row(selected_row)
+            finally:
+                self._rebuilding_manage_list = False
+
+        sel_vm = (
+            self.state.get_vm(self._selected_manage_vm_id)
+            if self._selected_manage_vm_id
+            else None
+        )
+        snaps_for_sel = (
+            self._manage_snapshot_cache.get(sel_vm.id)
+            if sel_vm is not None
+            else None
+        )
+        detail_fp = (
+            lang,
+            len(all_vms),
+            sel_vm.to_dict() if sel_vm is not None else None,
+            self.state.get_vm_console_label(sel_vm.id) if sel_vm is not None else None,
+            self.state.vm_disk_info.get(sel_vm.id) if sel_vm is not None else None,
+            tuple(
+                (s.get("name"), s.get("is_current"), s.get("created_at"))
+                for s in snaps_for_sel
+            )
+            if snaps_for_sel is not None
+            else None,
+        )
+        if force or self._last_ui_fingerprints.get("manage_detail") != detail_fp:
+            self._last_ui_fingerprints["manage_detail"] = detail_fp
+            self._render_manage_detail()
 
     # ------------------------------------------------------------------
     # Multi-VM Live Monitor Page (Host Sparkline + Live Screendump Grid)
@@ -5711,10 +5850,16 @@ class LibreVMWindow(Adw.ApplicationWindow):
         _plot_series(self.state.host_sampler.ram_history, (0.05, 0.58, 0.53, 0.85))
         _plot_series(self.state.host_sampler.cpu_history, (0.10, 0.45, 0.91, 0.95))
 
-    def _update_monitor_page(self) -> None:
+    def _update_monitor_page(self, force: bool = False) -> None:
         if not hasattr(self, "monitor_vm_grid"):
             return
-        vms = sorted(self.state.get_all_vms(), key=lambda x: (0 if x.status == VmStatus.RUNNING else (1 if x.status == VmStatus.PAUSED else 2), x.name.lower()))
+        vms = sorted(
+            self.state.get_all_vms(),
+            key=lambda x: (
+                0 if x.status == VmStatus.RUNNING else (1 if x.status == VmStatus.PAUSED else 2),
+                x.name.lower(),
+            ),
+        )
         running_count = sum(1 for vm in vms if vm.status == VmStatus.RUNNING)
         self._update_stat_card(self.monitor_running_pill, f"{running_count} / {len(vms)}")
 
@@ -5743,7 +5888,17 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.monitor_mem_bar.progress_bar.set_fraction(min(1.0, max(0.0, host_mem_pct / 100.0)))
         self.monitor_mem_bar.value_label.set_text(f"{host_mem_pct:.1f}%")
 
-        if hasattr(self, "monitor_sparkline_area"):
+        # Only trigger sparkline redraw when monitor page is visible and history actually changed
+        spark_fp = (
+            tuple(self.state.host_sampler.cpu_history[-30:]),
+            tuple(self.state.host_sampler.ram_history[-30:]),
+        )
+        if (
+            hasattr(self, "monitor_sparkline_area")
+            and self.content_stack.get_visible_child_name() == "monitor"
+            and (force or self._last_ui_fingerprints.get("monitor_spark") != spark_fp)
+        ):
+            self._last_ui_fingerprints["monitor_spark"] = spark_fp
             self.monitor_sparkline_area.queue_draw()
 
         display_vms = [
@@ -5751,6 +5906,58 @@ class LibreVMWindow(Adw.ApplicationWindow):
             if self._monitor_show_stopped or vm.status in (VmStatus.RUNNING, VmStatus.PAUSED)
         ]
 
+        grid_fp = (
+            get_active_language(),
+            self._monitor_show_stopped,
+            tuple(
+                (
+                    vm.id,
+                    vm.name,
+                    vm.status.value,
+                    vm.vcpus,
+                    vm.memory_mb,
+                    vm.disk_size_gb,
+                    vm.os_profile,
+                    vm.os_type.value,
+                    vm.network_mode.value,
+                )
+                for vm in display_vms
+            ),
+        )
+        if not force and self._last_ui_fingerprints.get("monitor_grid") == grid_fp:
+            # In-place update of dynamic CPU%, RAM%, and Uptime labels (ZERO widget destruction!)
+            for vm in display_vms:
+                widgets = self._monitor_card_widgets.get(vm.id)
+                if widgets is None:
+                    continue
+                metrics = self.state.vm_metrics.get(vm.id, {})
+                cpu_host_pct = (
+                    float(metrics.get("cpu_host_pct", 0.0))
+                    if vm.status == VmStatus.RUNNING
+                    else 0.0
+                )
+                ram_rss_mb = (
+                    float(metrics.get("ram_rss_mb", metrics.get("rss_mb", 0.0)))
+                    if vm.status in (VmStatus.RUNNING, VmStatus.PAUSED)
+                    else 0.0
+                )
+                ram_pct = (
+                    float(metrics.get("ram_pct", 0.0))
+                    if vm.status in (VmStatus.RUNNING, VmStatus.PAUSED)
+                    else 0.0
+                )
+                widgets["cpu_val"].set_text(f"{cpu_host_pct:.1f}% · {vm.vcpus} vCPU")
+                widgets["cpu_bar"].set_fraction(min(1.0, max(0.0, cpu_host_pct / 100.0)))
+                widgets["ram_val"].set_text(
+                    f"{int(round(ram_rss_mb))} / {vm.memory_mb} MB ({ram_pct:.0f}%)"
+                )
+                widgets["ram_bar"].set_fraction(min(1.0, max(0.0, ram_pct / 100.0)))
+                widgets["meta_lbl"].set_text(
+                    f"{vm.disk_size_gb} GB · {vm.network_mode.value} · {self.state.get_vm_uptime(vm.id)}"
+                )
+            return
+
+        self._last_ui_fingerprints["monitor_grid"] = grid_fp
         for child in list(self.monitor_vm_grid):
             self.monitor_vm_grid.remove(child)
         self._monitor_card_widgets.clear()
@@ -5845,15 +6052,10 @@ class LibreVMWindow(Adw.ApplicationWindow):
         preview_frame.append(overlay)
         card.append(preview_frame)
 
-        self._monitor_card_widgets[vm.id] = {
-            "picture": pic,
-            "placeholder": placeholder,
-        }
-
         # Real per-VM CPU % and RAM % from QEMU PID
         metrics = self.state.vm_metrics.get(vm.id, {})
         cpu_host_pct = float(metrics.get("cpu_host_pct", 0.0)) if vm.status == VmStatus.RUNNING else 0.0
-        ram_rss_mb = float(metrics.get("ram_rss_mb", 0.0)) if vm.status in (VmStatus.RUNNING, VmStatus.PAUSED) else 0.0
+        ram_rss_mb = float(metrics.get("ram_rss_mb", metrics.get("rss_mb", 0.0))) if vm.status in (VmStatus.RUNNING, VmStatus.PAUSED) else 0.0
         ram_pct = float(metrics.get("ram_pct", 0.0)) if vm.status in (VmStatus.RUNNING, VmStatus.PAUSED) else 0.0
 
         cpu_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -5898,6 +6100,16 @@ class LibreVMWindow(Adw.ApplicationWindow):
         meta_lbl.set_halign(Gtk.Align.START)
         meta_lbl.set_ellipsize(3)
         card.append(meta_lbl)
+
+        self._monitor_card_widgets[vm.id] = {
+            "picture": pic,
+            "placeholder": placeholder,
+            "cpu_val": cpu_v,
+            "cpu_bar": cpu_bar,
+            "ram_val": ram_v,
+            "ram_bar": ram_bar,
+            "meta_lbl": meta_lbl,
+        }
 
         # Compact quick controls
         ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -6324,15 +6536,25 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._update_overview()
         self._update_manage_page()
         self._update_monitor_page()
-        self._update_host_manage_page()
-        self._update_storage_page()
-        self._update_networking_page()
-        self._update_recent_tasks()
+        self._update_host_manage_page(force=False)
+        self._update_storage_page(force=False)
+        self._update_networking_page(force=False)
+        self._update_recent_tasks(force=False)
         self._update_toolbar_sensitivity()
+
+    def _get_cached_storage_usage(self, ttl: float = 15.0) -> Dict[str, int]:
+        now = time.monotonic()
+        if self._storage_usage_cache is not None:
+            ts, data = self._storage_usage_cache
+            if (now - ts) < ttl:
+                return data
+        data = get_storage_usage()
+        self._storage_usage_cache = (now, data)
+        return data
 
     def _update_host_uptime_and_storage(self) -> None:
         self.host_uptime_val.set_text(format_duration(get_host_uptime_seconds()))
-        storage = get_storage_usage()
+        storage = self._get_cached_storage_usage()
         total_gb = storage["total_gb"]
         used_gb = storage["used_gb"]
         free_gb = storage["free_gb"]
@@ -6441,8 +6663,27 @@ class LibreVMWindow(Adw.ApplicationWindow):
     def _update_vm_list(self) -> None:
         self._update_manage_page()
 
-    def _update_host_manage_page(self) -> None:
+    def _update_host_manage_page(self, force: bool = True) -> None:
         hi = self.state.host_info
+        vm_ids_names = tuple(
+            (vm.id, vm.name)
+            for vm in sorted(self.state.get_all_vms(), key=lambda x: x.name.lower())
+        )
+        host_fp = (
+            get_active_language(),
+            hi.qemu_binary if hi else None,
+            hi.qemu_img_binary if hi else None,
+            hi.qemu_version if hi else None,
+            (hi.kvm_available, hi.kvm_accessible) if hi else None,
+            tuple(hi.ovmf_code_paths) if hi else (),
+            tuple(hi.ovmf_vars_paths) if hi else (),
+            self.state.core_binary,
+            vm_ids_names,
+        )
+        if not force and self._last_ui_fingerprints.get("host_manage") == host_fp:
+            return
+        self._last_ui_fingerprints["host_manage"] = host_fp
+
         self._clear_box(self.manage_caps_box)
         self._clear_box(self.manage_firmware_box)
         self._clear_box(self.manage_settings_box)
@@ -6603,8 +6844,27 @@ class LibreVMWindow(Adw.ApplicationWindow):
     def _update_host_monitor_page(self) -> None:
         self._update_monitor_page()
 
-    def _update_storage_page(self) -> None:
+    def _update_storage_page(self, force: bool = True) -> None:
         vms = sorted(self.state.get_all_vms(), key=lambda x: x.name.lower())
+        storage_fp = (
+            get_active_language(),
+            tuple(
+                (
+                    vm.id,
+                    vm.name,
+                    vm.status.value,
+                    vm.disk_size_gb,
+                    vm.iso_path,
+                    vm.firmware.value,
+                    vm.backing_vm_id,
+                    tuple(sorted((self.state.vm_disk_info.get(vm.id) or {}).items())),
+                )
+                for vm in vms
+            ),
+        )
+        if not force and self._last_ui_fingerprints.get("storage") == storage_fp:
+            return
+        self._last_ui_fingerprints["storage"] = storage_fp
         self._clear_box(self.storage_vm_list_box)
 
         if not vms:
@@ -6767,8 +7027,27 @@ class LibreVMWindow(Adw.ApplicationWindow):
         dialog.present()
         return dialog
 
-    def _update_networking_page(self) -> None:
+    def _update_networking_page(self, force: bool = True) -> None:
         vms = sorted(self.state.get_all_vms(), key=lambda x: x.name.lower())
+        net_fp = (
+            get_active_language(),
+            tuple(
+                (
+                    vm.id,
+                    vm.name,
+                    vm.status.value,
+                    vm.network_mode.value,
+                    vm.nic_model.value,
+                    vm.mac_address,
+                    bool(vm.link_up),
+                    len(vm.port_forwards),
+                )
+                for vm in vms
+            ),
+        )
+        if not force and self._last_ui_fingerprints.get("networking") == net_fp:
+            return
+        self._last_ui_fingerprints["networking"] = net_fp
         self._clear_box(self.network_switches_box)
         self._clear_box(self.network_vms_box)
 
@@ -6923,8 +7202,18 @@ class LibreVMWindow(Adw.ApplicationWindow):
         dialog.present()
         return dialog
 
-    def _update_recent_tasks(self) -> None:
+    def _update_recent_tasks(self, force: bool = True) -> None:
         tasks = self.state.get_recent_tasks()
+        tasks_fp = (
+            get_active_language(),
+            tuple(
+                (t.id, t.task, t.target, t.status, t.result, t.completed_at)
+                for t in tasks
+            ),
+        )
+        if not force and self._last_ui_fingerprints.get("tasks") == tasks_fp:
+            return
+        self._last_ui_fingerprints["tasks"] = tasks_fp
         self.tasks_count_label.set_text(str(len(tasks)))
 
         if hasattr(self, "tasks_dot_label"):
@@ -7122,6 +7411,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         finally:
             self._updating_settings_controls = False
 
+        self._last_ui_fingerprints.clear()
         self._retranslate_static_ui()
         self._update_ui()
 

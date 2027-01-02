@@ -350,6 +350,7 @@ call :maybe_pause
 exit /b 1
 
 :launch_gui
+if "%GSK_RENDERER%"=="" set "GSK_RENDERER=gl"
 set "ERR_TMP=%TEMP%\librevm-gui-err-%RANDOM%%RANDOM%.tmp"
 if "%SELECTED_PY_MODE%"=="bin" (
     "%SELECTED_PY_BIN%" "%GUI_SCRIPT%"%GUI_ARGS% 2>"%ERR_TMP%"

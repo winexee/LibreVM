@@ -535,7 +535,10 @@ class LibreVMState:
         self.proc_sampler = ProcessResourceSampler()
         self.recent_tasks: List[TaskRecord] = []
         self._task_seq: int = 0
+        self._vms_poll_in_flight: bool = False
+        self._has_loaded_vms: bool = False
         self._telemetry_poll_in_flight: bool = False
+        self._metrics_sample_in_flight: bool = False
         self._screendump_in_flight: set = set()
 
     @property
@@ -728,13 +731,23 @@ class LibreVMState:
         threading.Thread(target=worker, daemon=True).start()
 
     def refresh_vms(self) -> None:
+        with self._lock:
+            if self._vms_poll_in_flight:
+                return
+            self._vms_poll_in_flight = True
+
         def worker():
+            changed = False
             try:
                 data = self._run_core_command(["list"])
                 vms_data = data.get("vms", [])
                 now = time.monotonic()
                 with self._lock:
+                    prev_snapshot = {vid: vm.to_dict() for vid, vm in self.vms.items()}
                     new_vms = {vm["id"]: VmConfig.from_dict(vm) for vm in vms_data}
+                    new_snapshot = {vid: vm.to_dict() for vid, vm in new_vms.items()}
+                    changed = (not self._has_loaded_vms) or (new_snapshot != prev_snapshot)
+                    self._has_loaded_vms = True
                     self.vms = new_vms
                     valid_ids = set(new_vms.keys())
                     for vm_id in list(self.vm_started_at.keys()):
@@ -762,7 +775,10 @@ class LibreVMState:
             except RuntimeError as e:
                 print(f"Failed to refresh VMs: {e}")
             finally:
-                self._notify()
+                with self._lock:
+                    self._vms_poll_in_flight = False
+                if changed:
+                    self._notify()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -780,6 +796,7 @@ class LibreVMState:
             self._telemetry_poll_in_flight = True
 
         def worker():
+            changed = False
             try:
                 for vm_id in running_ids:
                     try:
@@ -802,8 +819,9 @@ class LibreVMState:
 
                         with self._lock:
                             vm = self.vms.get(vm_id)
-                            if vm is not None and parsed_status is not None:
+                            if vm is not None and parsed_status is not None and vm.status != parsed_status:
                                 vm.status = parsed_status
+                                changed = True
 
                             effective_status = (
                                 parsed_status
@@ -811,19 +829,31 @@ class LibreVMState:
                                 else (vm.status if vm is not None else VmStatus.STOPPED)
                             )
 
-                            if isinstance(disk, dict):
+                            if isinstance(disk, dict) and self.vm_disk_info.get(vm_id) != disk:
                                 self.vm_disk_info[vm_id] = disk
+                                changed = True
 
                             if effective_status in (VmStatus.RUNNING, VmStatus.PAUSED):
                                 if isinstance(display, dict):
-                                    self.vm_displays[vm_id] = display
-                                else:
+                                    if self.vm_displays.get(vm_id) != display:
+                                        self.vm_displays[vm_id] = display
+                                        changed = True
+                                elif vm_id in self.vm_displays:
                                     self.vm_displays.pop(vm_id, None)
-                                if isinstance(pid_val, int) and pid_val > 0:
+                                    changed = True
+                                if isinstance(pid_val, int) and pid_val > 0 and self.vm_pids.get(vm_id) != pid_val:
                                     self.vm_pids[vm_id] = pid_val
+                                    changed = True
                                 if effective_status == VmStatus.RUNNING and vm_id not in self.vm_started_at:
                                     self.vm_started_at[vm_id] = now
+                                    changed = True
                             else:
+                                if (
+                                    vm_id in self.vm_displays
+                                    or vm_id in self.vm_started_at
+                                    or vm_id in self.vm_pids
+                                ):
+                                    changed = True
                                 self.vm_displays.pop(vm_id, None)
                                 self.vm_started_at.pop(vm_id, None)
                                 self.vm_pids.pop(vm_id, None)
@@ -833,7 +863,8 @@ class LibreVMState:
             finally:
                 with self._lock:
                     self._telemetry_poll_in_flight = False
-                self._notify()
+                if changed:
+                    self._notify()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1555,6 +1586,29 @@ class LibreVMState:
         self.proc_sampler.prune(active_pids)
         return host_sample
 
+    def sample_live_metrics_async(
+        self, callback: Optional[Callable[[Dict[str, Any]], None]] = None
+    ) -> None:
+        """Sample host & per-VM metrics on a background thread so GTK main loop never blocks."""
+        with self._lock:
+            if self._metrics_sample_in_flight:
+                return
+            self._metrics_sample_in_flight = True
+
+        def worker():
+            sample: Dict[str, Any] = {}
+            try:
+                sample = self.sample_live_metrics()
+            except Exception:
+                sample = {}
+            finally:
+                with self._lock:
+                    self._metrics_sample_in_flight = False
+                if callback is not None:
+                    GLib.idle_add(callback, sample)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def capture_vm_screendump(
         self,
         vm_id: str,
@@ -2097,6 +2151,7 @@ class ProcessResourceSampler:
             "cpu_host_pct": round(cpu_host_pct, 1),
             "cpu_vcpu_pct": round(cpu_vcpu_pct, 1),
             "rss_mb": round(rss_mb, 1),
+            "ram_rss_mb": round(rss_mb, 1),
             "ram_pct": round(ram_pct, 1),
         }
 
