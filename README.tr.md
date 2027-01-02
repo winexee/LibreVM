@@ -1,22 +1,22 @@
-# LibreVM — Modern Sanal Makine Yöneticisi (`v1.3.0`)
+# LibreVM — Modern Sanal Makine Yöneticisi (`v1.4.0`)
 
 [English Version](README.md) | **Türkçe**
 
-[![Sürüm: v1.3.0](https://img.shields.io/badge/Release-v1.3.0-1d70b8.svg)](https://github.com/winexee/LibreVM/releases/latest)
+[![Sürüm: v1.4.0](https://img.shields.io/badge/Release-v1.4.0-1d70b8.svg)](https://github.com/winexee/LibreVM/releases/latest)
 [![Lisans: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 LibreVM, **VMware ESXi Host Client** tarzı arayüzü, Rust tabanlı sanallaştırma çekirdeği ve çevrimdışı `.deb` paketleme desteği ile geliştirilmiş modern, güvenli ve kullanıcı dostu bir sanal makine yöneticisidir.
 
-## ⬇️ İndirme (`v1.3.0`)
+## ⬇️ İndirme (`v1.4.0`)
 
 Hazır çevrimdışı kurulum paketleri ve doğrulama özetleri [GitHub Releases](https://github.com/winexee/LibreVM/releases/latest) sayfasında yayınlanır:
 
 | Platform | Paket Türü | Doğrudan İndirme |
 |----------|------------|------------------|
-| **Ubuntu 24.04 LTS (x86_64)** | Çevrimdışı `.deb` paketi | [`librevm_1.3.0-1_amd64_ubuntu2404.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.3.0-1_amd64_ubuntu2404.deb) |
-| **Debian 12 Bookworm (x86_64)** | Çevrimdışı `.deb` paketi | [`librevm_1.3.0-1_amd64_debian12.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.3.0-1_amd64_debian12.deb) |
-| **Debian 13 Trixie (x86_64)** | Çevrimdışı `.deb` paketi | [`librevm_1.3.0-1_amd64_debian13.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.3.0-1_amd64_debian13.deb) |
-| **Windows 10/11 (x64)** | Çevrimdışı Inno Setup kurulumu (gömülü GTK4/Libadwaita arayüz çalışma zamanı) | [`LibreVM-1.3.0-windows-x64-setup.exe`](https://github.com/winexee/LibreVM/releases/latest/download/LibreVM-1.3.0-windows-x64-setup.exe) |
+| **Ubuntu 24.04 LTS (x86_64)** | Çevrimdışı `.deb` paketi | [`librevm_1.4.0-1_amd64_ubuntu2404.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.4.0-1_amd64_ubuntu2404.deb) |
+| **Debian 12 Bookworm (x86_64)** | Çevrimdışı `.deb` paketi | [`librevm_1.4.0-1_amd64_debian12.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.4.0-1_amd64_debian12.deb) |
+| **Debian 13 Trixie (x86_64)** | Çevrimdışı `.deb` paketi | [`librevm_1.4.0-1_amd64_debian13.deb`](https://github.com/winexee/LibreVM/releases/latest/download/librevm_1.4.0-1_amd64_debian13.deb) |
+| **Windows 10/11 (x64)** | Çevrimdışı Inno Setup kurulumu (gömülü GTK4/Libadwaita arayüz çalışma zamanı) | [`LibreVM-1.4.0-windows-x64-setup.exe`](https://github.com/winexee/LibreVM/releases/latest/download/LibreVM-1.4.0-windows-x64-setup.exe) |
 | **Doğrulama Özeti** | SHA-256 listesi | [`SHA256SUMS.txt`](https://github.com/winexee/LibreVM/releases/latest/download/SHA256SUMS.txt) |
 
 ### Çevrimdışı `.deb` Kurulumu (Linux)
@@ -26,14 +26,14 @@ Hazır çevrimdışı kurulum paketleri ve doğrulama özetleri [GitHub Releases
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
 # Çevrimdışı paketi kur (QEMU/OVMF/xorriso/Libadwaita harici indirme gerektirmez)
-sudo dpkg -i librevm_1.3.0-1_amd64_*.deb
+sudo dpkg -i librevm_1.4.0-1_amd64_*.deb
 ```
 
 ### Paketleme ve Platform Sınırlamaları
 
 - **Çevrimdışı `/opt/librevm` Çalışma Zamanı Paketi:** `.deb` paketleri `librevm-core`, `qemu-system-x86_64`, `qemu-img`, `xorriso`, SPICE istemcisi, OVMF UEFI firmware, QEMU BIOS/ROM verileri, GTK4/Libadwaita/PyGObject kütüphaneleri/typelib'leri ve derlenmiş `.mo` çevirilerini `/opt/librevm` altında taşır.
 - **Paket Dışında Bırakılan Temel Sistem Bileşenleri:** ABI ve sürücü uyumluluğu nedeniyle `libc6`, Linux çekirdeği `/dev/kvm`, ana bilgisayar GPU/OpenGL/Vulkan/X11/Wayland sürücüleri, `dbus` ve sistem `python3` çalışma zamanı hedef işletim sisteminden sağlanır. Debian 12 (Bookworm) Libadwaita 1.2 sunduğu için bazı güncel Libadwaita bileşenleri `>= 1.5` (Ubuntu 24.04 / Debian 13) hedefler.
-- **Windows x64 Durumu:** `LibreVM-1.3.0-windows-x64-setup.exe` paketi penceresiz `librevm.exe` başlatıcısını (gömülü çok boyutlu `librevm.ico` ve tek örnek kilidiyle), `librevm-core.exe` ikilisini, gömülü MSYS2 UCRT64 Python + GTK4/Libadwaita çalışma zamanını ve x86_64 QEMU (`qemu-system-x86_64.exe`, `qemu-img.exe`, EDK2 UEFI firmware `edk2-x86_64-code.fd` / `edk2-i386-vars.fd`) bileşenlerini birlikte taşır. Windows çekirdek arka ucu **WHPX** donanım hızlandırmasını (`optionalfeatures.exe` veya `DISM /online /Enable-Feature /FeatureName:HypervisorPlatform /All` ile açılır; gerekirse `LIBREVM_WHPX_IRQCHIP=off|on|split|default` ile ayarlanabilir; kapalıysa otomatik çok iş parçacıklı **TCG** geri dönüşü yapılır), `127.0.0.1` **TCP QMP** yaşam döngüsü yönetimini (`start`/`stop`/`reboot`/`telemetry`), Win32 `LockFileEx` dosya kilitlemeyi, her VM klasörüne yazılabilir `OVMF_VARS.fd` kopyalamayı ve yerel GTK/SDL (veya `127.0.0.1` VNC) konsolunu destekler. Kalan platform notları: Linux KVM en yüksek performanslı birincil platform olmayı sürdürür; Windows'ta Linux kimlik otomasyonu (`seed.iso`) için parola/SSH anahtarı girildiğinde `xorriso` gerekir; dosya izolasyonu POSIX `0600` yerine kullanıcı profili (`%LOCALAPPDATA%`) ACL'lerine dayanır.
+- **Windows x64 Durumu:** `LibreVM-1.4.0-windows-x64-setup.exe` paketi penceresiz `librevm.exe` başlatıcısını (gömülü çok boyutlu `librevm.ico` ve tek örnek kilidiyle), `librevm-core.exe` ikilisini, gömülü MSYS2 UCRT64 Python + GTK4/Libadwaita çalışma zamanını ve x86_64 QEMU (`qemu-system-x86_64.exe`, `qemu-img.exe`, EDK2 UEFI firmware `edk2-x86_64-code.fd` / `edk2-i386-vars.fd`) bileşenlerini birlikte taşır. Windows çekirdek arka ucu **WHPX** donanım hızlandırmasını (`optionalfeatures.exe` veya `DISM /online /Enable-Feature /FeatureName:HypervisorPlatform /All` ile açılır; gerekirse `LIBREVM_WHPX_IRQCHIP=off|on|split|default` ile ayarlanabilir; kapalıysa otomatik çok iş parçacıklı **TCG** geri dönüşü yapılır), `127.0.0.1` **TCP QMP** yaşam döngüsü yönetimini (`start`/`stop`/`reboot`/`telemetry`), Win32 `LockFileEx` dosya kilitlemeyi, her VM klasörüne yazılabilir `OVMF_VARS.fd` kopyalamayı ve yerel GTK/SDL (veya `127.0.0.1` VNC) konsolunu destekler. Kalan platform notları: Linux KVM en yüksek performanslı birincil platform olmayı sürdürür; Windows'ta Linux kimlik otomasyonu (`seed.iso`) için parola/SSH anahtarı girildiğinde `xorriso` gerekir; dosya izolasyonu POSIX `0600` yerine kullanıcı profili (`%LOCALAPPDATA%`) ACL'lerine dayanır.
 
 ## 🏗️ Mimari
 
@@ -175,7 +175,7 @@ librevm/
 │   │   └── hypervisor.rs               # QEMU argümanları, QMP, SPICE, süreç yönetimi
 │   └── tests/integration.rs            # Entegrasyon testleri
 ├── usr/share/librevm/                  # Python GUI modülleri
-│   ├── __init__.py                     # Paket sürümü (1.3.0)
+│   ├── __init__.py                     # Paket sürümü (1.4.0)
 │   ├── librevm.svg                     # Tek renkli uygulama simgesi
 │   ├── librevm_gui.py                  # ESXi tarzı ana GTK4/Libadwaita penceresi
 │   └── librevm_state.py                # Thread-safe durum önbelleği, görev izleyici, IPC
