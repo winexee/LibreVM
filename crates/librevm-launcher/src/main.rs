@@ -129,6 +129,39 @@ fn prepend_path_entries(prefix_dirs: &[PathBuf], existing: Option<&str>) -> Stri
 }
 
 #[allow(dead_code)]
+const RUNTIME_PROBE_SCRIPT: &str = concat!(
+    "import gi\n",
+    "gi.require_version('Gtk', '4.0')\n",
+    "gi.require_version('Adw', '1')\n",
+    "chosen = 'gl'\n",
+    "try:\n",
+    "    from gi.repository import Gtk, Gdk, Gsk\n",
+    "    if Gtk.init_check():\n",
+    "        display = Gdk.Display.get_default()\n",
+    "        if display is not None:\n",
+    "            surf = Gdk.Surface.new_toplevel(display)\n",
+    "            try:\n",
+    "                chosen = 'cairo'\n",
+    "                for name, cls_name in (('gl', 'GLRenderer'), ('vulkan', 'VulkanRenderer')):\n",
+    "                    cls = getattr(Gsk, cls_name, None)\n",
+    "                    if cls is None:\n",
+    "                        continue\n",
+    "                    try:\n",
+    "                        r = cls()\n",
+    "                        if r.realize(surf):\n",
+    "                            r.unrealize()\n",
+    "                            chosen = name\n",
+    "                            break\n",
+    "                    except Exception:\n",
+    "                        continue\n",
+    "            finally:\n",
+    "                surf.destroy()\n",
+    "except Exception as exc:\n",
+    "    print('LIBREVM_GSK_PROBE_WARN=' + str(exc))\n",
+    "print('LIBREVM_GSK_RENDERER=' + chosen)\n",
+);
+
+#[allow(dead_code)]
 fn resolve_gsk_renderer_override(
     existing_env: Option<&str>,
     probed_renderer: Option<&str>,
@@ -539,38 +572,9 @@ mod win {
         candidate: &PythonCandidate,
         work_dir: &Path,
     ) -> Result<Option<String>, String> {
-        const PROBE_SCRIPT: &str = "\
-import gi\n\
-gi.require_version('Gtk', '4.0')\n\
-gi.require_version('Adw', '1')\n\
-from gi.repository import Gtk, Gdk, Gsk\n\
-chosen = 'gl'\n\
-try:\n\
-    if Gtk.init_check():\n\
-        display = Gdk.Display.get_default()\n\
-        if display is not None:\n\
-            surf = Gdk.Surface.new_toplevel(display)\n\
-            chosen = 'cairo'\n\
-            for name, cls_name in (('gl', 'GLRenderer'), ('vulkan', 'VulkanRenderer')):\n\
-                cls = getattr(Gsk, cls_name, None)\n\
-                if cls is None:\n\
-                    continue\n\
-                try:\n\
-                    r = cls()\n\
-                    if r.realize(surf):\n\
-                        r.unrealize()\n\
-                        chosen = name\n\
-                        break\n\
-                except Exception:\n\
-                    continue\n\
-            surf.destroy()\n\
-except Exception:\n\
-    pass\n\
-print('LIBREVM_GSK_RENDERER=' + chosen)\n";
-
         let mut cmd = Command::new(&candidate.program);
         cmd.args(&candidate.prefix_args)
-            .args(["-c", PROBE_SCRIPT])
+            .args(["-c", RUNTIME_PROBE_SCRIPT])
             .current_dir(work_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1124,5 +1128,56 @@ mod tests {
             Some("ngl".to_string())
         );
         assert_eq!(parse_probed_gsk_renderer("LIBREVM_GSK_RENDERER=bad"), None);
+    }
+
+    #[test]
+    fn test_runtime_probe_script_valid_python_syntax() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let candidates: &[(&str, &[&str])] = if cfg!(windows) {
+            &[("py", &["-3"]), ("python", &[]), ("python3", &[])]
+        } else {
+            &[("python3", &[]), ("python", &[])]
+        };
+
+        let mut ran = false;
+        for (bin, prefix) in candidates {
+            let mut child = match Command::new(bin)
+                .args(*prefix)
+                .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(RUNTIME_PROBE_SCRIPT.as_bytes())
+                    .expect("failed to write probe script to python stdin");
+            }
+            let output = child
+                .wait_with_output()
+                .expect("failed waiting for python ast.parse");
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                // Skip WindowsApps stub if it fails to run python itself
+                if stderr.contains("Microsoft Store") || stderr.contains("WindowsApps") {
+                    continue;
+                }
+                panic!(
+                    "RUNTIME_PROBE_SCRIPT failed Python ast.parse() via {bin}: {stderr}\nScript:\n{RUNTIME_PROBE_SCRIPT}"
+                );
+            }
+            ran = true;
+            break;
+        }
+        assert!(
+            ran,
+            "Expected a Python 3 interpreter to validate RUNTIME_PROBE_SCRIPT syntax"
+        );
     }
 }
