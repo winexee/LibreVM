@@ -342,10 +342,28 @@ def get_default_vms_dir() -> Path:
     return base / "librevm" / "vms"
 
 
+SIDEBAR_DEFAULT_WIDTH = 240
+SIDEBAR_MIN_WIDTH = 180
+SIDEBAR_MAX_WIDTH = 420
+
+
+def normalize_sidebar_width(raw: Any) -> int:
+    """Normalize and clamp persisted sidebar width to [180, 420] px (default 240)."""
+    try:
+        val = int(round(float(raw)))
+    except (TypeError, ValueError):
+        return SIDEBAR_DEFAULT_WIDTH
+    return max(SIDEBAR_MIN_WIDTH, min(SIDEBAR_MAX_WIDTH, val))
+
+
 def load_settings(path: Optional[Path] = None) -> Dict[str, Any]:
-    """Load persisted user settings (language and theme) safely with defaults."""
+    """Load persisted user settings (language, theme, and sidebar_width) safely with defaults."""
     target = Path(path) if path is not None else get_settings_path()
-    defaults: Dict[str, Any] = {"language": None, "theme": "system"}
+    defaults: Dict[str, Any] = {
+        "language": None,
+        "theme": "system",
+        "sidebar_width": SIDEBAR_DEFAULT_WIDTH,
+    }
     try:
         if not target.is_file():
             return defaults
@@ -355,6 +373,7 @@ def load_settings(path: Optional[Path] = None) -> Dict[str, Any]:
         return {
             "language": normalize_language_code(raw.get("language")),
             "theme": normalize_theme(raw.get("theme")),
+            "sidebar_width": normalize_sidebar_width(raw.get("sidebar_width")),
         }
     except (OSError, ValueError, TypeError):
         return defaults
@@ -366,6 +385,7 @@ def save_settings(settings: Dict[str, Any], path: Optional[Path] = None) -> bool
     payload: Dict[str, Any] = {
         "language": normalize_language_code(settings.get("language")),
         "theme": normalize_theme(settings.get("theme")),
+        "sidebar_width": normalize_sidebar_width(settings.get("sidebar_width")),
     }
     try:
         target.parent.mkdir(parents=True, exist_ok=True)

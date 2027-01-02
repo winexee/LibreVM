@@ -47,8 +47,12 @@ from librevm_state import (
     get_startup_log_path,
     get_storage_usage,
     get_vm_stderr_log_path,
+    SIDEBAR_DEFAULT_WIDTH,
+    SIDEBAR_MAX_WIDTH,
+    SIDEBAR_MIN_WIDTH,
     load_settings,
     normalize_language_code,
+    normalize_sidebar_width,
     normalize_theme,
     read_log_tail,
     resolve_startup_language,
@@ -69,7 +73,9 @@ APP_ID = "org.librevm.LibreVM"
 TRANSLATION_DOMAIN = "librevm"
 GITHUB_URL = "https://github.com/winexee/LibreVM"
 
-NAV_EXPANDED_WIDTH = 264
+NAV_EXPANDED_WIDTH = SIDEBAR_DEFAULT_WIDTH
+NAV_MIN_WIDTH = SIDEBAR_MIN_WIDTH
+NAV_MAX_WIDTH = SIDEBAR_MAX_WIDTH
 NAV_RAIL_WIDTH = 54
 
 
@@ -410,8 +416,10 @@ def _resolve_windows_ico_path() -> Optional[Path]:
     return None
 
 
-def _apply_windows_icon_to_pid(pid: Optional[int] = None) -> bool:
-    """Apply `librevm.ico` via Win32 WM_SETICON (cached HICON, safe to run off main thread)."""
+def _apply_windows_icon_to_pid(
+    pid: Optional[int] = None, resize_small_window: bool = False
+) -> bool:
+    """Apply `librevm.ico` via Win32 WM_SETICON (and optionally size/center small QEMU windows to ~1280x760)."""
     global _WIN32_ICON_HANDLES_CACHE
     if sys.platform != "win32":
         return False
@@ -421,21 +429,35 @@ def _apply_windows_icon_to_pid(pid: Optional[int] = None) -> bool:
         WM_SETICON = 0x0080
         ICON_SMALL = 0
         ICON_BIG = 1
+        SPI_GETWORKAREA = 0x0030
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
 
         if _WIN32_ICON_HANDLES_CACHE is None:
             ico_path = _resolve_windows_ico_path()
-            if ico_path is None:
-                return False
-            IMAGE_ICON = 1
-            LR_LOADFROMFILE = 0x0010
-            user32.LoadImageW.restype = ctypes.c_void_p
-            h_small = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
-            h_big = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
-            if not h_small and not h_big:
-                return False
-            _WIN32_ICON_HANDLES_CACHE = (h_small, h_big)
-        else:
-            h_small, h_big = _WIN32_ICON_HANDLES_CACHE
+            if ico_path is not None:
+                IMAGE_ICON = 1
+                LR_LOADFROMFILE = 0x0010
+                user32.LoadImageW.restype = ctypes.c_void_p
+                h_small = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+                h_big = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+                if h_small or h_big:
+                    _WIN32_ICON_HANDLES_CACHE = (h_small, h_big)
+        h_small, h_big = _WIN32_ICON_HANDLES_CACHE or (None, None)
+
+        work_area = RECT()
+        has_work_area = bool(
+            resize_small_window
+            and user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(work_area), 0)
+        )
 
         applied = [False]
         WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
@@ -448,6 +470,31 @@ def _apply_windows_icon_to_pid(pid: Optional[int] = None) -> bool:
                     user32.SendMessageW(ctypes.c_void_p(hwnd), WM_SETICON, ICON_SMALL, ctypes.c_void_p(h_small))
                 if h_big:
                     user32.SendMessageW(ctypes.c_void_p(hwnd), WM_SETICON, ICON_BIG, ctypes.c_void_p(h_big))
+                if resize_small_window and user32.IsWindowVisible(ctypes.c_void_p(hwnd)):
+                    rect = RECT()
+                    if user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rect)):
+                        cur_w = rect.right - rect.left
+                        cur_h = rect.bottom - rect.top
+                        if cur_w > 0 and cur_h > 0 and (cur_w < 1000 or cur_h < 640):
+                            if has_work_area:
+                                wa_l, wa_t = work_area.left, work_area.top
+                                wa_w = max(640, work_area.right - work_area.left)
+                                wa_h = max(480, work_area.bottom - work_area.top)
+                            else:
+                                wa_l, wa_t, wa_w, wa_h = 0, 0, 1920, 1080
+                            new_w = min(1280, max(640, wa_w - 40))
+                            new_h = min(760, max(480, wa_h - 40))
+                            new_x = wa_l + max(0, (wa_w - new_w) // 2)
+                            new_y = wa_t + max(0, (wa_h - new_h) // 2)
+                            user32.SetWindowPos(
+                                ctypes.c_void_p(hwnd),
+                                None,
+                                int(new_x),
+                                int(new_y),
+                                int(new_w),
+                                int(new_h),
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            )
                 applied[0] = True
             return True
 
@@ -554,10 +601,34 @@ popover > contents {
     padding: 8px 10px;
 }
 
-/* Left Sidebar Navigation */
+/* Left Sidebar Navigation & Resizable Paned Handle (1px visual line, 6px mouse hit area) */
+paned.esxi-main-paned > separator {
+    min-width: 6px;
+    margin-left: -3px;
+    margin-right: -2px;
+    background-color: transparent;
+    background-image: linear-gradient(
+        to right,
+        transparent 0px,
+        transparent 2px,
+        #e2e8f0 2px,
+        #e2e8f0 3px,
+        transparent 3px
+    );
+}
+paned.esxi-main-paned > separator:hover,
+paned.esxi-main-paned > separator:active {
+    background-image: linear-gradient(
+        to right,
+        transparent 0px,
+        transparent 1px,
+        #2563eb 1px,
+        #2563eb 4px,
+        transparent 4px
+    );
+}
 .esxi-navigator {
     background-color: #f8fafc;
-    border-right: 1px solid #e2e8f0;
     color: #1e293b;
 }
 .esxi-navigator-collapsed {
@@ -1091,6 +1162,27 @@ popover > contents {
 .librevm-dark .esxi-window-controls button:hover {
     background-color: rgba(96, 165, 250, 0.16);
     color: #93c5fd;
+}
+.librevm-dark paned.esxi-main-paned > separator {
+    background-image: linear-gradient(
+        to right,
+        transparent 0px,
+        transparent 2px,
+        #2b3642 2px,
+        #2b3642 3px,
+        transparent 3px
+    );
+}
+.librevm-dark paned.esxi-main-paned > separator:hover,
+.librevm-dark paned.esxi-main-paned > separator:active {
+    background-image: linear-gradient(
+        to right,
+        transparent 0px,
+        transparent 1px,
+        #60a5fa 1px,
+        #60a5fa 4px,
+        transparent 4px
+    );
 }
 .librevm-dark .esxi-navigator,
 .librevm-dark .vb-master-pane {
@@ -4027,6 +4119,9 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._manage_snapshot_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._manage_snapshot_fetching: Set[str] = set()
         self._navigator_collapsed: bool = False
+        self._sidebar_width: int = normalize_sidebar_width(self._settings.get("sidebar_width"))
+        self._updating_sidebar_position: bool = False
+        self._sidebar_save_source_id: Optional[int] = None
         self._poll_source_id: Optional[int] = None
         self._monitor_source_id: Optional[int] = None
         self._monitor_show_stopped: bool = True
@@ -4209,6 +4304,12 @@ class LibreVMWindow(Adw.ApplicationWindow):
             except Exception:
                 pass
             self._monitor_source_id = None
+        if self._sidebar_save_source_id is not None:
+            try:
+                GLib.source_remove(self._sidebar_save_source_id)
+            except Exception:
+                pass
+            self._sidebar_save_source_id = None
         if self._style_dark_handler_id is not None:
             try:
                 self._style_manager.disconnect(self._style_dark_handler_id)
@@ -4247,6 +4348,12 @@ class LibreVMWindow(Adw.ApplicationWindow):
             except Exception:
                 pass
             self._monitor_source_id = None
+        if self._sidebar_save_source_id is not None:
+            try:
+                GLib.source_remove(self._sidebar_save_source_id)
+            except Exception:
+                pass
+            self._sidebar_save_source_id = None
 
     def _on_periodic_refresh(self) -> bool:
         if self._destroyed:
@@ -4278,7 +4385,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
                 def _brand_worker(pids: List[int]) -> None:
                     for pid in pids:
                         self._qemu_icon_attempts[pid] = self._qemu_icon_attempts.get(pid, 0) + 1
-                        if _apply_windows_icon_to_pid(pid):
+                        if _apply_windows_icon_to_pid(pid, resize_small_window=True):
                             self._branded_qemu_pids.add(pid)
                 threading.Thread(target=_brand_worker, args=(pending_pids,), daemon=True).start()
         return True
@@ -4335,12 +4442,21 @@ class LibreVMWindow(Adw.ApplicationWindow):
 
         root_box.append(self._setup_top_header())
 
-        self.main_split = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.main_split = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        self.main_split.add_css_class("esxi-main-paned")
         self.main_split.set_vexpand(True)
+        self.main_split.set_hexpand(True)
+        self.main_split.set_wide_handle(True)
+        self.main_split.set_resize_start_child(False)
+        self.main_split.set_shrink_start_child(False)
+        self.main_split.set_resize_end_child(True)
+        self.main_split.set_shrink_end_child(False)
         root_box.append(self.main_split)
 
         self._setup_navigator()
         self._setup_main_pane()
+        self._set_paned_position(self._sidebar_width)
+        self.main_split.connect("notify::position", self._on_sidebar_position_changed)
 
     def _setup_top_header(self) -> Gtk.Widget:
         handle = Gtk.WindowHandle()
@@ -4431,7 +4547,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
     def _setup_navigator(self) -> None:
         self.navigator_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.navigator_box.add_css_class("esxi-navigator")
-        self.navigator_box.set_size_request(NAV_EXPANDED_WIDTH, -1)
+        self.navigator_box.set_size_request(NAV_MIN_WIDTH, -1)
         self.navigator_box.set_vexpand(True)
 
         nav_scroll_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -4500,7 +4616,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         scrolled.set_vexpand(True)
         self.navigator_box.append(scrolled)
 
-        self.main_split.append(self.navigator_box)
+        self.main_split.set_start_child(self.navigator_box)
         self.navigator_list.select_row(self._nav_rows["manage"])
 
     def _build_nav_row(
@@ -4546,8 +4662,53 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self._nav_rows[nav_id] = row
         return row
 
+    def _set_paned_position(self, width: int) -> None:
+        if not hasattr(self, "main_split") or not isinstance(self.main_split, Gtk.Paned):
+            return
+        self._updating_sidebar_position = True
+        try:
+            self.main_split.set_position(int(width))
+        finally:
+            self._updating_sidebar_position = False
+
+    def _schedule_sidebar_width_save(self) -> None:
+        if self._destroyed:
+            return
+        if self._sidebar_save_source_id is not None:
+            try:
+                GLib.source_remove(self._sidebar_save_source_id)
+            except Exception:
+                pass
+            self._sidebar_save_source_id = None
+        self._sidebar_save_source_id = GLib.timeout_add(
+            300, self._flush_sidebar_width_setting
+        )
+
+    def _flush_sidebar_width_setting(self) -> bool:
+        self._sidebar_save_source_id = None
+        if self._destroyed:
+            return False
+        self._settings["sidebar_width"] = self._sidebar_width
+        save_settings(self._settings)
+        return False
+
+    def _on_sidebar_position_changed(self, paned: Gtk.Paned, _pspec: Any) -> None:
+        if self._updating_sidebar_position or self._destroyed:
+            return
+        pos = int(paned.get_position())
+        if self._navigator_collapsed:
+            if pos != NAV_RAIL_WIDTH:
+                self._set_paned_position(NAV_RAIL_WIDTH)
+            return
+        clamped = max(NAV_MIN_WIDTH, min(NAV_MAX_WIDTH, pos))
+        if clamped != pos:
+            self._set_paned_position(clamped)
+        if clamped != self._sidebar_width:
+            self._sidebar_width = clamped
+            self._schedule_sidebar_width_save()
+
     def _on_toggle_navigator(self, _button: Optional[Gtk.Button] = None) -> None:
-        """Toggle between expanded sidebar and ~54px icon-only rail (never fully hidden)."""
+        """Toggle between expanded resizable sidebar and ~54px icon-only rail (never fully hidden)."""
         self._navigator_collapsed = not self._navigator_collapsed
         collapsed = self._navigator_collapsed
 
@@ -4555,10 +4716,12 @@ class LibreVMWindow(Adw.ApplicationWindow):
         if collapsed:
             self.navigator_box.add_css_class("esxi-navigator-collapsed")
             self.navigator_box.set_size_request(NAV_RAIL_WIDTH, -1)
+            self._set_paned_position(NAV_RAIL_WIDTH)
             self.nav_toggle_btn.set_tooltip_text(_("Expand Sidebar"))
         else:
             self.navigator_box.remove_css_class("esxi-navigator-collapsed")
-            self.navigator_box.set_size_request(NAV_EXPANDED_WIDTH, -1)
+            self.navigator_box.set_size_request(NAV_MIN_WIDTH, -1)
+            self._set_paned_position(self._sidebar_width)
             self.nav_toggle_btn.set_tooltip_text(_("Collapse Sidebar"))
 
         self.nav_vms_section_box.set_visible(not collapsed)
@@ -4638,7 +4801,7 @@ class LibreVMWindow(Adw.ApplicationWindow):
         self.content_stack.set_visible_child_name("manage")
         main_box.append(self.content_stack)
 
-        self.main_split.append(main_box)
+        self.main_split.set_end_child(main_box)
         self._update_toolbar_sensitivity()
 
     def _setup_action_toolbar(self) -> Gtk.Widget:
@@ -7560,6 +7723,16 @@ class LibreVMWindow(Adw.ApplicationWindow):
                     button.set_label(orig_label)
             if success:
                 self.state.refresh_running_telemetry()
+                if sys.platform == "win32":
+                    pid = self.state.vm_pids.get(vm_id)
+                    if pid and pid not in self._branded_qemu_pids:
+                        def _size_and_brand(target_pid: int) -> None:
+                            for _ in range(20):
+                                if _apply_windows_icon_to_pid(target_pid, resize_small_window=True):
+                                    self._branded_qemu_pids.add(target_pid)
+                                    return
+                                time.sleep(0.2)
+                        threading.Thread(target=_size_and_brand, args=(pid,), daemon=True).start()
             if (
                 self._current_detail_vm_id == vm_id
                 and self.content_stack.get_visible_child_name() == "detail"
@@ -7627,6 +7800,16 @@ class LibreVMWindow(Adw.ApplicationWindow):
                 button.set_sensitive(True)
             if success:
                 self.state.refresh_running_telemetry()
+                if sys.platform == "win32":
+                    pid = self.state.vm_pids.get(vm_id)
+                    if pid and pid not in self._branded_qemu_pids:
+                        def _size_and_brand(target_pid: int) -> None:
+                            for _ in range(20):
+                                if _apply_windows_icon_to_pid(target_pid, resize_small_window=True):
+                                    self._branded_qemu_pids.add(target_pid)
+                                    return
+                                time.sleep(0.2)
+                        threading.Thread(target=_size_and_brand, args=(pid,), daemon=True).start()
             if (
                 self._current_detail_vm_id == vm_id
                 and self.content_stack.get_visible_child_name() == "detail"
@@ -7653,6 +7836,16 @@ class LibreVMWindow(Adw.ApplicationWindow):
                     button.set_label(orig_label)
             if success:
                 self.state.refresh_running_telemetry()
+                if sys.platform == "win32":
+                    pid = self.state.vm_pids.get(vm_id)
+                    if pid and pid not in self._branded_qemu_pids:
+                        def _size_and_brand(target_pid: int) -> None:
+                            for _ in range(20):
+                                if _apply_windows_icon_to_pid(target_pid, resize_small_window=True):
+                                    self._branded_qemu_pids.add(target_pid)
+                                    return
+                                time.sleep(0.2)
+                        threading.Thread(target=_size_and_brand, args=(pid,), daemon=True).start()
             if (
                 self._current_detail_vm_id == vm_id
                 and self.content_stack.get_visible_child_name() == "detail"

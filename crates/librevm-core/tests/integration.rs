@@ -1385,7 +1385,7 @@ fn test_windows_accelerator_whpx_tcg_fallback_and_display_args() {
     assert_eq!(gtk_args.accelerator, "whpx");
     assert_eq!(
         find_flag_value(&gtk_args.args, "-display"),
-        Some("gtk,zoom-to-fit=on")
+        Some("gtk,gl=off,zoom-to-fit=on")
     );
     assert_eq!(
         find_flag_value(&gtk_args.args, "-name"),

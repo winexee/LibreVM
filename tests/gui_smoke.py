@@ -328,14 +328,53 @@ class TestGuiSmoke(unittest.TestCase):
             self.assertFalse(lbl.get_visible(), f"Label for '{nav_id}' should be hidden in rail mode")
             self.assertTrue(bool(window._nav_rows[nav_id].get_tooltip_text()))
 
-        # Expand back to full width
+        # Expand back to resizable width
         window.nav_toggle_btn.emit("clicked")
         self.assertTrue(window.navigator_box.get_visible())
         self.assertFalse(window.navigator_box.has_css_class("esxi-navigator-collapsed"))
-        self.assertEqual(window.navigator_box.get_size_request()[0], librevm_gui.NAV_EXPANDED_WIDTH)
+        self.assertEqual(window.navigator_box.get_size_request()[0], librevm_gui.NAV_MIN_WIDTH)
+        self.assertEqual(window.main_split.get_position(), librevm_gui.NAV_EXPANDED_WIDTH)
         self.assertTrue(window.nav_vms_section_box.get_visible())
         for lbl in window._nav_labels.values():
             self.assertTrue(lbl.get_visible())
+
+    def test_resizable_sidebar_paned_clamping_and_persistence(self):
+        import librevm_gui
+
+        window = self._create_window()
+        self.assertIsInstance(window.main_split, Gtk.Paned)
+        self.assertEqual(window.main_split.get_position(), 240)
+        self.assertEqual(window._sidebar_width, 240)
+
+        # Drag below minimum -> clamped to 180
+        window.main_split.set_position(120)
+        self.assertEqual(window.main_split.get_position(), 180)
+        self.assertEqual(window._sidebar_width, 180)
+
+        # Drag above maximum -> clamped to 420
+        window.main_split.set_position(600)
+        self.assertEqual(window.main_split.get_position(), 420)
+        self.assertEqual(window._sidebar_width, 420)
+
+        # Drag to custom width 310 -> debounced save scheduled, flush writes to settings.json
+        window.main_split.set_position(310)
+        self.assertEqual(window._sidebar_width, 310)
+        self.assertIsNotNone(window._sidebar_save_source_id)
+        window._flush_sidebar_width_setting()
+        self.assertEqual(load_settings(self._settings_path)["sidebar_width"], 310)
+
+        # Collapse to rail (54px) and expand back -> restores 310px
+        window.nav_toggle_btn.emit("clicked")
+        self.assertEqual(window.main_split.get_position(), librevm_gui.NAV_RAIL_WIDTH)
+        window.nav_toggle_btn.emit("clicked")
+        self.assertEqual(window.main_split.get_position(), 310)
+
+        # Opening a new window restores persisted sidebar_width (310px)
+        window.destroy()
+        self.window = None
+        window2 = self._create_window()
+        self.assertEqual(window2.main_split.get_position(), 310)
+        self.assertEqual(window2._sidebar_width, 310)
 
     def test_settings_and_about_pages(self):
         window = self._create_window()

@@ -833,7 +833,8 @@ pub fn sanitize_qemu_window_title(vm_name: &str) -> String {
     format!("{base} - LibreVM")
 }
 
-/// Best-effort attach `librevm.ico` to top-level QEMU windows belonging to `pid` on Windows.
+/// Best-effort attach `librevm.ico` and size/center small initial QEMU windows (~1280x760)
+/// belonging to `pid` on Windows so low-res BIOS/UEFI GOP boot does not stay tiny.
 #[cfg(windows)]
 pub fn apply_windows_icon_to_pid(pid: u32) -> bool {
     use std::os::windows::ffi::OsStrExt;
@@ -843,6 +844,20 @@ pub fn apply_windows_icon_to_pid(pid: u32) -> bool {
     const WM_SETICON: u32 = 0x0080;
     const ICON_SMALL: usize = 0;
     const ICON_BIG: usize = 1;
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const TARGET_W: i32 = 1280;
+    const TARGET_H: i32 = 760;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
 
     #[link(name = "user32")]
     extern "system" {
@@ -859,6 +874,23 @@ pub fn apply_windows_icon_to_pid(pid: u32) -> bool {
             lparam: isize,
         ) -> i32;
         fn GetWindowThreadProcessId(hwnd: *mut core::ffi::c_void, pid: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
+        fn GetWindowRect(hwnd: *mut core::ffi::c_void, rect: *mut Rect) -> i32;
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut core::ffi::c_void,
+            f_win_ini: u32,
+        ) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut core::ffi::c_void,
+            hwnd_insert_after: *mut core::ffi::c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
         fn SendMessageW(
             hwnd: *mut core::ffi::c_void,
             msg: u32,
@@ -871,6 +903,8 @@ pub fn apply_windows_icon_to_pid(pid: u32) -> bool {
         target_pid: u32,
         icon_small: *mut core::ffi::c_void,
         icon_big: *mut core::ffi::c_void,
+        work_area: Rect,
+        has_work_area: bool,
         applied: bool,
     }
 
@@ -889,6 +923,38 @@ pub fn apply_windows_icon_to_pid(pid: u32) -> bool {
                 if !ctx.icon_big.is_null() {
                     SendMessageW(hwnd, WM_SETICON, ICON_BIG, ctx.icon_big as isize);
                 }
+                if IsWindowVisible(hwnd) != 0 {
+                    let mut rect = Rect::default();
+                    if GetWindowRect(hwnd, &mut rect) != 0 {
+                        let cur_w = rect.right - rect.left;
+                        let cur_h = rect.bottom - rect.top;
+                        if cur_w > 0 && cur_h > 0 && (cur_w < 1000 || cur_h < 640) {
+                            let (wa_l, wa_t, wa_w, wa_h) = if ctx.has_work_area {
+                                (
+                                    ctx.work_area.left,
+                                    ctx.work_area.top,
+                                    (ctx.work_area.right - ctx.work_area.left).max(640),
+                                    (ctx.work_area.bottom - ctx.work_area.top).max(480),
+                                )
+                            } else {
+                                (0, 0, 1920, 1080)
+                            };
+                            let new_w = TARGET_W.min((wa_w - 40).max(640));
+                            let new_h = TARGET_H.min((wa_h - 40).max(480));
+                            let new_x = wa_l + ((wa_w - new_w) / 2).max(0);
+                            let new_y = wa_t + ((wa_h - new_h) / 2).max(0);
+                            let _ = SetWindowPos(
+                                hwnd,
+                                std::ptr::null_mut(),
+                                new_x,
+                                new_y,
+                                new_w,
+                                new_h,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                }
             }
             ctx.applied = true;
         }
@@ -899,40 +965,50 @@ pub fn apply_windows_icon_to_pid(pid: u32) -> bool {
         .ok()
         .and_then(|exe| exe.parent().map(|p| p.join("librevm.ico")))
         .filter(|p| p.is_file());
-    let Some(ico_path) = ico_path else {
-        return false;
+
+    let (icon_small, icon_big) = if let Some(ico_path) = ico_path {
+        let wide: Vec<u16> = ico_path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is NUL-terminated; handles are intentionally left for the target window's lifetime.
+        unsafe {
+            (
+                LoadImageW(
+                    std::ptr::null_mut(),
+                    wide.as_ptr(),
+                    IMAGE_ICON,
+                    16,
+                    16,
+                    LR_LOADFROMFILE,
+                ),
+                LoadImageW(
+                    std::ptr::null_mut(),
+                    wide.as_ptr(),
+                    IMAGE_ICON,
+                    32,
+                    32,
+                    LR_LOADFROMFILE,
+                ),
+            )
+        }
+    } else {
+        (std::ptr::null_mut(), std::ptr::null_mut())
     };
 
-    let wide: Vec<u16> = ico_path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: `wide` is NUL-terminated; handles are intentionally left for the target window's lifetime.
-    let icon_small = unsafe {
-        LoadImageW(
-            std::ptr::null_mut(),
-            wide.as_ptr(),
-            IMAGE_ICON,
-            16,
-            16,
-            LR_LOADFROMFILE,
-        )
+    let mut work_area = Rect::default();
+    let has_work_area = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            (&mut work_area as *mut Rect) as *mut core::ffi::c_void,
+            0,
+        ) != 0
     };
-    let icon_big = unsafe {
-        LoadImageW(
-            std::ptr::null_mut(),
-            wide.as_ptr(),
-            IMAGE_ICON,
-            32,
-            32,
-            LR_LOADFROMFILE,
-        )
-    };
-    if icon_small.is_null() && icon_big.is_null() {
-        return false;
-    }
 
     let mut ctx = EnumCtx {
         target_pid: pid,
         icon_small,
         icon_big,
+        work_area,
+        has_work_area,
         applied: false,
     };
     unsafe {
@@ -1175,7 +1251,7 @@ pub fn build_qemu_args_with_version_and_options(
         let disp = match backend {
             WindowsDisplayBackend::Gtk => {
                 args.push("-display".to_string());
-                args.push("gtk,zoom-to-fit=on".to_string());
+                args.push("gtk,gl=off,zoom-to-fit=on".to_string());
                 DisplayInfo {
                     protocol: "gtk".to_string(),
                     host: "127.0.0.1".to_string(),

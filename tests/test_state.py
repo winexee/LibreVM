@@ -1344,18 +1344,42 @@ class TestSettingsAndStartupLocale(unittest.TestCase):
     def test_settings_persistence_roundtrip_and_corrupt_fallback(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             settings_file = Path(tmpdir) / "LibreVM" / "settings.json"
-            self.assertEqual(load_settings(settings_file), {"language": None, "theme": "system"})
+            self.assertEqual(
+                load_settings(settings_file),
+                {"language": None, "theme": "system", "sidebar_width": 240},
+            )
 
-            self.assertTrue(save_settings({"language": "tr", "theme": "dark"}, settings_file))
+            self.assertTrue(
+                save_settings({"language": "tr", "theme": "dark", "sidebar_width": 310}, settings_file)
+            )
             self.assertTrue(settings_file.is_file())
-            self.assertEqual(load_settings(settings_file), {"language": "tr", "theme": "dark"})
+            self.assertEqual(
+                load_settings(settings_file),
+                {"language": "tr", "theme": "dark", "sidebar_width": 310},
+            )
 
-            self.assertTrue(save_settings({"language": "en", "theme": "light"}, settings_file))
-            self.assertEqual(load_settings(settings_file), {"language": "en", "theme": "light"})
+            # Out-of-range sidebar_width is clamped safely to [180, 420]
+            self.assertTrue(
+                save_settings({"language": "en", "theme": "light", "sidebar_width": 900}, settings_file)
+            )
+            self.assertEqual(
+                load_settings(settings_file),
+                {"language": "en", "theme": "light", "sidebar_width": 420},
+            )
+            self.assertTrue(
+                save_settings({"language": "en", "theme": "light", "sidebar_width": 50}, settings_file)
+            )
+            self.assertEqual(
+                load_settings(settings_file),
+                {"language": "en", "theme": "light", "sidebar_width": 180},
+            )
 
             # Corrupt file falls back cleanly to defaults
             settings_file.write_text("{not valid json", encoding="utf-8")
-            self.assertEqual(load_settings(settings_file), {"language": None, "theme": "system"})
+            self.assertEqual(
+                load_settings(settings_file),
+                {"language": None, "theme": "system", "sidebar_width": 240},
+            )
 
     def test_settings_path_platform_locations(self):
         with patch.dict(os.environ, {"LIBREVM_SETTINGS_PATH": "/custom/settings.json"}, clear=False):
