@@ -1,3 +1,12 @@
+librevm (1.4.2-1) unstable; urgency=medium
+
+  * Release 1.4.2
+  * Make the left sidebar resizable via Gtk.Paned (180-420 px, default 240 px, 6 px hit handle, 300 ms debounced persistence in settings.json) while keeping rail collapse/expand
+  * Explicitly pass `-display gtk,gl=off,zoom-to-fit=on` on Windows to avoid GTK3 ANGLE/EGL black-screen issues
+  * Automatically resize and center small initial Windows QEMU windows to ~1280x760 once off the GTK main thread
+
+ -- LibreVM Developers <dev@librevm.org>  Sat, 02 Jan 2027 23:06:00 +0300
+
 librevm (1.4.1-1) unstable; urgency=medium
 
   * Release 1.4.1 (Windows launcher hotfix)

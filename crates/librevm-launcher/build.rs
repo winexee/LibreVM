@@ -29,7 +29,7 @@ fn main() {
     let ico_clean = ico_str.strip_prefix(r"\\?\").unwrap_or(&ico_str);
     let ico_rc_escaped = ico_clean.replace('\\', "\\\\");
 
-    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.4.1".to_string());
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.4.2".to_string());
     let mut parts = pkg_version
         .split('.')
         .map(|s| s.parse::<u16>().unwrap_or(0));

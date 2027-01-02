@@ -148,8 +148,8 @@ fn test_cli_version() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("1.4.1"),
-        "expected version 1.4.1 in stdout, got: {}",
+        stdout.contains("1.4.2"),
+        "expected version 1.4.2 in stdout, got: {}",
         stdout
     );
 }

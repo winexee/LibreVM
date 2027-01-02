@@ -49,7 +49,7 @@ EOF
 }
 
 version() {
-    echo "LibreVM 1.4.1"
+    echo "LibreVM 1.4.2"
 }
 
 setup_offline_runtime() {
